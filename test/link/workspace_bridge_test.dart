@@ -5,7 +5,8 @@ import 'dart:typed_data';
 
 import 'package:bao_link/bao_link.dart';
 import 'package:bao_remote/claude.dart' show ClaudeHistoryPage;
-import 'package:baocode/chat/chat_session.dart' show ComposerMessage, UserPlace;
+import 'package:baocode/chat/chat_session.dart'
+    show ChatSession, ComposerMessage, UserPlace;
 import 'package:baocode/chat/chat_models.dart';
 import 'package:baocode/chat/reply_suggestions.dart';
 import 'package:baocode/bots/bot_folders.dart';
@@ -699,6 +700,106 @@ void main() {
       withBots.state().bots.single,
       isA<LinkBot>().having((b) => b.model, 'model', other.label),
     );
+  });
+
+  test('a bot session wraps a plain final reply; others do not', () async {
+    late FakeCli fakeCli;
+    late final KernelDescriptor botKernel;
+    botKernel = KernelDescriptor(
+      id: 'claude-code',
+      label: 'Claude Code',
+      icon: Icons.auto_awesome_rounded,
+      description: '',
+      create: (context) => ClaudeCodeKernel(
+        botKernel,
+        context,
+        start: (_) async => fakeCli = FakeCli(),
+      ),
+    );
+    final botWorkspace = Workspace(
+      kernels: [botKernel],
+      projects: const [Project('p', '/p')],
+    );
+    addTearDown(botWorkspace.dispose);
+    final bots = Bots(
+      workspace: botWorkspace,
+      folders: MemoryBotFolders(),
+    );
+    await bots.start();
+    addTearDown(bots.dispose);
+    final (_, desktop) = await peers();
+    final withBots = WorkspaceBridge(
+      workspace: botWorkspace,
+      peer: desktop,
+      device: () =>
+          const DeviceInfo(name: 'Mac', kind: 'mac', system: 'macOS'),
+      bots: bots,
+    );
+    addTearDown(withBots.dispose);
+    Future<void> answerPlain(ChatSession session, String text) async {
+      session.send(const ComposerMessage(text: 'hi'));
+      await pumpEventQueue();
+      final cli = fakeCli;
+      Future<void> stream(Map<String, Object?> event) async {
+        cli.push({'type': 'stream_event', 'event': event});
+        await pumpEventQueue();
+      }
+
+      await stream({
+        'type': 'message_start',
+        'message': {
+          'id': 'm1',
+          'usage': {'input_tokens': 1},
+        },
+      });
+      await stream({
+        'type': 'content_block_start',
+        'index': 0,
+        'content_block': {'type': 'text', 'text': ''},
+      });
+      await stream({
+        'type': 'content_block_delta',
+        'index': 0,
+        'delta': {'type': 'text_delta', 'text': text},
+      });
+      await stream({'type': 'content_block_stop', 'index': 0});
+      await stream({
+        'type': 'message_delta',
+        'delta': {'stop_reason': 'end_turn'},
+        'usage': {'output_tokens': 4},
+      });
+      await stream({'type': 'message_stop'});
+      cli.push({'type': 'result', 'subtype': 'success'});
+      for (var i = 0; i < 200 && session.isStreaming; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+      await pumpEventQueue();
+    }
+
+    final assistant = bots.bots.single;
+    final botThread = bots.threadFor(assistant);
+    final agent = botWorkspace.startAgent(botWorkspace.projects.first);
+    await answerPlain(botThread.session, '晚上好呀');
+    await answerPlain(agent.session, '晚上好呀');
+    List<String> texts(LinkSessionUpdate update) => [
+      for (final item in update.items)
+        if (item is Map<String, Object?> && item['t'] == 'text')
+          '${item['text']}',
+    ];
+    final botUpdate = LinkSessionUpdate.fromJson(
+      (await withBots.handle(LinkMethods.open, {
+            'session': WorkspaceBridge.idOf(botThread),
+          }))!
+          as Map<String, Object?>,
+    );
+    expect(texts(botUpdate), ['<bot_say>晚上好呀</bot_say>']);
+    final agentUpdate = LinkSessionUpdate.fromJson(
+      (await withBots.handle(LinkMethods.open, {
+            'session': WorkspaceBridge.idOf(agent),
+          }))!
+          as Map<String, Object?>,
+    );
+    expect(texts(agentUpdate), ['晚上好呀']);
   });
 
   test('a bot\'s picture: sent with it, asked for, kept', () async {

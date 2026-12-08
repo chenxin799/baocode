@@ -332,6 +332,131 @@ void main() {
       expect(ChatCodec.botSent(said), isFalse);
     });
 
+    test('a plain reply without tags falls back only when asked', () {
+      // Strict by default: a tagless reply says nothing.
+      expect(ChatCodec.botParts('晚上好呀'), isEmpty);
+      expect(ChatCodec.botSays('晚上好呀'), isEmpty);
+      expect(ChatCodec.botSaysOf('晚上好呀'), isEmpty);
+      // As a fallback: the stripped reply as one message.
+      expect(ChatCodec.botFallbackSay('晚上好呀'), '晚上好呀');
+      expect(
+        ChatCodec.botSaysOf('晚上好呀', fallback: true),
+        ['晚上好呀'],
+      );
+      expect(
+        ChatCodec.wrapBotSayFallback('晚上好呀'),
+        '<bot_say>晚上好呀</bot_say>',
+      );
+      // A trailing handoff rides after the wrapped block.
+      expect(
+        ChatCodec.botFallbackSay(
+          '早点睡<bot_suggest>晚安</bot_suggest>',
+        ),
+        '早点睡',
+      );
+      expect(
+        ChatCodec.botSaysOf(
+          '早点睡<bot_suggest>晚安</bot_suggest>',
+          fallback: true,
+        ),
+        ['早点睡'],
+      );
+      expect(
+        ChatCodec.wrapBotSayFallback(
+          '早点睡<bot_suggest>晚安</bot_suggest>',
+        ),
+        '<bot_say>早点睡</bot_say><bot_suggest>晚安</bot_suggest>',
+      );
+      expect(
+        ChatCodec.wrapBotSayFallback(
+          '走<bot_next>mia</bot_next>',
+        ),
+        '<bot_say>走</bot_say><bot_next>mia</bot_next>',
+      );
+      // How it sounds still does not show.
+      expect(
+        ChatCodec.botSaysOf(
+          '[laughs] 好',
+          fallback: true,
+        ),
+        ['好'],
+      );
+      // Nothing to fall back to: tags, narration, noise, failures.
+      expect(
+        ChatCodec.botFallbackSay('<bot_say>在呢</bot_say>'),
+        isNull,
+      );
+      expect(
+        ChatCodec.botFallbackSay('<bot_narrate>笑</bot_narrate>'),
+        isNull,
+      );
+      expect(ChatCodec.botFallbackSay('   '), isNull);
+      expect(
+        ChatCodec.botFallbackSay('API Error: timeout'),
+        isNull,
+      );
+      expect(
+        ChatCodec.botSaysOf(
+          '<bot_narrate>笑</bot_narrate>',
+          fallback: true,
+        ),
+        isEmpty,
+      );
+      expect(
+        ChatCodec.botSaysOf('API Error: timeout', fallback: true),
+        isEmpty,
+      );
+      expect(
+        ChatCodec.wrapBotSayFallback('<bot_say>在呢</bot_say>'),
+        '<bot_say>在呢</bot_say>',
+      );
+      expect(
+        ChatCodec.wrapBotSayFallback('API Error: timeout'),
+        'API Error: timeout',
+      );
+      // Tagged replies read as before, even with fallback on.
+      expect(
+        ChatCodec.botSaysOf(
+          '<bot_say>在呢</bot_say>备注',
+          fallback: true,
+        ),
+        ['在呢'],
+      );
+    });
+
+    test('a bot fallback wraps a plain final reply for the phone', () {
+      Map<String, Object?> sent(String text, {bool finalReply = true}) =>
+          ChatCodec.encode(
+            AssistantTextItem(text, finalReply: finalReply),
+            botFallback: true,
+          );
+      // A plain final reply goes wrapped.
+      expect(sent('晚上好呀')['text'], '<bot_say>晚上好呀</bot_say>');
+      expect(
+        sent('早点睡<bot_suggest>晚安</bot_suggest>')['text'],
+        '<bot_say>早点睡</bot_say><bot_suggest>晚安</bot_suggest>',
+      );
+      // Still streaming: left alone.
+      expect(
+        sent('晚上好', finalReply: false)['text'],
+        '晚上好',
+      );
+      // Tagged, or a failure: left alone.
+      expect(
+        sent('<bot_say>在呢</bot_say>')['text'],
+        '<bot_say>在呢</bot_say>',
+      );
+      expect(
+        sent('API Error: timeout')['text'],
+        'API Error: timeout',
+      );
+      // Without the fallback: left alone.
+      final plain = ChatCodec.encode(
+        const AssistantTextItem('晚上好呀', finalReply: true),
+      );
+      expect(plain['text'], '晚上好呀');
+    });
+
     test('its narration, in order among its messages; not one of them', () {
       const text =
           '<bot_narrate>她揉了揉眼睛</bot_narrate>\n<bot_say>在呢</bot_say>'
