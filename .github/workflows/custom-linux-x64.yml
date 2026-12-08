@@ -73,6 +73,20 @@ jobs:
         with:
           save: true
 
+      - name: Analyze and run targeted tests
+        run: |
+          flutter pub get
+          flutter analyze --fatal-infos
+          (cd packages/bao_markdown && flutter test)
+          flutter test \
+            test/app_semantics_test.dart \
+            test/base/step_clock_test.dart \
+            test/chat/turn_footer_test.dart \
+            test/chat/thinking_section_test.dart \
+            test/chat/todo_panel_test.dart \
+            test/workspace/chat_terminal_test.dart \
+            test/chat/terminal_output_test.dart
+
       - name: Build Linux release
         run: |
           mkdir -p build/symbols
@@ -93,7 +107,7 @@ jobs:
             exit 1
           fi
 
-      - name: Smoke test launch
+      - name: Smoke test launch (normal and headless)
         env:
           DEBIAN_FRONTEND: noninteractive
         run: |
@@ -107,10 +121,26 @@ jobs:
           sleep 12
           if ! pgrep -x baocode > /dev/null; then
             cat "$log"
-            echo "::error::BaoCode exited within 12 seconds of launch"
+            echo "::error::BaoCode exited within 12 seconds of normal launch"
             exit 1
           fi
-          echo "BaoCode launch smoke test passed"
+          echo "Normal launch smoke test passed"
+          pkill -x baocode || true
+          sleep 2
+
+          mkdir "$RUNNER_TEMP/launch-data-headless"
+          BAOCODE_HEADLESS=1 BAOCODE_DATA_DIR="$RUNNER_TEMP/launch-data-headless" \
+            dbus-run-session -- xvfb-run -a /opt/baocode/baocode > "$RUNNER_TEMP/launch-headless.log" 2>&1 &
+          sleep 12
+          if ! pgrep -x baocode > /dev/null; then
+            cat "$RUNNER_TEMP/launch-headless.log"
+            echo "::error::BaoCode exited within 12 seconds of headless launch"
+            exit 1
+          fi
+          cat "$RUNNER_TEMP/launch-data-headless/logs/events.log"
+          grep -q '\[headless\] on' "$RUNNER_TEMP/launch-data-headless/logs/events.log"
+          grep -q '\[views\] drawn' "$RUNNER_TEMP/launch-data-headless/logs/events.log"
+          echo "Headless launch smoke test passed"
           pkill -x baocode || true
 
       - uses: actions/upload-artifact@v6
