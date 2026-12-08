@@ -80,8 +80,30 @@ void main() {
       ),
     );
     final event = phone.events.first;
-    desktop.emit('state', {'a': 1});
+    unawaited(desktop.emit('state', {'a': 1}));
     expect((await event).data, {'a': 1});
+  });
+
+  test('emit says whether the other end got it', () async {
+    final (phone, desktop, _) = await pair(
+      onRequest: (method, params) => switch (method) {
+        'ping' => 'pong',
+        _ => throw const LinkRemoteException('notFound', 'nope'),
+      },
+    );
+    expect(await desktop.emit('state', {'a': 1}), isTrue);
+    // Past iroh's most: never attempted, so never breaking the stream.
+    expect(
+      await desktop.emit('state', {'blob': 'x' * (LinkLimits.message + 1)}),
+      isFalse,
+    );
+    // Untouched by that: still whole.
+    expect(await desktop.emit('state', {'a': 2}), isTrue);
+    await phone.close();
+    await desktop.done;
+    expect(desktop.isClosed, isTrue);
+    // Closed: nothing to hand to, but no throw either.
+    expect(await desktop.emit('state', {'a': 3}), isFalse);
   });
 
   test('a large request goes on a stream of its own', () async {
@@ -540,22 +562,25 @@ void main() {
       final events = <LinkEvent>[];
       phone.events.listen(events.add);
       await phone.call(LinkMethods.open, {'session': 's'});
-      desktop
-        ..emit(
+      unawaited(
+        desktop.emit(
           LinkEvents.session,
           slimmer.encode(
             update(0, [message('Hello')], 1),
             before: message('Hel'),
           ),
-        )
-        // Not fitting: past the end.
-        ..emit(LinkEvents.session, {
+        ),
+      );
+      // Not fitting: past the end.
+      unawaited(
+        desktop.emit(LinkEvents.session, {
           'session': 's',
           'start': 5,
           'count': 6,
           'items': ['z'],
           'partial': true,
-        });
+        }),
+      );
       await Future<void>.delayed(const Duration(milliseconds: 10));
       // The answer first, as the app is to apply it: among the updates.
       expect(events.map((e) => e.name), [
@@ -589,9 +614,11 @@ void main() {
             case LinkMethods.earlier:
               // An update goes out just before the answer, the earlier
               // items not counted in it yet.
-              desktop.emit(
-                LinkEvents.session,
-                slimmer.encode(update(1, [message('d', id: 'n')], 2)),
+              unawaited(
+                desktop.emit(
+                  LinkEvents.session,
+                  slimmer.encode(update(1, [message('d', id: 'n')], 2)),
+                ),
               );
               return {
                 'items': [message('a', id: 'x'), message('b', id: 'y')],
@@ -607,9 +634,11 @@ void main() {
       await phone.call(LinkMethods.open, {'session': 's'});
       await phone.call(LinkMethods.earlier, {'session': 's', 'count': 2});
       // And one after it, counting them.
-      desktop.emit(
-        LinkEvents.session,
-        slimmer.encode(update(3, [message('e', id: 'o')], 4)),
+      unawaited(
+        desktop.emit(
+          LinkEvents.session,
+          slimmer.encode(update(3, [message('e', id: 'o')], 4)),
+        ),
       );
       await Future<void>.delayed(const Duration(milliseconds: 10));
       expect(events.map((e) => e.name), [
@@ -635,9 +664,11 @@ void main() {
 
       // Closed: what was on its way is not asked for again.
       unawaited(phone.call(LinkMethods.close, {'session': 's'}));
-      desktop.emit(
-        LinkEvents.session,
-        slimmer.encode(update(4, [message('f', id: 'p')], 5)),
+      unawaited(
+        desktop.emit(
+          LinkEvents.session,
+          slimmer.encode(update(4, [message('f', id: 'p')], 5)),
+        ),
       );
       await Future<void>.delayed(const Duration(milliseconds: 10));
       expect(events, hasLength(4));

@@ -1118,6 +1118,194 @@ void main() {
     expect(received.last['live'], isFalse);
   });
 
+  test('with acks, an update that fails to send keeps its seq: no wedge, '
+      'no gap', () async {
+    // The first session frame never reaches the phone; the rest go.
+    final (a, b) = MemoryLinkConnection.pair(
+      a: LinkIdentity.generate().id,
+      b: LinkIdentity.generate().id,
+    );
+    var failSends = 1;
+    final gatedDesktopConn = _GateLinkConnection(
+      b,
+      onSend: (bytes) async {
+        final decoded = jsonDecode(utf8.decode(bytes));
+        if (decoded is Map && decoded['ev'] == LinkEvents.session) {
+          if (failSends > 0) {
+            failSends--;
+            throw const LinkClosedException('down');
+          }
+        }
+      },
+    );
+    final accepted = LinkPeer.accept(gatedDesktopConn);
+    final gatedPhone = await LinkPeer.connect(a);
+    final gatedDesktop = await accepted;
+    addTearDown(gatedPhone.close);
+    addTearDown(gatedDesktop.close);
+    final gatedBridge = WorkspaceBridge(
+      workspace: workspace,
+      peer: gatedDesktop,
+      device: () => const DeviceInfo(name: 'M', kind: 'mac', system: 'macOS'),
+      throttle: const Duration(milliseconds: 5),
+      acks: true,
+      maxInFlight: 1,
+    )..start();
+    addTearDown(gatedBridge.dispose);
+    final received = <Map<String, Object?>>[];
+    final sub = gatedPhone.events
+        .where((e) => e.name == LinkEvents.session)
+        .listen((e) => received.add(e.data! as Map<String, Object?>));
+    addTearDown(sub.cancel);
+
+    final sessionId = WorkspaceBridge.idOf(workspace.threads.first);
+    await gatedBridge.handle(LinkMethods.open, {'session': sessionId});
+
+    final session = workspace.threads.first.session;
+    session.send(const ComposerMessage(text: 'go'));
+
+    // The lost frame goes out whole on retry, with the seq the phone is
+    // waiting for: nothing spent on the failed try, nothing skipped.
+    await Future<void>.delayed(const Duration(milliseconds: 100));
+    expect(received, hasLength(1));
+    expect(received.single['seq'], 1);
+
+    // And updates keep flowing once the phone catches up: never wedged.
+    await gatedPhone.emit(LinkEvents.ack, {'session': sessionId, 'seq': 1});
+    session.send(const ComposerMessage(text: 'go on'));
+    await Future<void>.delayed(const Duration(milliseconds: 100));
+    expect(received.last['seq'], 2);
+  });
+
+  test('a state send that fails leaves the cursor: the next change sends '
+      'it whole again', () async {
+    final bots = Bots(workspace: workspace, folders: MemoryBotFolders());
+    await bots.start();
+    addTearDown(bots.dispose);
+    final (a, b) = MemoryLinkConnection.pair(
+      a: LinkIdentity.generate().id,
+      b: LinkIdentity.generate().id,
+    );
+    var failStates = 0;
+    final gatedDesktopConn = _GateLinkConnection(
+      b,
+      onSend: (bytes) async {
+        final decoded = jsonDecode(utf8.decode(bytes));
+        if (decoded is Map &&
+            decoded['ev'] == LinkEvents.state &&
+            failStates > 0) {
+          failStates--;
+          throw const LinkClosedException('down');
+        }
+      },
+    );
+    final accepted = LinkPeer.accept(gatedDesktopConn);
+    final gatedPhone = await LinkPeer.connect(a);
+    final gatedDesktop = await accepted;
+    addTearDown(gatedPhone.close);
+    addTearDown(gatedDesktop.close);
+    final gatedBridge = WorkspaceBridge(
+      workspace: workspace,
+      peer: gatedDesktop,
+      device: () => const DeviceInfo(name: 'Mac', kind: 'mac', system: 'macOS'),
+      bots: bots,
+      throttle: const Duration(milliseconds: 5),
+    )..start();
+    addTearDown(gatedBridge.dispose);
+    final states = <Map<String, Object?>>[];
+    final sub = gatedPhone.events
+        .where((e) => e.name == LinkEvents.state)
+        .listen((e) => states.add(e.data! as Map<String, Object?>));
+    addTearDown(sub.cancel);
+    await settle();
+    expect(states, hasLength(1));
+
+    // The next change goes out, fails, and goes out whole again: the
+    // cursor only moved once the phone got it.
+    failStates = 1;
+    bots.save(name: 'Mia', identity: '', abilities: {});
+    await settle();
+    await settle();
+    expect(states.length, greaterThanOrEqualTo(2));
+    expect(
+      (states.last['bots'] as List),
+      contains(predicate((bot) => (bot as Map)['name'] == 'Mia')),
+    );
+  });
+
+  test('a group send that fails leaves the cursor: the next message brings '
+      'what was missed, with no gap', () async {
+    final groupWorkspace = Workspace();
+    addTearDown(groupWorkspace.dispose);
+    final bots = Bots(workspace: groupWorkspace, folders: MemoryBotFolders());
+    await bots.start();
+    addTearDown(bots.dispose);
+    bots.groups.tell = (_, _, _) {};
+    final mia = bots.save(name: 'Mia', identity: '', abilities: {});
+    final (a, b) = MemoryLinkConnection.pair(
+      a: LinkIdentity.generate().id,
+      b: LinkIdentity.generate().id,
+    );
+    var failGroups = 0;
+    final gatedDesktopConn = _GateLinkConnection(
+      b,
+      onSend: (bytes) async {
+        final decoded = jsonDecode(utf8.decode(bytes));
+        if (decoded is Map &&
+            decoded['ev'] == LinkEvents.group &&
+            failGroups > 0) {
+          failGroups--;
+          throw const LinkClosedException('down');
+        }
+      },
+    );
+    final accepted = LinkPeer.accept(gatedDesktopConn);
+    final gatedPhone = await LinkPeer.connect(a);
+    final gatedDesktop = await accepted;
+    addTearDown(gatedPhone.close);
+    addTearDown(gatedDesktop.close);
+    final gatedBridge = WorkspaceBridge(
+      workspace: groupWorkspace,
+      peer: gatedDesktop,
+      device: () => const DeviceInfo(name: 'Mac', kind: 'mac', system: 'macOS'),
+      bots: bots,
+      throttle: const Duration(milliseconds: 5),
+    )..start();
+    addTearDown(gatedBridge.dispose);
+    final made = LinkGroup.fromJson(
+      ((await gatedBridge.handle(LinkMethods.saveGroup, {
+                'name': 'g',
+                'members': ['assistant', mia.id],
+              }))!
+              as Map)['group']
+          as Map<String, Object?>,
+    );
+    await gatedBridge.handle(LinkMethods.openGroup, {'group': made.id});
+    final events = <Map<String, Object?>>[];
+    final sub = gatedPhone.events
+        .where((e) => e.name == LinkEvents.group)
+        .listen((e) => events.add(e.data! as Map<String, Object?>));
+    addTearDown(sub.cancel);
+
+    // The first message never arrives: the cursor stays behind it.
+    failGroups = 1;
+    bots.groups.turnEnded(made.id, mia.id, '<bot_say>one</bot_say>');
+    await settle();
+    expect(events, isEmpty);
+
+    // The next message brings both: missed nothing, no gap.
+    bots.groups.turnEnded(made.id, mia.id, '<bot_say>two</bot_say>');
+    await settle();
+    expect(events, hasLength(1));
+    expect(
+      [
+        for (final m in events.single['messages'] as List)
+          LinkGroupMessage.fromJson(m as Map<String, Object?>).from,
+      ],
+      [mia.id, mia.id],
+    );
+  });
+
   test('streaming thinking items use append patches', () {
     final slimmer = LinkSessionSlimmer();
     final t0 = DateTime(2026, 11, 27, 10, 0);
