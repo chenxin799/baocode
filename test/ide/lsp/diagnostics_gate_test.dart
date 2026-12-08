@@ -1,8 +1,6 @@
 // The incremental LSP error gate: baseline snapshots, new-error diffs,
 // and headless degrade (no server, no wait, no hang).
 
-import 'dart:async';
-
 import 'package:baocode/ide/lsp/diagnostics_gate.dart';
 import 'package:baocode/ide/lsp/lsp_protocol.dart';
 import 'package:flutter_test/flutter_test.dart';

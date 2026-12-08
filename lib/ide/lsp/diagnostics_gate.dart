@@ -171,7 +171,7 @@ class LspDiagnosticsGate {
           diagnosticKey(diagnostic),
     };
     if (!_versions.containsKey(key) && services is LanguageDocumentSync) {
-      unawaited(_prewarm(path, key, services));
+      unawaited(_prewarm(path, key, services as LanguageDocumentSync));
     }
   }
 
@@ -215,7 +215,7 @@ class LspDiagnosticsGate {
       // stale errors.
       if (services is LanguageDocumentSync) {
         try {
-          services.closeDocument(key);
+          (services as LanguageDocumentSync).closeDocument(key);
         } on Object {
           // Fail-open: forgetting locally is what matters.
         }

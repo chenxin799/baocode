@@ -323,7 +323,7 @@ ${_shellNote(session)}- ${_search(session)} Keep a search narrow (a folder, a fi
         'isImage': false,
         'exitCode': code,
         if (timedOut) 'timedOut': true,
-        if (savedTo != null) 'outputFile': savedTo,
+        'outputFile': ?savedTo,
       },
     );
   }

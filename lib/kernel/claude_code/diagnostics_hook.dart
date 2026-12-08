@@ -23,13 +23,12 @@ import 'project_verify.dart';
 /// a stop goes through, or when the next user turn begins.
 class DiagnosticsHook implements TurnDiagnosticsHook {
   DiagnosticsHook({
-    required LspDiagnosticsGate Function(String cwd) gateOf,
+    required this._gateOf,
     required this.cwd,
     this.maxStopBlocks = 1,
     ProjectVerifyFileReader? readVerify,
     ProjectVerifyRunner? runVerify,
-  }) : _gateOf = gateOf,
-       _readVerify = readVerify ?? defaultVerifyFileReader,
+  }) : _readVerify = readVerify ?? defaultVerifyFileReader,
        _runVerify = runVerify ?? defaultVerifyRunner;
 
   /// The project root the agent works in.
