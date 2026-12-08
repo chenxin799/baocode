@@ -38,7 +38,7 @@ LinkRequestHandler desktopAnswers(LinkPeer Function() peer) =>
         case LinkMethods.read:
           // Events while the file is on its way.
           for (var i = 0; i < 50; i++) {
-            peer().emit(LinkEvents.state, {'n': i});
+            unawaited(peer().emit(LinkEvents.state, {'n': i}));
           }
           return {'text': 'y' * (3 << 20)};
         case LinkMethods.download:

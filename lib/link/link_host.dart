@@ -280,6 +280,10 @@ class LinkHost extends ChangeNotifier {
   /// endpoint (e.g. after sleep/wake or VPN/TUN changes).
   final Duration relayHeal;
 
+  /// How long a replaced connection's peer may take to close before it
+  /// is left to finish on its own: the new connection never waits on it.
+  static const closeOldPeer = Duration(seconds: 2);
+
   bool get supported => platform != null;
 
   late LinkIdentity _identity;
@@ -547,7 +551,7 @@ class LinkHost extends ChangeNotifier {
     _device = await platform.device();
     if (save) await _save();
     notifyListeners();
-    if (_enabled) await _start();
+    if (_enabled) await _restart();
     _syncPush();
   }
 
@@ -680,7 +684,7 @@ class LinkHost extends ChangeNotifier {
     notifyListeners();
     _syncPush();
     if (enabled) {
-      await _start();
+      await _restart();
     } else {
       await _stop();
     }
@@ -799,8 +803,7 @@ class LinkHost extends ChangeNotifier {
     unawaited(_save());
     notifyListeners();
     if (_enabled && !listEquals(beforeExternal, afterExternal)) {
-      await _stop();
-      await _start();
+      await _restart();
     }
     return true;
   }
@@ -823,8 +826,7 @@ class LinkHost extends ChangeNotifier {
     unawaited(_save());
     notifyListeners();
     if (_enabled && (always || !listEquals(bound, _bound))) {
-      await _stop();
-      await _start();
+      await _restart();
     }
   }
 
@@ -924,8 +926,7 @@ class LinkHost extends ChangeNotifier {
       if (reachable) {
         appEvent('link', 'relay offline while reachable; rebinding endpoint');
         debugPrint('link: relay offline while reachable, rebinding endpoint');
-        await _stop();
-        if (_enabled && !_disposed) await _start();
+        await _restart();
         return;
       }
     } finally {
@@ -978,8 +979,7 @@ class LinkHost extends ChangeNotifier {
           'now ${list[i]}',
         );
         _active = i;
-        await _stop();
-        await _start();
+        await _restart();
         return;
       }
     } finally {
@@ -1001,6 +1001,50 @@ class LinkHost extends ChangeNotifier {
   }
 
   // --- On the network ---------------------------------------------------------
+
+  /// Endpoint work in flight, in order: stops, starts and restarts never
+  /// run at once.
+  Future<void> _endpointWork = Future.value();
+
+  /// [work] after whatever endpoint work is in flight, in order. Never
+  /// lets a failure break the chain for whoever is next.
+  Future<void> _serialized(Future<void> Function() work) {
+    final previous = _endpointWork;
+    final task = previous.then((_) => work(), onError: (_) => work());
+    _endpointWork = task.then((_) {}, onError: (_) {});
+    return task;
+  }
+
+  /// A restart ([_stopNow] then [_start]) in flight: concurrent heals,
+  /// fallbacks and settings changes share it instead of each rebinding
+  /// the same endpoint id, which kicks the others off.
+  Future<void>? _restarting;
+
+  /// Stops and starts the endpoint again, serialized with every other
+  /// endpoint work: while one restart is in flight, another waits for it
+  /// instead of binding twice.
+  Future<void> _restart() async {
+    final ongoing = _restarting;
+    if (ongoing != null) {
+      try {
+        await ongoing;
+      } on Object {
+        // Whoever restarted first reports it; the endpoint is rebound or
+        // off either way, which is what waiting was about.
+      }
+      return;
+    }
+    final restart = _serialized(() async {
+      await _stopNow();
+      if (_enabled && !_disposed) await _start();
+    });
+    _restarting = restart;
+    try {
+      await restart;
+    } finally {
+      if (identical(_restarting, restart)) _restarting = null;
+    }
+  }
 
   Future<void> _start() async {
     final platform = this.platform;
@@ -1041,9 +1085,11 @@ class LinkHost extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> _stop() async {
-    final node = _node;
-    _node = null;
+  /// The endpoint down, serialized with restarts: never halfway while
+  /// another rebinds it.
+  Future<void> _stop() => _serialized(_stopNow);
+
+  Future<void> _stopNow() async {
     _cancelRecheck();
     _cancelHeal();
     await _accepting?.cancel();
@@ -1053,15 +1099,37 @@ class LinkHost extends ChangeNotifier {
     if (screenHost.isActive) {
       await screenHost.stopAll();
     }
+    // A phone comparing codes is told first, not left waiting: pairing is
+    // over with the endpoint (before its connection goes down, so the
+    // answer still reaches it).
+    if (_pending case final pending?) {
+      _pending = null;
+      if (pending._confirmed case final confirmed?
+          when !confirmed.isCompleted) {
+        confirmed.completeError(
+          const LinkRemoteException(LinkErrors.unpaired, 'Not pairing now'),
+        );
+      }
+    }
     for (final connection in [..._connections]) {
       await connection.peer.close();
     }
     _connections.clear();
     _offer = null;
     _expiry?.cancel();
-    _pending = null;
     _info = null;
-    await node?.close();
+    // The old endpoint fully closed, with a wait, before a new one may
+    // bind the same id: two nodes never answer as one.
+    final node = _node;
+    if (node != null) {
+      try {
+        await node.close().timeout(const Duration(seconds: 5));
+      } on TimeoutException {
+        debugPrint('link: the old endpoint took too long to close');
+      } finally {
+        if (identical(_node, node)) _node = null;
+      }
+    }
     _status = LinkHostStatus.off;
     notifyListeners();
   }
@@ -1196,7 +1264,7 @@ class LinkHost extends ChangeNotifier {
     unawaited(screenHost.stopForPeer(phone.id));
     for (final connection in [..._connections]) {
       if (connection.phone?.id == phone.id) {
-        connection.peer.emit(LinkEvents.unpaired);
+        unawaited(connection.peer.emit(LinkEvents.unpaired));
         unawaited(connection.peer.close());
       }
     }
@@ -1397,10 +1465,21 @@ class LinkHost extends ChangeNotifier {
     PairedPhone phone, {
     bool acks = false,
   }) {
-    // One connection a phone: an older one is gone, not closed yet.
+    // One connection a phone: an older one is retired first, so its
+    // bridge never follows beside this one, sending everything twice.
     for (final other in [..._connections]) {
       if (other != connection && other.phone?.id == phone.id) {
-        unawaited(other.peer.close());
+        other.bridge?.dispose();
+        other.bridge = null;
+        _connections.remove(other);
+        // Closed with a wait, in the background: a stuck close never
+        // holds up the new connection.
+        unawaited(
+          other.peer.close().timeout(closeOldPeer).then(
+            (_) {},
+            onError: (_) {},
+          ),
+        );
       }
     }
     connection.peer.onChannel = (method, params, channel) {

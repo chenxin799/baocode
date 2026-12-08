@@ -388,6 +388,10 @@ abstract final class LinkLimits {
   /// A piece's bytes ([LinkPieces]): one message each, well under a
   /// message's most.
   static const piece = 1024 * 1024;
+
+  /// A control message's bytes, the most iroh carries on a stream
+  /// (MAX_MESSAGE, 32MB): [LinkPeer.emit] sends nothing past it.
+  static const message = 32 * 1024 * 1024;
 }
 
 /// A task an agent left running beside the conversation: a command, a

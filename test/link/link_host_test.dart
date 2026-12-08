@@ -108,6 +108,49 @@ void main() {
     expect(device.relays, contains(defaultLinkRelays.first));
   });
 
+  test('concurrent settings changes restart the endpoint once, not twice',
+      () async {
+    await host.setEnabled(true);
+    final binds = platform.binds;
+    // Both restart at once: the second shares the first's, rather than
+    // binding the same endpoint id a second time and kicking it off.
+    await Future.wait([
+      host.setLinkPort(51001),
+      host.setLinkPort(51002),
+    ]);
+    expect(platform.binds, binds + 1);
+    // The one bind carries the latest settings.
+    expect(host.linkPort, 51002);
+    expect(platform.boundPort, 51002);
+  });
+
+  test('stopping ends a pairing left hanging: the phone is told, not left',
+      () async {
+    await host.beginPairing();
+    final peer = await connect(phone);
+    addTearDown(peer.close);
+    final hello = await peer.call(LinkMethods.hello, {
+      'name': 'iPhone',
+      'system': 'iOS 26.1',
+      'request': true,
+    }) as Map;
+    expect(hello['pairing'], isTrue);
+    expect(hello['approval'], isTrue);
+    expect(host.pending, isNotNull);
+    // The phone compares codes: its confirm waits on the desktop.
+    final confirming = peer.call(LinkMethods.confirm);
+    await host.setEnabled(false);
+    // Told pairing is over (not left hanging): either the unpaired answer
+    // or the connection going down with the endpoint.
+    await expectLater(
+      confirming.timeout(const Duration(seconds: 5)),
+      throwsA(
+        anyOf([isA<LinkRemoteException>(), isA<LinkClosedException>()]),
+      ),
+    );
+    expect(host.pending, isNull);
+  });
+
   test('the offer tells where the desktop is: relays, addresses', () async {
     final offer = (await host.beginPairing())!;
     expect(offer.id, host.id);

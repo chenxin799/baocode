@@ -413,12 +413,20 @@ class WorkspaceBridge {
             if (message.seq > sent) message,
         ];
         if (fresh.isEmpty) continue;
-        _groupsOpen[id] = fresh.last.seq;
+        // The cursor only moves once the phone got what follows it: what
+        // is not sent is sent again on the next change, with no gap.
+        final cursor = fresh.last.seq;
         groups.seen(id);
-        peer.emit(LinkEvents.group, {
-          'group': id,
-          'messages': [for (final message in fresh) message.toJson()],
-        });
+        unawaited(
+          peer.emit(LinkEvents.group, {
+            'group': id,
+            'messages': [for (final message in fresh) message.toJson()],
+          }).then((ok) {
+            if (!ok || _disposed) return;
+            final have = _groupsOpen[id];
+            if (have == null || cursor > have) _groupsOpen[id] = cursor;
+          }),
+        );
       }
     }
     _stateChanged();
@@ -506,13 +514,20 @@ class WorkspaceBridge {
     if (_disposed || _stateSending) return;
     final json = state().toJson();
     if (_stateSent != null && _jsonEquals(json, _stateSent)) return;
-    _stateSent = json;
     _stateSending = true;
     _stateDirty = false;
     unawaited(
-      peer.emit(LinkEvents.state, json).whenComplete(() {
+      peer.emit(LinkEvents.state, json).then((ok) {
         _stateSending = false;
-        if (_stateDirty && !_disposed) {
+        if (_disposed) return;
+        // Only what the phone got is what it has ([state] is whole, so
+        // the next change sends all of it again, with no gap).
+        if (ok) {
+          _stateSent = json;
+        } else {
+          _stateDirty = true;
+        }
+        if (_stateDirty) {
           _stateDirty = false;
           _stateChanged();
         }
@@ -535,16 +550,49 @@ class WorkspaceBridge {
       }
       follow.dispose();
       final fresh = _follows[id] = follow.over(thread.session);
-      peer.emit(LinkEvents.session, fresh.start());
+      unawaited(peer.emit(LinkEvents.session, fresh.start()));
     }
   }
 
   // --- Requests -------------------------------------------------------------
 
   /// The phones' messages taken, by phone and message id, with what they
-  /// were answered: for the last [_takenKept], whatever the connection.
-  static final Map<String, Future<Object?>> _taken = {};
+  /// were answered and when: for the last [_takenKept], whatever the
+  /// connection.
+  static final Map<String, ({Future<Object?> answer, DateTime at})> _taken =
+      {};
   static const _takenKept = 200;
+
+  /// How long a taken message's answer is kept: sent again within it (its
+  /// answer lost on the way, the connection dropped) is answered as it
+  /// was, not taken twice; afterwards it may be taken anew.
+  static const _takenFor = Duration(minutes: 10);
+
+  /// What [key] was answered, null when it was never taken or is no
+  /// longer kept.
+  static Future<Object?>? _took(String key) {
+    if (_taken[key] case final taken?) {
+      if (DateTime.now().difference(taken.at) <= _takenFor) {
+        return taken.answer;
+      }
+      _taken.remove(key);
+    }
+    return null;
+  }
+
+  /// Remembers [answer] as what [key] was answered with: answered as it
+  /// was when sent again, not taken twice.
+  static Future<Object?> _taking(String key, Future<Object?> answer) async {
+    _taken[key] = (answer: answer, at: DateTime.now());
+    if (_taken.length > _takenKept) _taken.remove(_taken.keys.first);
+    try {
+      return await answer;
+    } on Object {
+      // Not taken (refused, the agent busy): it may be sent again.
+      _taken.remove(key);
+      rethrow;
+    }
+  }
 
   /// Where the user writes to [thread] from, as its agent is told: the
   /// phone; for a bot, nothing (its prompt has it so already).
@@ -646,16 +694,8 @@ class WorkspaceBridge {
           _ => null,
         };
         if (key == null) return _send(params);
-        if (_taken[key] case final taken?) return taken;
-        final taking = _taken[key] = _send(params);
-        if (_taken.length > _takenKept) _taken.remove(_taken.keys.first);
-        try {
-          return await taking;
-        } on Object {
-          // Not taken (the agent busy…): it may be sent again.
-          _taken.remove(key);
-          rethrow;
-        }
+        if (_took(key) case final taken?) return taken;
+        return _taking(key, _send(params));
       case LinkMethods.edit:
         final thread = _thread(params['session']);
         final index = _messageAt(thread, params);
@@ -977,7 +1017,7 @@ class WorkspaceBridge {
           _ => null,
         };
         if (key != null) {
-          if (_taken[key] case final taken?) return taken;
+          if (_took(key) case final taken?) return taken;
         }
         // Kept before its pictures are made smaller: one sent again
         // meanwhile is answered as it, not taken twice.
@@ -993,15 +1033,7 @@ class WorkspaceBridge {
           };
         }();
         if (key == null) return answer;
-        _taken[key] = answer;
-        if (_taken.length > _takenKept) _taken.remove(_taken.keys.first);
-        try {
-          return await answer;
-        } on Object {
-          // Not taken: it may be sent again.
-          _taken.remove(key);
-          rethrow;
-        }
+        return _taking(key, answer);
       case LinkMethods.groupImage:
         final image = _groups().image(
           _group(params['group']).id,
@@ -1272,8 +1304,17 @@ class WorkspaceBridge {
     if (bytes.length > LinkLimits.upload) {
       return {'tooLarge': true, 'size': bytes.length};
     }
-    final (:files, :path) = await _uploadPath(project, params['name']);
-    await files.writeBytes(path, bytes);
+    final (:files, :path, :dir) = await _uploadPath(
+      project,
+      params['name'],
+    );
+    try {
+      await files.writeBytes(path, bytes);
+    } on Object {
+      // A failed write leaves no orphan folder of its own behind.
+      await _dropUploadDir(files, path, dir);
+      rethrow;
+    }
     return {'path': path};
   }
 
@@ -1286,14 +1327,23 @@ class WorkspaceBridge {
     final pieces =
         LinkPeer.piecesOf(params) ??
         (throw const LinkRemoteException('bad', 'No pieces'));
-    final (:files, :path) = await _uploadPath(project, params['name']);
-    await writePiecesThrough(files, path, pieces.bytes);
+    final (:files, :path, :dir) = await _uploadPath(
+      project,
+      params['name'],
+    );
+    try {
+      await writePiecesThrough(files, path, pieces.bytes);
+    } on Object {
+      // A failed or cancelled write leaves no orphan folder behind.
+      await _dropUploadDir(files, path, dir);
+      rethrow;
+    }
     return {'path': path};
   }
 
   /// Where a file the phone sends, [name], goes for [project]'s agent
   /// ([uploadsOf]): in a folder of its own, so that it keeps its name.
-  Future<({IdeFileService files, String path})> _uploadPath(
+  Future<({IdeFileService files, String path, String dir})> _uploadPath(
     Project project,
     Object? name,
   ) async {
@@ -1314,7 +1364,28 @@ class WorkspaceBridge {
         // Made before.
       }
     }
-    return (files: files, path: paths.join(into, uploadName(name)));
+    return (
+      files: files,
+      path: paths.join(into, uploadName(name)),
+      dir: into,
+    );
+  }
+
+  /// Removes [path] and its own folder [dir] ([_uploadPath] made that
+  /// folder for it alone), left by a failed or cancelled write: never
+  /// what was there before it.
+  static Future<void> _dropUploadDir(
+    IdeFileService files,
+    String path,
+    String dir,
+  ) async {
+    for (final target in [path, dir]) {
+      try {
+        await files.delete(target);
+      } on Object {
+        // Gone already, or never made: nothing left either way.
+      }
+    }
   }
 
   /// [name], the phone's for a file it sends, as one to keep it by on any
@@ -1787,6 +1858,10 @@ class _Follow {
   int _acked = 0;
   bool _sending = false;
   bool _dirty = false;
+
+  /// Sends that failed in a row: the next retry waits longer with every
+  /// one, so a dead stream neither wedges [_paused] nor spins.
+  int _failures = 0;
   DateTime? _lastSent;
   bool _attached = false;
   bool _listening = false;
@@ -2118,6 +2193,16 @@ class _Follow {
     unawaited(_flushAsync());
   }
 
+  /// Flushes again after a failed send: twice [throttle], doubling with
+  /// every failure in a row, five seconds at most.
+  void _scheduleBackoff() {
+    if (_disposed || _paused || _timer != null) return;
+    var delay = throttle * (1 << _failures.clamp(0, 4));
+    const most = Duration(seconds: 5);
+    if (delay > most) delay = most;
+    _timer = Timer(delay, _flush);
+  }
+
   void _finishPreparing(Completer<void> preparing) {
     // Clear `_preparing` before completing the future: `earlier()` loops on
     // `while (_preparing != null) { await _preparing; }`, so leaving a
@@ -2133,6 +2218,17 @@ class _Follow {
     _dirty = false;
     final preparing = Completer<void>();
     _preparing = preparing.future;
+    // What the phone was last sent: only moved on once it got the update
+    // ([_update] moves it first), so a send that fails resends from where
+    // the phone is, with no gap and no seq spent on thin air.
+    final sent = _sent;
+    final sentEncoded = _sentEncoded;
+    final restSent = _restSent;
+    final before = _before;
+    final wasFull = _wasFull;
+    final from = _from;
+    final prependedSeen = _prependedSeen;
+    var failed = false;
     try {
       final uncached = _uncachedPendingImages();
       if (uncached.isNotEmpty) {
@@ -2148,17 +2244,44 @@ class _Follow {
         before: full ? null : _before,
       );
       if (_disposed) return;
-      if (acks) wire['seq'] = ++_seq;
+      // Spent only once the phone got the update: what is not sent keeps
+      // its seq, so [_paused] cannot wedge on a frame never received.
+      if (acks) wire['seq'] = _seq + 1;
       _lastSent = DateTime.now();
       final emitFuture = peer.emit(LinkEvents.session, wire);
       _finishPreparing(preparing);
-      await emitFuture;
+      if (await emitFuture) {
+        if (acks) _seq++;
+        _failures = 0;
+      } else {
+        failed = true;
+      }
     } finally {
       _finishPreparing(preparing);
       _sending = false;
+      if (failed && !_disposed) {
+        // Not sent: back to where the phone is (the slimmer too: reset,
+        // so the next try sends a whole update, not slimmed against one
+        // never received), and flush again, later and later while it
+        // fails, so a dead stream neither wedges nor spins.
+        _sent = sent;
+        _sentEncoded = sentEncoded;
+        _restSent = restSent;
+        _before = before;
+        _wasFull = wasFull;
+        _from = from;
+        _prependedSeen = prependedSeen;
+        _slimmer = LinkSessionSlimmer();
+        _failures++;
+        _dirty = true;
+      }
       if (_dirty && !_disposed && !_paused) {
         _dirty = false;
-        _schedule();
+        if (failed) {
+          _scheduleBackoff();
+        } else {
+          _schedule();
+        }
       }
     }
   }
@@ -2166,6 +2289,8 @@ class _Follow {
   void ack(int seq) {
     if (_disposed || seq <= _acked || seq > _seq) return;
     _acked = seq;
+    // The phone got this far: the way is open, whatever failed before.
+    _failures = 0;
     if (_dirty && !_paused) {
       _dirty = false;
       _schedule();

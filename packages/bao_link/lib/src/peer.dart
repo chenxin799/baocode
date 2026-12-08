@@ -556,14 +556,35 @@ class LinkPeer {
     _ => throw const LinkRemoteException('failed', 'Bad answer'),
   };
 
-  /// Tells the other end [name]; completes once handed to the stream
-  /// (subject to its flow control).
-  Future<void> emit(String name, [Object? data]) =>
-      isClosed ? Future.value() : _write(_control, {'ev': name, 'p': data});
+  /// Tells the other end [name]: true once handed to the stream (subject
+  /// to its flow control), false when closed underneath or too large to
+  /// send. A failed send never throws: the connection's end reaches
+  /// [_listen], which closes the peer. A message past [LinkLimits.message]
+  /// is never attempted: iroh's own most (MAX_MESSAGE, 32MB).
+  Future<bool> emit(String name, [Object? data]) {
+    if (isClosed) return Future.value(false);
+    return _write(_control, {'ev': name, 'p': data});
+  }
 
-  Future<void> _write(LinkStream stream, Map<String, Object?> message) => stream
-      .send(Uint8List.fromList(utf8.encode(jsonEncode(message))))
-      .catchError((Object _) {});
+  /// [message] onto [stream]: true once it is on its way, false when it
+  /// was not (the stream ended underneath, or the message is past
+  /// [LinkLimits.message]). Never throws: a failed send is the caller's
+  /// to retry, not an uncaught asynchronous crash.
+  Future<bool> _write(LinkStream stream, Map<String, Object?> message) async {
+    final bytes = Uint8List.fromList(utf8.encode(jsonEncode(message)));
+    // Past iroh's own most (MAX_MESSAGE): never attempted, which would
+    // only break the stream; the caller sees it as not sent.
+    if (bytes.length > LinkLimits.message) return false;
+    try {
+      await stream.send(bytes);
+      return true;
+    } on Object {
+      // Ended underneath (or anything else): the connection's end
+      // reaches [_listen], which closes the peer. Not sent, but nothing
+      // is lost that retry would not already cover.
+      return false;
+    }
+  }
 
   static Object? _decode(Uint8List bytes) {
     try {
@@ -581,8 +602,8 @@ class LinkPeer {
       case {'id': final int id, 'm': final String method}:
         unawaited(
           _answer(method, message['p']).then((answer) {
-            if (isClosed) return;
-            _write(_control, {
+            if (isClosed) return false;
+            return _write(_control, {
               'id': id,
               // Pieces go on a stream of their own, not this one.
               ...answer['r'] is LinkPieces
