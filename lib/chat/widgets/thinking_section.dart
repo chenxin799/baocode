@@ -123,7 +123,10 @@ class _ThinkingSectionState extends State<ThinkingSection> {
     if (ticking == (_clock != null)) return;
     _clock?.cancel();
     _clock = ticking
-        ? Timer.periodic(const Duration(seconds: 1), (_) => setState(() {}))
+        ? Timer.periodic(const Duration(seconds: 1), (_) {
+            if (!mounted) return;
+            setState(() {});
+          })
         : null;
   }
 

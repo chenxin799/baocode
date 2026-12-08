@@ -133,6 +133,25 @@ class ModelProxy {
   WatchedServerSocket? _sockets;
   HttpClient? _client;
 
+  /// The requests being answered: [close] waits for them to drain.
+  final Set<Future<void>> _inFlight = {};
+
+  /// What answers new connections: cancelled by [close], so no new request
+  /// starts while the in-flight ones drain.
+  StreamSubscription<HttpRequest>? _serving;
+
+  /// How long [close] lets in-flight requests drain before forcing.
+  static const closeGrace = Duration(seconds: 3);
+
+  /// How long an upstream's response stream may go without a chunk before
+  /// it is given up on ([_UpstreamIdleTimeout]): a stuck upstream must not
+  /// hold a connection and its metering forever.
+  static const streamIdleTimeout = Duration(seconds: 120);
+
+  /// Shortened in tests to try the idle timeout quickly.
+  @visibleForTesting
+  static Duration? idleTimeoutForTest;
+
   /// Where [providerId]'s requests go, the proxy started if not yet.
   Future<ProxyEndpoint> endpoint(String providerId) async {
     final server = await (_server ??= _bind());
@@ -148,7 +167,7 @@ class ModelProxy {
       0,
     );
     final server = HttpServer.listenOn(sockets);
-    server.listen((request) => unawaited(_handle(request)));
+    _serving = server.listen((request) => unawaited(_handle(request)));
     return server;
   }
 
@@ -161,6 +180,20 @@ class ModelProxy {
   }
 
   Future<void> close() async {
+    // No new request starts; the in-flight ones drain, briefly.
+    final serving = _serving;
+    _serving = null;
+    await serving?.cancel();
+    if (_inFlight.isNotEmpty) {
+      try {
+        await Future.wait([
+          for (final answering in _inFlight.toList())
+            answering.then<void>((_) {}, onError: (_) {}),
+        ]).timeout(closeGrace);
+      } on TimeoutException {
+        // Still stuck: forced below.
+      }
+    }
     final server = await _server;
     _server = null;
     await server?.close(force: true);
@@ -174,8 +207,11 @@ class ModelProxy {
 
   bool _authorized(HttpRequest request) {
     final bearer = request.headers.value(HttpHeaders.authorizationHeader);
+    // The scheme is case-insensitive (RFC 9110); the token is compared in
+    // constant time.
     final given = switch (bearer) {
-      final value? when value.startsWith('Bearer ') => value.substring(7),
+      final value? when value.toLowerCase().startsWith('bearer ') =>
+        value.substring(7),
       _ => request.headers.value('x-api-key'),
     };
     return given != null && _same(given.trim(), token);
@@ -200,10 +236,14 @@ class ModelProxy {
 
   static UsageTrace? get _trace => _slot?.trace;
 
-  Future<void> _handle(HttpRequest request) => runZoned(
-    () => _answer(request),
-    zoneValues: {_slotKey: _Slot(_sockets?.endOf(request))},
-  );
+  Future<void> _handle(HttpRequest request) {
+    final answering = runZoned(
+      () => _answer(request),
+      zoneValues: {_slotKey: _Slot(_sockets?.endOf(request))},
+    );
+    _inFlight.add(answering);
+    return answering.whenComplete(() => _inFlight.remove(answering));
+  }
 
   /// [upstream] given up on when Claude Code is (its connection to
   /// [response] closed) before it is answered: after, see [_whileClient].
@@ -216,10 +256,65 @@ class ModelProxy {
     unawaited(_slot?.gone?.then(drop));
   }
 
+  /// An upstream's [answer], given up on ([_UpstreamIdleTimeout]) when no
+  /// chunk arrives for [streamIdleTimeout]: a stuck upstream must not hold
+  /// the connection forever.
+  static Stream<List<int>> _watchIdle(Stream<List<int>> answer) {
+    late final StreamController<List<int>> out;
+    StreamSubscription<List<int>>? reading;
+    Timer? idle;
+    void arm() {
+      idle?.cancel();
+      idle = Timer(idleTimeoutForTest ?? streamIdleTimeout, () {
+        unawaited(reading?.cancel());
+        if (!out.isClosed) {
+          out
+            ..addError(const _UpstreamIdleTimeout())
+            ..close();
+        }
+      });
+    }
+
+    out = StreamController(
+      onListen: () {
+        arm();
+        reading = answer.listen(
+          (chunk) {
+            arm();
+            out.add(chunk);
+          },
+          onError: (Object error, StackTrace stack) {
+            idle?.cancel();
+            out.addError(error, stack);
+          },
+          onDone: () {
+            idle?.cancel();
+            out.close();
+          },
+        );
+      },
+      // Held by the client, not the upstream: the upstream may still answer.
+      onPause: () {
+        idle?.cancel();
+        reading?.pause();
+      },
+      onResume: () {
+        reading?.resume();
+        arm();
+      },
+      onCancel: () {
+        idle?.cancel();
+        return reading?.cancel();
+      },
+    );
+    return out.stream;
+  }
+
   /// An upstream's [answer], ended in error when Claude Code gives up on
   /// the request: let go of then, its connection closed (an answer under
   /// way is not ended by aborting its request).
   static Stream<List<int>> _whileClient(Stream<List<int>> answer) {
+    answer = _watchIdle(answer);
     final gone = _slot?.gone;
     if (gone == null) return answer;
     StreamSubscription<List<int>>? reading;
@@ -377,6 +472,17 @@ class ModelProxy {
     } on FormatException catch (error) {
       meter?.fail('The request is not JSON: ${error.message}');
       await _fail(response, 400, 'The request is not JSON: ${error.message}');
+    } on _UpstreamIdleTimeout catch (error) {
+      // No chunk for a while: the upstream is stuck. Answered 504 when
+      // nothing went out yet, an `error` event when streaming (see _fail).
+      if (slot.left) {
+        meter?.cancel();
+        await response.close().catchError((_) {});
+      } else {
+        debugPrint('Model proxy: $error');
+        meter?.fail('$error');
+        await _fail(response, 504, '$error');
+      }
     } on Object catch (error) {
       if (slot.left) {
         // Given up on by Claude Code, its upstream request with it; closed
@@ -1704,11 +1810,48 @@ class ModelProxy {
   ) async {
     try {
       await _json(response, status, anthropicError(status, message));
+    } on StateError {
+      // Headers already sent (200, streaming): setting the status throws
+      // ("Header already sent"). The truncated output must not pass as
+      // complete: ends the stream with an `error` event instead. The meter
+      // already records the failure at each call site.
+      await _failStreamed(response, status, message);
+    } on HttpException {
+      // Sent, then lost: same as above.
+      await _failStreamed(response, status, message);
     } on Object {
       // Already answered, or the client gone.
       await response.close().catchError((_) {});
     }
   }
+
+  /// Ends [response], already streaming (200 went out), with an `error`
+  /// event: the client must not take the truncated output as complete.
+  static Future<void> _failStreamed(
+    HttpResponse response,
+    int status,
+    String message,
+  ) async {
+    try {
+      response.write(
+        'event: error\n'
+        'data: ${jsonEncode(anthropicError(status, message))}\n\n',
+      );
+      await response.close();
+    } on Object {
+      // The client gone.
+      await response.close().catchError((_) {});
+    }
+  }
+}
+
+/// An upstream's response stream gave no chunk for [streamIdleTimeout]:
+/// it is stuck.
+class _UpstreamIdleTimeout implements Exception {
+  const _UpstreamIdleTimeout();
+
+  @override
+  String toString() => 'The upstream stopped answering (idle timeout)';
 }
 
 /// A web search tool's request whose model is not known to run the tool

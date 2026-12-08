@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -29,6 +30,10 @@ class FakeUpstream {
   /// The status, and the lines of the answer.
   (int, List<String>) Function(Object? body) reply = (_) => (200, const []);
 
+  /// Answers a request itself, when set, instead of [reply]: for stalls,
+  /// breaks and other tricks a status with lines cannot say.
+  Future<void> Function(HttpRequest request, Object? body)? handle;
+
   String get base => 'http://127.0.0.1:${_server.port}/v1';
 
   Future<void> _handle(HttpRequest request) async {
@@ -42,6 +47,10 @@ class FakeUpstream {
       headers: headers,
       body: body,
     ));
+    if (handle case final raw?) {
+      await raw(request, body);
+      return;
+    }
     final (status, lines) = reply(body);
     request.response.statusCode = status;
     for (final line in lines) {
@@ -396,6 +405,201 @@ void main() {
       'error': {'type': 'authentication_error', 'message': 'HTTP 401: bad key'},
     });
     expect(errors, ['HTTP 401: bad key']);
+  });
+
+  test('the token goes in a bearer of any case', () async {
+    for (final scheme in ['Bearer', 'bearer', 'BEARER', 'bEaReR']) {
+      final answer = await post(
+        await messages('/count_tokens'),
+        {
+          'model': 'gpt-5',
+          'messages': [
+            {'role': 'user', 'content': 'hi'},
+          ],
+        },
+        headers: {'authorization': '$scheme tok'},
+      );
+      expect(answer.status, 200, reason: scheme);
+    }
+    final wrong = await post(
+      await messages('/count_tokens'),
+      {
+        'model': 'gpt-5',
+        'messages': [
+          {'role': 'user', 'content': 'hi'},
+        ],
+      },
+      headers: {'authorization': 'bearer tik'},
+    );
+    expect(wrong.status, 401);
+  });
+
+  test('an upstream lost mid-stream ends the stream with an error '
+      'event', () async {
+    // A chunk, then the connection dies with the body promised but unsent.
+    upstream.handle = (request, _) async {
+      request.response.statusCode = 200;
+      request.response.contentLength = 1 << 20;
+      request.response.write(
+        'data: {"id":"c1","object":"chat.completion.chunk","created":1,'
+        '"model":"gpt-5","choices":[{"index":0,"delta":{"role":"assistant",'
+        '"content":"Reading."},"finish_reason":null}]}\n\n',
+      );
+      await request.response.flush();
+      await request.response.close();
+    };
+    final answer = await post(
+      await messages(),
+      {
+        'model': 'gpt-5',
+        'stream': true,
+        'messages': [
+          {'role': 'user', 'content': 'hi'},
+        ],
+      },
+      headers: {'authorization': 'Bearer tok'},
+    );
+    // Headers went out as 200 before the break: the truncation is flagged
+    // in the stream, not passed as a complete answer.
+    expect(answer.status, 200);
+    expect(answer.text, contains('event: error\n'));
+    expect(answer.data.last['type'], 'error');
+  });
+
+  test('an upstream gone quiet streaming is ended with an error '
+      'event', () async {
+    ModelProxy.idleTimeoutForTest = const Duration(milliseconds: 100);
+    // Held open past the test's end, unless let go of below.
+    final hang = Completer<void>();
+    addTearDown(() {
+      if (!hang.isCompleted) hang.complete();
+    });
+    try {
+      upstream.handle = (request, _) async {
+        request.response.statusCode = 200;
+        request.response.write(
+          'data: {"id":"c1","object":"chat.completion.chunk","created":1,'
+          '"model":"gpt-5","choices":[{"index":0,"delta":{"role":"assistant",'
+          '"content":"Reading."},"finish_reason":null}]}\n\n',
+        );
+        await request.response.flush();
+        // Then nothing: the idle timeout fires mid-stream.
+        await hang.future;
+        try {
+          await request.response.close();
+        } on Object {
+          // The proxy gave up on this request long ago.
+        }
+      };
+      final answer = await post(
+        await messages(),
+        {
+          'model': 'gpt-5',
+          'stream': true,
+          'messages': [
+            {'role': 'user', 'content': 'hi'},
+          ],
+        },
+        headers: {'authorization': 'Bearer tok'},
+      );
+      expect(answer.status, 200);
+      expect(answer.text, contains('event: error\n'));
+      expect(answer.data.last['type'], 'error');
+      hang.complete();
+    } finally {
+      ModelProxy.idleTimeoutForTest = null;
+    }
+  });
+
+  test('an upstream gone quiet answering is answered 504', () async {
+    ModelProxy.idleTimeoutForTest = const Duration(milliseconds: 100);
+    final hang = Completer<void>();
+    addTearDown(() {
+      if (!hang.isCompleted) hang.complete();
+    });
+    try {
+      upstream.handle = (request, _) async {
+        request.response.statusCode = 200;
+        request.response.write(' ');
+        await request.response.flush();
+        // Headers and a byte, then nothing: the idle timeout fires first.
+        await hang.future;
+        try {
+          await request.response.close();
+        } on Object {
+          // The proxy gave up on this request long ago.
+        }
+      };
+      final answer = await post(
+        await messages(),
+        {
+          'model': 'gpt-5',
+          'messages': [
+            {'role': 'user', 'content': 'hi'},
+          ],
+        },
+        headers: {'authorization': 'Bearer tok'},
+      );
+      expect(answer.status, 504);
+      expect(jsonDecode(answer.text)['error']['type'], 'api_error');
+    } finally {
+      ModelProxy.idleTimeoutForTest = null;
+    }
+  });
+
+  test('close lets an in-flight request drain', () async {
+    // Held open for close to wait on, then let through.
+    final hang = Completer<void>();
+    addTearDown(() {
+      if (!hang.isCompleted) hang.complete();
+    });
+    upstream.handle = (request, _) async {
+      request.response.statusCode = 200;
+      request.response.write(' ');
+      await request.response.flush();
+      await hang.future;
+      try {
+        request.response.write(
+          jsonEncode({
+            'id': 'c3',
+            'model': 'gpt-5',
+            'choices': [
+              {
+                'index': 0,
+                'message': {'role': 'assistant', 'content': 'Late.'},
+                'finish_reason': 'stop',
+              },
+            ],
+          }),
+        );
+        await request.response.close();
+      } on Object {
+        // Forced shut while answering.
+      }
+    };
+    final answering = post(
+      await messages(),
+      {
+        'model': 'gpt-5',
+        'messages': [
+          {'role': 'user', 'content': 'hi'},
+        ],
+      },
+      headers: {'authorization': 'Bearer tok'},
+    );
+    // The request is upstream, going nowhere: close waits for it.
+    var waited = 0;
+    while (upstream.requests.isEmpty && waited < 500) {
+      await Future.delayed(const Duration(milliseconds: 10));
+      waited++;
+    }
+    expect(upstream.requests, isNotEmpty);
+    final closing = proxy.close();
+    hang.complete();
+    final answer = await answering;
+    await closing.timeout(const Duration(seconds: 10));
+    // Drained, not cut: a real answer, not a broken connection.
+    expect(answer.status, 200);
   });
 
   test('Chat Completions without streaming', () async {

@@ -226,5 +226,32 @@ void main() {
       final plain = parseSuffix('gpt-5');
       expect((plain.modelName, plain.hasSuffix), ('gpt-5', false));
     });
+
+    test('parseSuffix takes only a thinking setting for a suffix', () {
+      for (final valid in [
+        'gpt-5(high)',
+        'gpt-5(none)',
+        'gpt-5(max)',
+        'gpt-5(16384)',
+        'gpt-5(high;fast)',
+        'gpt-5(16384;fast)',
+        'gpt-5( high )',
+      ]) {
+        expect(parseSuffix(valid).hasSuffix, isTrue, reason: valid);
+      }
+      for (final invalid in [
+        'gpt-5',
+        'gpt-5()',
+        'gpt-5( )',
+        'gpt-5(foo)',
+        'gpt-5(HIGH)',
+        'gpt-5(high;slow)',
+        'gpt-5(high',
+      ]) {
+        final parsed = parseSuffix(invalid);
+        expect(parsed.hasSuffix, isFalse, reason: invalid);
+        expect(parsed.modelName, invalid, reason: invalid);
+      }
+    });
   });
 }

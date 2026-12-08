@@ -49,15 +49,44 @@ String thinkingText(JsonValue part) {
 /// `gpt-5(high)` or `claude-sonnet-4-5(16384)`.
 typedef ModelSuffix = ({String modelName, bool hasSuffix, String rawSuffix});
 
-/// Splits [model] into its name and suffix, as [ModelSuffix].
+/// The thinking suffixes a model name may carry: a level, a budget in
+/// tokens, each with `;fast` after it, as in `gpt-5(high;fast)`.
+bool isSuffix(String suffix) {
+  final setting = suffix.endsWith(';fast')
+      ? suffix.substring(0, suffix.length - ';fast'.length)
+      : suffix;
+  if (setting.isEmpty) return false;
+  switch (setting) {
+    case ThinkingLevel.none:
+    case ThinkingLevel.auto:
+    case ThinkingLevel.minimal:
+    case ThinkingLevel.low:
+    case ThinkingLevel.medium:
+    case ThinkingLevel.high:
+    case ThinkingLevel.xhigh:
+    // A level of its own in the picker's efforts, taken as the highest
+    // (as the translators' `'xhigh' || 'max'` do).
+    case 'max':
+      return true;
+  }
+  return int.tryParse(setting) != null;
+}
+
+/// Splits [model] into its name and suffix, as [ModelSuffix]. Parentheses
+/// that do not hold a thinking setting (as in `model()`) are part of the
+/// name, not a suffix.
 ModelSuffix parseSuffix(String model) {
   final open = model.lastIndexOf('(');
   if (open == -1 || !model.endsWith(')')) {
     return (modelName: model, hasSuffix: false, rawSuffix: '');
   }
+  final raw = model.substring(open + 1, model.length - 1);
+  if (!isSuffix(raw.trim())) {
+    return (modelName: model, hasSuffix: false, rawSuffix: '');
+  }
   return (
     modelName: model.substring(0, open),
     hasSuffix: true,
-    rawSuffix: model.substring(open + 1, model.length - 1),
+    rawSuffix: raw,
   );
 }

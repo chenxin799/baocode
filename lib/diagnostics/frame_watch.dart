@@ -5,6 +5,7 @@ import 'dart:ui' show FramePhase, FrameTiming, PlatformDispatcher;
 import 'package:flutter/rendering.dart';
 import 'package:flutter/widgets.dart';
 
+import '../platform/app_platform.dart';
 import '../platform/event_log.dart';
 import 'jank_sample.dart';
 
@@ -49,6 +50,9 @@ class FrameWatch {
     // for a frame: wrapped from the first.
     binding.addPersistentFrameCallback(watch._drawn);
     binding.addTimingsCallback(watch._timings);
+    // Headless, semantics never comes and goes (see ExcludeSemantics): no
+    // listener, and no initial `[semantics]` line to mislead with.
+    if (AppPlatform.isHeadless) return;
     binding.addSemanticsEnabledListener(watch._semanticsChanged);
     if (binding.semanticsEnabled) watch._semanticsChanged();
   }

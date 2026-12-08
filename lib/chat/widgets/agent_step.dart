@@ -414,7 +414,10 @@ class _ElapsedState extends State<_Elapsed> {
     if (_tickAllowed == (_tick != null)) return;
     _tick?.cancel();
     _tick = _tickAllowed
-        ? Timer.periodic(const Duration(seconds: 1), (_) => setState(() {}))
+        ? Timer.periodic(const Duration(seconds: 1), (_) {
+            if (!mounted) return;
+            setState(() {});
+          })
         : null;
   }
 
