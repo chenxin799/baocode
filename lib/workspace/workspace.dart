@@ -2993,21 +2993,21 @@ class Workspace extends ChangeNotifier implements ColorThemeStorage {
   /// As the app quits: the messages queued in each conversation would go
   /// with the turn the quit stops. Each goes back in its composer instead,
   /// after what is typed there, to be sent again; kept before this returns.
+  /// One another agent sent (or another conversation's) goes back with
+  /// who sent it, so it does not come back as the user's own words.
   Future<void> keepQueued() async {
     var kept = false;
     for (final thread in _threads) {
       if (!thread.isOpen) continue;
       final queued = [
-        for (final (_, message) in thread.session.queued)
-          // Typed by the user; not a report another agent sent.
-          if (message.fromAgent == null && message.fromSession == null) message,
+        for (final (_, message) in thread.session.queued) message,
       ];
       if (queued.isEmpty) continue;
       final draft = thread.session.draft;
       final typed = draft.content ?? '';
       final text = [
         if (typed.trim().isNotEmpty) typed,
-        for (final message in queued) message.text,
+        for (final message in queued) _keptQueued(message),
       ].join('\n\n');
       draft
         ..content = text
@@ -3021,9 +3021,14 @@ class Workspace extends ChangeNotifier implements ColorThemeStorage {
     }
     if (!kept) return;
     _draftTimer?.cancel();
-    await _draftStore?.write({..._drafts}).catchError((Object error) {
-      debugPrint('Workspace drafts not kept: $error');
-    });
+    await _writeDraftsNow();
+  }
+
+  /// [message], sent while the agent worked, back in the composer: with
+  /// who sent it, where the user did not type it themselves.
+  static String _keptQueued(UserMessageItem message) {
+    final from = message.fromAgent ?? message.fromSession;
+    return from == null ? message.text : '[$from] ${message.text}';
   }
 
   void _forgetDraft(String id) {
@@ -3037,11 +3042,25 @@ class Workspace extends ChangeNotifier implements ColorThemeStorage {
     _draftTimer = Timer(const Duration(milliseconds: 500), _writeDrafts);
   }
 
-  void _writeDrafts() => unawaited(
-    _draftStore?.write({..._drafts}).catchError((Object error) {
+  void _writeDrafts() => unawaited(_writeDraftsNow());
+
+  Future<void> _writeDraftsNow() async {
+    await _draftStore?.write({..._drafts}).catchError((Object error) {
       debugPrint('Workspace drafts not kept: $error');
-    }),
-  );
+    });
+  }
+
+  /// The pending preference and draft writes, done: the app's exit waits
+  /// for this, so `state.json` and `drafts.json` are on the disk first.
+  Future<void> flush() async {
+    _draftTimer?.cancel();
+    await _writeDraftsNow();
+    try {
+      await _writePreferences();
+    } on Object catch (error) {
+      debugPrint('Workspace preferences not kept: $error');
+    }
+  }
 
   static Map<String, Object?> _encodeDraft(ComposerDraft draft) => {
     'text': draft.content,
@@ -3072,49 +3091,64 @@ class Workspace extends ChangeNotifier implements ColorThemeStorage {
     return bytes;
   }
 
-  /// Into [draft]; nothing of one that cannot be read.
+  /// Into [draft]; each field on its own: one unreadable picture, offset
+  /// or format does not take the text with it.
   static void _decodeDraft(Map<String, Object?> kept, ComposerDraft draft) {
-    try {
-      final images = [
-        for (final image in kept['images']! as List<Object?>)
-          if (image case {
-            'bytes': final String bytes,
-            'mediaType': final String mediaType,
-          })
-            ImageAttachment(
-              bytes: _bytesOf(bytes),
-              mediaType: mediaType,
-              name: image['name'] as String?,
-              number: image['number'] as int?,
-            ),
-      ];
-      var base = kept['base']! as int;
-      var extent = kept['extent']! as int;
-      final String content;
-      if (kept['text'] case final String text) {
-        content = text;
-      } else {
-        // Kept as the old editor's operations, by a version before: as
-        // plain text, not with a style kept from before the composer's
-        // text was kept plain (a header ⌘2 made, several times its size).
-        final converted = composerContentFromOps(
-          kept['content']! as List<Object?>,
-        );
+    final images = <ImageAttachment>[];
+    if (kept['images'] case final List<Object?> raw) {
+      for (final image in raw) {
+        try {
+          if (image
+              case {
+                'bytes': final String bytes,
+                'mediaType': final String mediaType,
+              }) {
+            images.add(
+              ImageAttachment(
+                bytes: _bytesOf(bytes),
+                mediaType: mediaType,
+                name: image['name'] as String?,
+                number: image['number'] as int?,
+              ),
+            );
+          }
+        } on Object {
+          // One broken picture: the rest come back.
+        }
+      }
+    }
+    final baseRaw = kept['base'];
+    final extentRaw = kept['extent'];
+    var base = baseRaw is int ? baseRaw : 0;
+    var extent = extentRaw is int ? extentRaw : 0;
+    String? content;
+    if (kept['text'] case final String text) {
+      content = text;
+    } else if (kept['content'] case final List<Object?> ops) {
+      // Kept as the old editor's operations, by a version before: as
+      // plain text, not with a style kept from before the composer's
+      // text was kept plain (a header ⌘2 made, several times its size).
+      try {
+        final converted = composerContentFromOps(ops);
         content = converted.content;
         base = converted.offset(base);
         extent = converted.offset(extent);
+      } on Object {
+        content = null;
       }
-      final selection = TextSelection(
-        baseOffset: base.clamp(0, content.length),
-        extentOffset: extent.clamp(0, content.length),
-      );
-      draft
-        ..content = content
-        ..selection = selection
-        ..images = images;
-    } on Object {
-      // Kept by another version, or broken: not put back.
+    } else {
+      content = null;
     }
+    // No text at all: not put back.
+    if (content == null) return;
+    final selection = TextSelection(
+      baseOffset: base.clamp(0, content.length),
+      extentOffset: extent.clamp(0, content.length),
+    );
+    draft
+      ..content = content
+      ..selection = selection
+      ..images = images;
   }
 
   // --- Color theme --------------------------------------------------------
@@ -3421,15 +3455,20 @@ class Workspace extends ChangeNotifier implements ColorThemeStorage {
   );
 
   Future<void> _writePreferences() async {
+    // Copied, not the live maps and lists: the encode isolate reads what
+    // this holds (see FilePreferenceStore), while the app goes on.
     await _store?.write({
       'kernel': _preferredKernel.id,
       'editor': _preferredEditor.name,
       'layout': _layout.name,
       if (_paneTabs) 'paneTabs': true,
-      'settings': _settings,
-      if (_hostModels.isNotEmpty) 'hostModels': _hostModels,
+      'settings': {..._settings},
+      if (_hostModels.isNotEmpty) 'hostModels': {..._hostModels},
       'contextPicks': 1,
-      'agents': _agentSettings,
+      'agents': {
+        for (final MapEntry(:key, :value) in _agentSettings.entries)
+          key: {...value},
+      },
       'ignoredRecommendations': [..._ignoredRecommendations],
       if (_welcomed) 'welcomed': true,
       if (_welcomeDemo case (:final folder, :final at))
@@ -3476,7 +3515,7 @@ class Workspace extends ChangeNotifier implements ColorThemeStorage {
         'views': {
           for (final MapEntry(key: folder, :value) in _ideViews.entries)
             if (folder == _ideFolder || _recentFolders.contains(folder))
-              folder: value,
+              folder: {...value},
         },
         'chats': {
           for (final MapEntry(key: folder, value: tabs) in _ideChats.entries)
@@ -3487,7 +3526,10 @@ class Workspace extends ChangeNotifier implements ColorThemeStorage {
       'workspaces': [
         for (final workspace in _workspaces.values) workspace.toJson(),
       ],
-      'addedFolders': _addedFolders,
+      'addedFolders': {
+        for (final MapEntry(:key, :value) in _addedFolders.entries)
+          key: [...value],
+      },
       'projectIcons': {
         for (final MapEntry(:key, :value) in _projectIcons.entries)
           key: value.toJson(),
@@ -3497,7 +3539,11 @@ class Workspace extends ChangeNotifier implements ColorThemeStorage {
       'chat': ?_chatViewToSave(),
       'sidePanel': ?_sidePanelView,
       'remoteBrowser': ?_remoteBrowserView,
-      if (_remoteLocations.isNotEmpty) 'remoteLocations': _remoteLocations,
+      if (_remoteLocations.isNotEmpty)
+        'remoteLocations': {
+          for (final MapEntry(:key, :value) in _remoteLocations.entries)
+            key: [...value],
+        },
       'colorTheme': ?_colorTheme,
       'colorThemeData': ?_colorThemeData,
       if (_autoDetectColorScheme) 'autoDetectColorScheme': true,

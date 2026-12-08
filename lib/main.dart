@@ -999,6 +999,8 @@ class _BaoCodeAppState extends State<BaoCodeApp>
       }
       // What is queued behind the turns stopped, back in the composers.
       await _workspace.keepQueued();
+      // State and drafts to the disk before anything ends.
+      await _workspace.flush();
       await Future.wait([
         stopClaudeProcesses(),
         RemoteClaudeTransport.stopAll(),
