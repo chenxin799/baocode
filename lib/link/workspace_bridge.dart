@@ -599,16 +599,10 @@ class WorkspaceBridge {
       if (_follows.containsKey(id) || _closedByPhone.contains(id)) {
         continue;
       }
-      final follow = _follows[id] = _Follow(
-        id: id,
-        session: thread.session,
-        peer: peer,
-        throttle: throttle,
-        pathOf: (full) => _phonePath(thread.project, full),
-        sessionOf: _phoneSession,
-        quota: quota,
-        acks: acks,
-        maxInFlight: maxInFlight,
+      final follow = _follows[id] = _newFollow(
+        thread,
+        id,
+        botFallback: true,
       );
       // A whole first frame, unless the phone opened it meanwhile (its
       // `open` replaces this follow: never cover its stream).
@@ -624,6 +618,25 @@ class WorkspaceBridge {
     // Over, or taken over by an `open`: not the closed round.
     _closedByPhone.retainWhere(active.contains);
   }
+
+  _Follow _newFollow(
+    AgentThread thread,
+    String id, {
+    int? window,
+    required bool botFallback,
+  }) => _Follow(
+    id: id,
+    session: thread.session,
+    peer: peer,
+    throttle: throttle,
+    window: window,
+    pathOf: (full) => _phonePath(thread.project, full),
+    sessionOf: _phoneSession,
+    quota: quota,
+    acks: acks,
+    maxInFlight: maxInFlight,
+    botFallback: botFallback,
+  );
 
   /// Whether [thread] runs or waits on the user: streaming, asked, or
   /// shown so.
@@ -741,27 +754,18 @@ class WorkspaceBridge {
       case LinkMethods.open:
         final thread = _thread(params['session']);
         final id = idOf(thread);
-        final isBot = bots?.botAt(thread.project.path) != null;
-        if (bots?.botAt(thread.project.path) case final bot?) {
-          bots!.seen(bot);
-        }
+        final bot = bots?.botAt(thread.project.path);
+        if (bot != null) bots!.seen(bot);
         // The phone's own: read as it comes, taking over an
         // auto-follow of the same round.
         _opened.add(id);
         _closedByPhone.remove(id);
         _follows.remove(id)?.dispose();
-        final follow = _follows[id] = _Follow(
-          id: id,
-          session: thread.session,
-          peer: peer,
-          throttle: throttle,
+        final follow = _follows[id] = _newFollow(
+          thread,
+          id,
           window: params['window'] as int?,
-          pathOf: (full) => _phonePath(thread.project, full),
-          sessionOf: _phoneSession,
-          quota: quota,
-          acks: acks,
-          maxInFlight: maxInFlight,
-          botFallback: isBot,
+          botFallback: bot != null,
         );
         return follow.startAsync(
           have: [
@@ -2925,11 +2929,7 @@ Map<String, Object?> _encodeItemWithCachedImages(
       );
       encoded['children'] = [
         for (final child in children)
-          _encodeItemWithCachedImages(
-            child,
-            session,
-            botFallback: botFallback,
-          ),
+          _encodeItemWithCachedImages(child, session),
       ];
       return encoded;
     default:

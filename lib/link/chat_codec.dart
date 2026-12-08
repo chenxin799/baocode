@@ -145,24 +145,11 @@ abstract final class ChatCodec {
   /// transport failure (`API Error…`) rather than something said.
   static String? botFallbackSay(String text) {
     if (botParts(text).isNotEmpty) return null;
-    final stripped = text
-        .replaceAll(_botSuggestStrip, '')
-        .replaceAll(_botNextStrip, '')
-        .trim();
+    final stripped = text.replaceAll(_botTails, '').trim();
     if (stripped.isEmpty) return null;
     if (stripped.startsWith('API Error')) return null;
     return stripped;
   }
-
-  static final _botSuggestStrip = RegExp(
-    '<$botSuggestTag>.*?</$botSuggestTag>',
-    dotAll: true,
-  );
-
-  static final _botNextStrip = RegExp(
-    '<$botNextTag>.*?</$botNextTag>',
-    dotAll: true,
-  );
 
   static final _botTails = RegExp(
     '<($botSuggestTag|$botNextTag)>.*?</\\1>',
@@ -430,12 +417,7 @@ abstract final class ChatCodec {
       'model': ?item.model,
       if (item.children.isNotEmpty)
         'children': [
-          for (final child in item.children)
-            encode(
-              child,
-              session: session,
-              botFallback: botFallback,
-            ),
+          for (final child in item.children) encode(child, session: session),
         ],
       'result': ?item.result,
       if (item.background) 'background': true,

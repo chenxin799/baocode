@@ -2080,6 +2080,73 @@ void main() {
     }
     expect(wire.last['live'], isFalse);
   });
+
+  test('an auto-followed bot wraps a plain final reply', () async {
+    final setup = await botBridge();
+    final thread = setup.thread;
+    thread.session.send(const ComposerMessage(text: 'wake'));
+    await waitSessionWire(setup.wire);
+    final mirror = LinkSessionMirror();
+    expect(mirror.apply(setup.wire.first), isNotNull);
+    for (var i = 0; i < 100 && !thread.session.isStreaming; i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+    }
+    setup.cli().push({
+      'type': 'stream_event',
+      'event': {
+        'type': 'message_start',
+        'message': {
+          'id': 'm-plain',
+          'usage': {'input_tokens': 1},
+        },
+      },
+    });
+    setup.cli().push({
+      'type': 'stream_event',
+      'event': {
+        'type': 'content_block_start',
+        'index': 0,
+        'content_block': {'type': 'text', 'text': ''},
+      },
+    });
+    setup.cli().push({
+      'type': 'stream_event',
+      'event': {
+        'type': 'content_block_delta',
+        'index': 0,
+        'delta': {'type': 'text_delta', 'text': '嗨'},
+      },
+    });
+    setup.cli().push({
+      'type': 'stream_event',
+      'event': {'type': 'content_block_stop', 'index': 0},
+    });
+    setup.cli().push({
+      'type': 'stream_event',
+      'event': {
+        'type': 'message_delta',
+        'delta': {'stop_reason': 'end_turn'},
+        'usage': {'output_tokens': 2},
+      },
+    });
+    setup.cli().push({
+      'type': 'stream_event',
+      'event': {'type': 'message_stop'},
+    });
+    setup.cli().push({'type': 'result', 'subtype': 'success'});
+    for (var i = 0; i < 200 && thread.session.isStreaming; i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+    }
+    await settle();
+    final applied = [
+      for (final update in setup.wire.skip(1)) mirror.apply(update),
+    ];
+    expect(applied, everyElement(isNotNull));
+    expect(
+      jsonEncode(applied.last!['items']),
+      contains('<bot_say>嗨</bot_say>'),
+    );
+  });
 }
 
 /// A workspace whose agents run on a fake CLI, its bots, and a bridge
