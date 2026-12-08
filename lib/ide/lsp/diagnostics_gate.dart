@@ -173,7 +173,7 @@ class LspDiagnosticsGate {
     if (text == null || services is! LanguageDocumentSync) {
       return _current(key, services, sinceBaseline: sinceBaseline);
     }
-    final LanguageDocumentSync sync = services;
+    final sync = services as LanguageDocumentSync;
     final version = (_versions[key] ?? 0) + 1;
     _versions[key] = version;
     final changed = Completer<void>();
