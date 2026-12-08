@@ -6,6 +6,7 @@ import 'package:baocode/chat/composer/composer_files.dart';
 import 'package:baocode/ide/ide_quick_input.dart';
 import 'package:baocode/ide/ide_workspace.dart';
 import 'package:baocode/l10n/l10n.dart';
+import 'package:baocode/platform/app_platform.dart';
 import 'package:baocode/window/app_windows.dart';
 import 'package:baocode/window/code_args.dart';
 import 'package:baocode/window/window_frame.dart';
@@ -1037,6 +1038,25 @@ void main() {
     await harness.showDialogs(tester);
     expect(await harness.windows.confirmQuit(), isTrue);
     expect(find.text('Quit BaoCode?'), findsNothing);
+  });
+
+  testWidgets('headless quitting skips the unsaved and quit prompts', (
+    tester,
+  ) async {
+    AppPlatform.debugHeadless = true;
+    addTearDown(() => AppPlatform.debugHeadless = null);
+    final harness = _Harness(tester);
+    await harness.start();
+    await harness.windows.showFolder('/w/a');
+    await harness.showDialogs(tester);
+    final delegate = harness.delegateOf('/w/a')
+        ..unsaved = [_doc('/w/a/x.dart')]
+        ..terminals = true;
+
+    expect(await harness.windows.confirmQuit(), isTrue);
+    expect(find.textContaining('Do you want to save'), findsNothing);
+    expect(find.text('Quit BaoCode?'), findsNothing);
+    expect(delegate.saved, isEmpty);
   });
 
   testWidgets('quitting from the tray, everything hidden, shows the window '
