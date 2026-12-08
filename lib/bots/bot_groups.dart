@@ -82,10 +82,10 @@ class BotGroups extends ChangeNotifier {
   /// The members' conversations followed.
   final Map<ChatSession, VoidCallback> _followed = {};
 
-  /// The group each bot was told of last, while it has not answered it;
-  /// and since when.
-  final Map<String, String> _answering = {};
-  final Map<String, DateTime> _answeringSince = {};
+  /// The (member, group) each bot was told of last, while it has not
+  /// answered it, and since when: keyed by both, so one bot in two groups
+  /// keeps the two turns apart, neither covering the other.
+  final Map<(String, String), DateTime> _answering = {};
 
   /// How long a bot told of a group, but not at work on it, is waited for
   /// before it is told of another: its turn never came (not sent).
@@ -465,7 +465,7 @@ class BotGroups extends ChangeNotifier {
   /// [member] out of [group]: not told of it any more.
   void _leave(String group, String member) {
     _rooms[group]?.forget(member);
-    if (_answering[member] == group) _answering.remove(member);
+    _answering.remove((member, group));
     final bot = bots.byId(member);
     if (bot != null) _dropOld(bot, group);
   }
@@ -514,7 +514,7 @@ class BotGroups extends ChangeNotifier {
       if (kept.length == group.members.length) continue;
       _groups[at] = group.copyWith(members: kept);
       _answering.removeWhere(
-        (member, id) => id == group.id && !kept.contains(member),
+        (key, _) => key.$2 == group.id && !kept.contains(key.$1),
       );
       for (final gone in group.members.where((m) => !kept.contains(m))) {
         _rooms[group.id]?.forget(gone);
@@ -551,7 +551,7 @@ class BotGroups extends ChangeNotifier {
     return [
       for (final member in found.members)
         if (bots.byId(member) case final bot?)
-          if (_answering[member] == group)
+          if (_answering.containsKey((member, group))
             if (bots.threadOf(bot) case final thread?)
               if (thread.isOpen && thread.session.isStreaming) member,
     ];
@@ -579,7 +579,7 @@ class BotGroups extends ChangeNotifier {
         scheduleMicrotask(() => _turnEnded(member, session));
       }
       streaming = session.isStreaming;
-      final now = streaming && _answering[member] != null;
+      final now = streaming && answering(member) != null;
       if (now != typing) {
         typing = now;
         notifyListeners();
@@ -749,7 +749,8 @@ class BotGroups extends ChangeNotifier {
   /// is done, if one is.
   void _heard(BotGroup group, LinkGroupMessage message) {
     final room = _room(group.id);
-    if (room.holder case final holder? when _answering[holder] == group.id) {
+    if (room.holder case final holder?
+        when _answering.containsKey((holder, group.id))) {
       room.again = true;
       return;
     }
@@ -894,7 +895,7 @@ class BotGroups extends ChangeNotifier {
     return (
       holder: holder,
       left: room?.left ?? 0,
-      waiting: holder != null && _answering[holder] != group,
+      waiting: holder != null && !_answering.containsKey((holder, group)),
     );
   }
 
@@ -948,12 +949,11 @@ class BotGroups extends ChangeNotifier {
     final looked = room.looked[member];
     room.told[member] = messages.length;
     room.looked[member] = bots.now;
-    _answering[member] = group;
-    _answeringSince[member] = bots.now;
+    _answering[(member, group)] = bots.now;
     room.stuck?.cancel();
     room.stuck = Timer(stuck, () {
       room.stuck = null;
-      if (room.holder == member && _answering[member] == group) {
+      if (room.holder == member && _answering.containsKey((member, group))) {
         _instead(
           found,
           member,
@@ -1007,13 +1007,20 @@ class BotGroups extends ChangeNotifier {
     session!.send(ComposerMessage(text: botEventMessage(note)));
   }
 
-  /// The group [member] is answering now, if it is.
-  String? answering(String member) => _answering[member];
+  /// The group [member] is answering now, if it is: the latest told,
+  /// if more than one.
+  String? answering(String member) {
+    String? found;
+    for (final key in _answering.keys) {
+      if (key.$1 == member) found = key.$2;
+    }
+    return found;
+  }
 
   /// Where [member] is at work, if it is, or about to be: none if free.
   String? _busy(String member, [ChatSession? session]) {
-    final other = _answering[member];
-    final since = _answeringSince[member];
+    final other = answering(member);
+    final since = other == null ? null : _answering[(member, other)];
     final where = other == null
         ? 'busy in their chat with ${_nameOf(linkGroupUser)}'
         : 'busy in "${byId(other)?.name ?? other}"';
@@ -1028,14 +1035,12 @@ class BotGroups extends ChangeNotifier {
 
   /// [member] cannot take [group]'s conversation ([why]): it goes to one
   /// of the others who is free, not the one who passed it if another is,
-  /// told why; to no one, with none free or no passes left.
+  /// told why. With none free, it stays with the one who has it, tried
+  /// again once one of them is done ([_caughtUp]); with no passes left,
+  /// it stops, said why.
   void _instead(BotGroup group, String member, String why) {
     final room = _room(group.id);
     if (room.holder != member) return;
-    room
-      ..holder = null
-      ..stuck?.cancel()
-      ..stuck = null;
     final who = _nameOf(member, group);
     final meant = switch (room.by) {
       _By.called => '${_nameOf(linkGroupUser)} called on $who',
@@ -1054,7 +1059,36 @@ class BotGroups extends ChangeNotifier {
         if (id != room.from) id,
     ];
     final pick = others.isNotEmpty ? others : free;
-    if (pick.isEmpty || room.left <= 0) return notifyListeners();
+    if (pick.isEmpty || room.left <= 0) {
+      if (room.left <= 0) {
+        room
+          ..holder = null
+          ..stuck?.cancel()
+          ..stuck = null
+          ..instead = '$meant, but $who $why; with no passes left, it stops';
+        // Said in the group, for the user to see: no one is told after.
+        _add(
+          group,
+          LinkGroupMessage(
+            seq: _nextSeq(group.id),
+            at: bots.now,
+            from: linkGroupApp,
+            text: room.instead,
+          ),
+        );
+        return notifyListeners();
+      }
+      room
+        ..stuck?.cancel()
+        ..stuck = null
+        ..instead =
+            '$meant, but $who $why; no one else is free, so $who keeps it';
+      return notifyListeners();
+    }
+    room
+      ..holder = null
+      ..stuck?.cancel()
+      ..stuck = null;
     room
       ..left -= 1
       ..instead = '$meant, but $who $why';
@@ -1079,7 +1113,7 @@ class BotGroups extends ChangeNotifier {
     if (found == null || !found.members.contains(member)) {
       throw StateError('Not in the group $group');
     }
-    if (_answering[member] == group) {
+    if (_answering.containsKey((member, group))) {
       throw StateError(
         'You are answering this group now: say it in your reply, in '
         '<bot_say>, not with this tool.',
@@ -1124,7 +1158,7 @@ class BotGroups extends ChangeNotifier {
       room.stuck?.cancel();
       room.stuck = null;
     }
-    if (_answering[member] == group) _answering.remove(member);
+    _answering.remove((member, group));
     // With those it sent from files or the web meanwhile.
     images = [...images, ...?_webPictures.remove(member)];
     if (reply.isNotEmpty || images.isNotEmpty) {
@@ -1223,7 +1257,7 @@ class BotGroups extends ChangeNotifier {
   /// that waited for it, told it.
   void _turnEnded(String member, ChatSession session) {
     if (_disposed || session.isStreaming) return;
-    if (_answering[member] case final group?) {
+    if (answering(member) case final group?) {
       final items = [
         for (var i = 0; i < session.itemCount; i++) session.itemAt(i),
       ];
@@ -1243,7 +1277,7 @@ class BotGroups extends ChangeNotifier {
   /// not before its time ([_Room.waiting]).
   void _caughtUp(String member) {
     for (final group in [..._groups]) {
-      if (_answering.containsKey(member)) return;
+      if (answering(member) != null) return;
       final room = _rooms[group.id];
       if (room?.holder == member && room?.waiting == null) {
         _wake(group.id, member);

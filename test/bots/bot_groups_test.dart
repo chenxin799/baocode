@@ -335,6 +335,21 @@ void main() {
     expect(told.last.$2, contains('but Ann ran into an error; so it is yours'));
   });
 
+  test('with none free, it stays with the one who has it, told once one '
+      'is done', () {
+    final busy = groups.save(name: '别处', members: [mia.id, leo.id]);
+    final group = groups.save(name: 'g', members: [mia.id]);
+    groups.send(busy.id, text: '@Mia 忙吗');
+    groups.send(group.id, text: '@Mia 你先');
+    // Not dropped: still hers, nothing told of this one meanwhile.
+    expect(holder(group), mia.id);
+    expect(toldNames(), ['Mia']);
+    // Once she is done there, she is told of this one.
+    groups.turnEnded(busy.id, mia.id, '<bot_say>好</bot_say>');
+    expect(toldNames(), ['Mia', 'Mia']);
+    expect(told.last.$2, contains('The group chat "g"'));
+  });
+
   test(
     'one not done in time: another has it; its words still said after',
     () async {

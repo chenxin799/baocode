@@ -1186,6 +1186,8 @@ class Bots extends ChangeNotifier implements ClaudeSdkGate, SessionToolsBots {
     _pacers.remove(bot.id);
     _watching.remove(bot.id);
     _seen.remove(bot.id);
+    _restartWhenIdle.remove(bot.id);
+    _followed.removeWhere((session, _) => !_sessionOf(session));
     _save();
   }
 
@@ -1435,7 +1437,15 @@ class Bots extends ChangeNotifier implements ClaudeSdkGate, SessionToolsBots {
         _runningSince.remove(thread);
         _toldRunning.remove(thread);
       }
-      if (was == null || was == now) continue;
+      if (was == null) {
+        // Seen first after a restart: one already needing the user is
+        // told of, not swallowed for having no past.
+        if (now == ThreadStatus.needsInput) {
+          events.add(_event(thread, BotEventKind.waiting));
+        }
+        continue;
+      }
+      if (was == now) continue;
       final kind = switch ((was, now)) {
         (_, ThreadStatus.needsInput) => BotEventKind.waiting,
         (ThreadStatus.running, ThreadStatus.idle || ThreadStatus.unread)
@@ -1556,10 +1566,12 @@ class Bots extends ChangeNotifier implements ClaudeSdkGate, SessionToolsBots {
   /// when it is time, those to tell of; notified of on the phone in its
   /// name, those to notify of; and each kept in its EVENTS.md, for it to
   /// look at. None for the others, not even of the agents they started or
-  /// wrote to (off is off), nor without a phone to write to.
+  /// wrote to (off is off). Without a phone paired, only kept: no waking
+  /// it, no notifying.
   void _tell(List<BotEvent> events) {
     _settleWatching();
-    if (events.isEmpty || !_hasPhone) return;
+    if (events.isEmpty) return;
+    final wake = _hasPhone;
     var notified = false;
     for (final bot in _bots) {
       if (!bot.can(BotAbility.proactive)) continue;
@@ -1581,6 +1593,7 @@ class Bots extends ChangeNotifier implements ClaudeSdkGate, SessionToolsBots {
           mine: mine.contains(event.chat),
         );
         kept.add((event, action));
+        if (!wake) continue;
         switch (action) {
           case BotWatchAction.tell:
             (_pacers[bot.id] ??= BotPacer()).add(event);
@@ -1593,6 +1606,7 @@ class Bots extends ChangeNotifier implements ClaudeSdkGate, SessionToolsBots {
       final path = p.join(bot.folder, BotFiles.events);
       _writeText(path, BotEvents.withEvents(_readText(path), kept, _clock()));
     }
+    if (!wake) return;
     _schedule();
     if (notified) notifyListeners();
   }
@@ -1804,7 +1818,8 @@ class Bots extends ChangeNotifier implements ClaudeSdkGate, SessionToolsBots {
   }
 
   /// Tells each bot what is due: a message of the app's in its
-  /// conversation, which it answers as it writes first.
+  /// conversation, which it answers as it writes first. One failing does
+  /// not starve the rest; what is due it stays due, for the next round.
   @visibleForTesting
   void deliver() {
     if (!_hasPhone) return;
@@ -1812,30 +1827,53 @@ class Bots extends ChangeNotifier implements ClaudeSdkGate, SessionToolsBots {
     var busy = false;
     for (final bot in _bots) {
       final pacer = _pacers[bot.id];
-      final waiting = laters(bot);
-      if (pacer == null && waiting.isEmpty) continue;
-      final thread = threadFor(bot);
-      // Not while it is answering: after.
-      if (thread.isOpen && thread.session.isStreaming) {
-        busy = true;
-        continue;
+      List<BotEvent> events = const [];
+      try {
+        final waiting = laters(bot);
+        if (pacer == null && waiting.isEmpty) continue;
+        final thread = threadFor(bot);
+        // Not while it is answering: after.
+        if (thread.isOpen && thread.session.isStreaming) {
+          busy = true;
+          continue;
+        }
+        events = pacer?.take(now) ?? const <BotEvent>[];
+        final due = [
+          for (final later in waiting)
+            if (!later.at.isAfter(now)) later,
+        ];
+        if (events.isEmpty && due.isEmpty) continue;
+        final sent = thread.session.send(
+          ComposerMessage(
+            text: botEventMessage(
+              botWakeText(now, events: events, laters: due),
+            ),
+          ),
+        );
+        if (sent == null) {
+          // Not taken: after again.
+          if (pacer != null) {
+            for (final event in events) {
+              pacer.add(event);
+            }
+          }
+          busy = true;
+          continue;
+        }
+        if (due.isNotEmpty) {
+          // Sent, then taken out: what else it wrote there stays.
+          final path = p.join(bot.folder, BotFiles.later);
+          _writeText(path, BotFiles.withoutLaters(_readText(path), due));
+        }
+      } catch (_) {
+        // One bot's failure is its own: the rest are still told, and what
+        // was due it is due still.
+        if (pacer != null) {
+          for (final event in events) {
+            pacer.add(event);
+          }
+        }
       }
-      final events = pacer?.take(now) ?? const <BotEvent>[];
-      final due = [
-        for (final later in waiting)
-          if (!later.at.isAfter(now)) later,
-      ];
-      if (events.isEmpty && due.isEmpty) continue;
-      if (due.isNotEmpty) {
-        // Its lines taken out: what else it wrote there stays.
-        final path = p.join(bot.folder, BotFiles.later);
-        _writeText(path, BotFiles.withoutLaters(_readText(path), due));
-      }
-      thread.session.send(
-        ComposerMessage(
-          text: botEventMessage(botWakeText(now, events: events, laters: due)),
-        ),
-      );
     }
     if (busy || _pacers.values.any((p) => p.hasPending)) {
       _timer?.cancel();

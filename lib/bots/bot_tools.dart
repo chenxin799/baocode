@@ -170,12 +170,23 @@ abstract final class BotTools {
             if (seconds < 10 || seconds > 604800) {
               throw ArgumentError('seconds is 10 to 604800');
             }
-            final at = bots.later(
-              bot,
-              Duration(seconds: seconds),
-              text(input, 'note'),
-            );
-            return 'You will be woken ${botTime(at, seconds: true)}.';
+            final note = text(input, 'note');
+            final at = bots.later(bot, Duration(seconds: seconds), note);
+            final waiting = bots.laters(bot);
+            // Past the most kept, the latest is dropped: say when this
+            // was it, and when it filled them.
+            if (waiting.any(
+              (later) => later.note == note.replaceAll('\n', ' '),
+            )) {
+              var woken = 'You will be woken ${botTime(at, seconds: true)}.';
+              if (waiting.length >= Bots.maxLaters) {
+                woken += ' That is all you hold: one past them is dropped.';
+              }
+              return woken;
+            }
+            return 'Not kept: you already hold ${Bots.maxLaters}, and this '
+                'comes latest. Come back to one of them first, or drop one '
+                '(bot_cancel_later).';
           },
           required: ['seconds', 'note'],
           summary: (input, _) => clip(input, 'note'),
@@ -341,8 +352,15 @@ abstract final class BotTools {
           'Has an agent that stopped (on an error, say) try again.',
           {'chat': chatId},
           (input, call) async {
-            final session = chat(input).session;
+            final thread = chat(input);
+            final session = thread.session;
             if (session.isStreaming) return 'It is still working.';
+            // Waiting on the user is not stuck: only they can answer it,
+            // and a nudge would land as their answer.
+            if (session.pendingInteraction != null) {
+              return 'It waits on the user, not stuck: only they can answer '
+                  'it. Tell them what it asks, or wait for their answer.';
+            }
             session.send(
               const ComposerMessage(text: 'Try again from where you stopped.'),
             );
@@ -1095,10 +1113,14 @@ abstract final class BotTools {
   /// The largest side of a picture a bot is given as its own.
   static const avatarSide = 512;
 
-  /// [thread] in a word: waiting, running, failed or idle.
+  /// [thread] in a word: waiting, running, failed or idle. What it
+  /// started runs on in the background, or waits queued, is running too:
+  /// its turn over, its work not.
   static String statusOf(AgentThread thread) => switch (thread.status) {
     ThreadStatus.needsInput => 'waiting',
     ThreadStatus.running => 'running',
+    _ when thread.runsInBackground => 'running',
+    _ when thread.isOpen && thread.session.queued.isNotEmpty => 'running',
     _ when _lastIsError(thread) => 'failed',
     _ => 'idle',
   };

@@ -90,12 +90,20 @@ void main() {
       expect(pacer.hasPending, isFalse);
     });
 
-    test('an agent\'s latest only', () {
+    test('an agent needing the user is not dropped for what came after', () {
       final pacer = BotPacer()
         ..add(event('a', BotEventKind.waiting, start))
         ..add(event('a', BotEventKind.done, start.add(seconds(10))));
       final told = pacer.take(start.add(const Duration(minutes: 5)))!;
-      expect(told.single.kind, BotEventKind.done);
+      expect(told.single.kind, BotEventKind.waiting);
+    });
+
+    test('a later question replaces the earlier one', () {
+      final pacer = BotPacer()
+        ..add(event('a', BotEventKind.waiting, start))
+        ..add(event('a', BotEventKind.waiting, start.add(seconds(10))));
+      final told = pacer.take(start.add(const Duration(minutes: 5)))!;
+      expect(told.single.at, start.add(seconds(10)));
     });
 
     test('told as soon as gathered, whatever the hour: the bot judges', () {
@@ -882,6 +890,27 @@ void main() {
         text(await call(assistant, 'session_list', {})),
         isNot(contains(assistant.folder)),
       );
+    });
+
+    test('bot_retry_chat leaves one waiting on the user alone', () async {
+      final assistant = bots.bots.single;
+      final agent = workspace.startAgent(workspace.projectAt(app));
+      agent.session.send(const ComposerMessage(text: 'fix the input'));
+      for (var i = 0;
+          i < 1000 && agent.session.pendingInteraction == null;
+          i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+      expect(agent.session.pendingInteraction, isNotNull);
+      addTearDown(agent.session.stop);
+      final count = agent.session.itemCount;
+      final result = await call(assistant, 'bot_retry_chat', {
+        'chat': BotTools.idOf(agent),
+      });
+      expect(result['isError'], isNot(isTrue));
+      expect(text(result), contains('waits on the user'));
+      // No nudge sent into its question.
+      expect(agent.session.itemCount, count);
     });
 
     test('it goes on in its conversation of the last run', () async {
@@ -1833,6 +1862,8 @@ void main() {
       now = now.add(const Duration(minutes: 5));
       bots.deliver();
       expect(notes(bot), isEmpty);
+      // Kept in EVENTS.md all the same, for it to look at.
+      expect(bots.recentEvents(bot), isNotEmpty);
       // Paired: what it meant to come back to, now; what happened meanwhile
       // was never kept.
       paired = true;
@@ -1840,6 +1871,25 @@ void main() {
       bots.deliver();
       expect(notes(bot).single, contains('Ask how it went'));
       expect(notes(bot).single, isNot(contains('done:')));
+    });
+
+    test('one already needing the user when first seen is told of', () async {
+      final bot = toldOfAll();
+      final agent = workspace.startAgent(workspace.projectAt(app));
+      agent.session.send(const ComposerMessage(text: 'fix the input'));
+      for (var i = 0;
+          i < 1000 && agent.session.pendingInteraction == null;
+          i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+      expect(agent.session.pendingInteraction, isNotNull);
+      addTearDown(agent.session.stop);
+      // First seen (a restart's scan, or a new conversation): told of, not
+      // swallowed for having no past.
+      workspace.notifyListeners();
+      now = now.add(const Duration(minutes: 2));
+      bots.deliver();
+      expect(notes(bot).single, contains('waiting:'));
     });
 
     test('told it may ignore what happened to agents its chat does not '
