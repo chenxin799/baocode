@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert' show jsonEncode;
+import 'dart:io' show ProcessInfo;
 import 'dart:ui' show AppExitResponse, AppExitType;
 
 import 'package:flutter/foundation.dart'
@@ -1022,6 +1023,9 @@ class _BaoCodeAppState extends State<BaoCodeApp>
   late final _themeTransition = ColorThemeTransition(vsync: this);
   bool? _darkAppearance;
 
+  /// The headless heartbeat (see initState): only while headless.
+  Timer? _headlessHeartbeat;
+
   void _transitionTheme(WorkbenchColors colors, VoidCallback apply) {
     _themeTransition.change(
       from: AppColors.windowCanvas,
@@ -1064,6 +1068,19 @@ class _BaoCodeAppState extends State<BaoCodeApp>
     WidgetsBinding.instance.addPostFrameCallback(
       (_) => unawaited(_windows.restore()),
     );
+    // Headless there are no frames for FrameWatch to report, so a slow
+    // heartbeat of its own says the process is alive, and how much it
+    // holds (lib/diagnostics/frame_watch.dart is silent without frames).
+    if (AppPlatform.isHeadless) {
+      appEvent('headless', 'on, ${ProcessInfo.currentRss >> 20} MB RSS');
+      _headlessHeartbeat = Timer.periodic(
+        const Duration(minutes: 5),
+        (_) => appEvent(
+          'headless',
+          'alive, ${ProcessInfo.currentRss >> 20} MB RSS',
+        ),
+      );
+    }
   }
 
   @override
@@ -1102,6 +1119,7 @@ class _BaoCodeAppState extends State<BaoCodeApp>
 
   @override
   void dispose() {
+    _headlessHeartbeat?.cancel();
     WidgetsBinding.instance.removeObserver(this);
     _themes.transition = null;
     _themeTransition.dispose();
@@ -1159,81 +1177,89 @@ class _BaoCodeAppState extends State<BaoCodeApp>
   /// A window's app: its own navigator, dialogs, overlay and focus; what
   /// it shows built anew as its folder changes.
   Widget _app(AppWindow window) => _withoutSemantics(
-    MaterialApp(
-      title: 'BaoCode',
-      debugShowCheckedModeBanner: false,
-      theme: buildAppTheme(),
-      themeAnimationDuration: Duration.zero,
-      scrollBehavior: const BaoScrollBehavior(),
-      builder: (context, child) => _roundCorners(
-        window.viewId,
-        ValueListenableBuilder<int>(
-          valueListenable: CodeFont.uiScale,
-          builder: (context, percent, scaled) {
-            // The whole window is zoomed, not its text alone: its fixed heights,
-            // icons and gaps grow with the text they hold.
-            final zoom = percent / 100;
-            final media = UiZoom.zoomed(MediaQuery.of(context), zoom);
-            // The traffic lights in the middle of the title bar, as it grows.
-            WindowControls.setTitleBarDrop(
-              (AppMetrics.titleBarHeight * zoom -
-                      AppMetrics.nativeTitleBarHeight) /
-                  2,
-              viewId: window.viewId,
-            );
-            // Windows blurs glyphs drawn at a fractional pixel size.
-            TextScaler snapped(TextScaler scaler) => AppPlatform.isWindows
-                ? PixelSnappedTextScaler(scaler, media.devicePixelRatio)
-                : scaler;
-            final system = media.textScaler;
-            return SystemTextScale(
-              // A terminal at a size of its own: the zoom taken back off.
-              scaler: snapped(
-                zoom == 1 ? system : TextScaler.linear(system.scale(1) / zoom),
-              ),
-              child: MediaQuery(
-                data: media.copyWith(textScaler: snapped(system)),
-                child: UiZoom(scale: zoom, child: scaled),
-              ),
-            );
-          },
-          child: _themeTransition.wrap(
-            child ?? const SizedBox.shrink(),
-            canvas: AppColors.windowCanvas,
+    TickerMode(
+      // Headless nothing ticks: route animations and every subtree clock.
+      enabled: !AppPlatform.isHeadless,
+      child: MaterialApp(
+        title: 'BaoCode',
+        debugShowCheckedModeBanner: false,
+        theme: buildAppTheme(),
+        themeAnimationDuration: Duration.zero,
+        scrollBehavior: const BaoScrollBehavior(),
+        builder: (context, child) => _roundCorners(
+          window.viewId,
+          ValueListenableBuilder<int>(
+            valueListenable: CodeFont.uiScale,
+            builder: (context, percent, scaled) {
+              // The whole window is zoomed, not its text alone: its fixed heights,
+              // icons and gaps grow with the text they hold.
+              final zoom = percent / 100;
+              var media = UiZoom.zoomed(MediaQuery.of(context), zoom);
+              // Headless nothing animates: StepClock and the rest read this.
+              if (AppPlatform.isHeadless) {
+                media = media.copyWith(disableAnimations: true);
+              }
+              // The traffic lights in the middle of the title bar, as it grows.
+              WindowControls.setTitleBarDrop(
+                (AppMetrics.titleBarHeight * zoom -
+                        AppMetrics.nativeTitleBarHeight) /
+                    2,
+                viewId: window.viewId,
+              );
+              // Windows blurs glyphs drawn at a fractional pixel size.
+              TextScaler snapped(TextScaler scaler) => AppPlatform.isWindows
+                  ? PixelSnappedTextScaler(scaler, media.devicePixelRatio)
+                  : scaler;
+              final system = media.textScaler;
+              return SystemTextScale(
+                // A terminal at a size of its own: the zoom taken back off.
+                scaler: snapped(
+                  zoom == 1 ? system : TextScaler.linear(system.scale(1) / zoom),
+                ),
+                child: MediaQuery(
+                  data: media.copyWith(textScaler: snapped(system)),
+                  child: UiZoom(scale: zoom, child: scaled),
+                ),
+              );
+            },
+            child: _themeTransition.wrap(
+              child ?? const SizedBox.shrink(),
+              canvas: AppColors.windowCanvas,
+            ),
           ),
         ),
-      ),
-      locale: _locale.locale,
-      supportedLocales: AppLocale.supportedLocales,
-      localizationsDelegates: const [
-        AppLocalizations.delegate,
-        GlobalMaterialLocalizations.delegate,
-        GlobalCupertinoLocalizations.delegate,
-        GlobalWidgetsLocalizations.delegate,
-      ],
-      home: window.isStash
-          ? Material(
-              type: MaterialType.transparency,
-              child: StashPanelView(
-                controller: StashController.current!,
-                viewId: window.viewId,
+        locale: _locale.locale,
+        supportedLocales: AppLocale.supportedLocales,
+        localizationsDelegates: const [
+          AppLocalizations.delegate,
+          GlobalMaterialLocalizations.delegate,
+          GlobalCupertinoLocalizations.delegate,
+          GlobalWidgetsLocalizations.delegate,
+        ],
+        home: window.isStash
+            ? Material(
+                type: MaterialType.transparency,
+                child: StashPanelView(
+                  controller: StashController.current!,
+                  viewId: window.viewId,
+                ),
+              )
+            : Workbench(
+                key: ValueKey((window.viewId, window.generation)),
+                workspace: _workspace,
+                windows: _windows,
+                window: window,
+                languagesFor: widget.languagesFor,
+                themeExtensions: widget.themeExtensions,
+                gitFor: widget.gitFor,
+                repositoriesIn: widget.repositoriesIn,
+                terminalBackend: widget.terminalBackend,
+                settings: _settings,
+                conversations:
+                    widget.conversations ?? const NoConversationSearch(),
+                customizations: widget.customizations,
               ),
-            )
-          : Workbench(
-              key: ValueKey((window.viewId, window.generation)),
-              workspace: _workspace,
-              windows: _windows,
-              window: window,
-              languagesFor: widget.languagesFor,
-              themeExtensions: widget.themeExtensions,
-              gitFor: widget.gitFor,
-              repositoriesIn: widget.repositoriesIn,
-              terminalBackend: widget.terminalBackend,
-              settings: _settings,
-              conversations:
-                  widget.conversations ?? const NoConversationSearch(),
-              customizations: widget.customizations,
-            ),
+      ),
     ),
   );
 
@@ -1252,7 +1278,9 @@ class _BaoCodeAppState extends State<BaoCodeApp>
   /// frame.
   static Widget _withoutSemantics(Widget app) =>
       (BaoCodeApp.debugWithoutSemantics ??
-          (AppPlatform.isWindowsHost || AppPlatform.isMacOSApp))
+          (AppPlatform.isWindowsHost ||
+              AppPlatform.isMacOSApp ||
+              AppPlatform.isHeadless))
       ? ExcludeSemantics(child: app)
       : app;
 

@@ -20,6 +20,14 @@ abstract final class AppPlatform {
   /// WindowControls.hasNativeMenus).
   static bool get isDesktop => isMacOS || isWindows || isLinux;
 
+  /// Whether this process runs headless (`BAOCODE_HEADLESS=1` or `true`):
+  /// no animations, no semantics, tighter memory caches. A test sets
+  /// [debugHeadless] instead of the environment.
+  static bool? debugHeadless;
+
+  static bool get isHeadless =>
+      !kIsWeb && (debugHeadless ?? hostIsHeadless);
+
   /// Windows, and this process really on it: not a test that targets
   /// Windows from another host.
   static bool get isWindowsHost => isWindows && hostReportsWindows;
