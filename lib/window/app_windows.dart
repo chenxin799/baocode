@@ -15,6 +15,7 @@ import '../ide/ide_dialog.dart';
 import '../ide/ide_quick_input.dart';
 import '../ide/ide_workspace.dart';
 import '../l10n/l10n.dart';
+import '../platform/app_platform.dart';
 import '../platform/event_log.dart';
 import '../platform/local_paths.dart'
     if (dart.library.io) '../platform/local_paths_io.dart'
@@ -1254,6 +1255,12 @@ class AppWindows extends ChangeNotifier implements WindowHostEvents {
       if (documents.isNotEmpty) unsaved.add((delegate, documents));
     }
     if (unsaved.isEmpty) return true;
+    // Headless (offscreen CI): no one to answer which to save, and the
+    // dialog would hang the quit. Keep the files as they are and go.
+    if (AppPlatform.isHeadless) {
+      appEvent('app', 'headless quit: skipping unsaved prompt');
+      return true;
+    }
     final asker = windows.length == 1 ? windows.single : active;
     final context = (asker.delegate ?? unsaved.first.$1).windowContext;
     if (context == null || !context.mounted) return true;

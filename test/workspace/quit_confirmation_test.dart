@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:baocode/chat/chat_session.dart';
 import 'package:baocode/main.dart';
+import 'package:baocode/platform/app_platform.dart';
 import 'package:baocode/workspace/quit_confirmation.dart';
 import 'package:baocode/workspace/workspace.dart';
 
@@ -90,6 +91,15 @@ void main() {
   ) async {
     final workspace = await _pumpApp(tester);
     QuitConfirmation.skipNext();
+    expect(await tester.binding.handleRequestAppExit(), AppExitResponse.exit);
+    expect(find.text('Quit BaoCode?'), findsNothing);
+    await _stop(tester, workspace);
+  });
+
+  testWidgets('headless, a quit is not asked about', (tester) async {
+    AppPlatform.debugHeadless = true;
+    addTearDown(() => AppPlatform.debugHeadless = null);
+    final workspace = await _pumpApp(tester);
     expect(await tester.binding.handleRequestAppExit(), AppExitResponse.exit);
     expect(find.text('Quit BaoCode?'), findsNothing);
     await _stop(tester, workspace);

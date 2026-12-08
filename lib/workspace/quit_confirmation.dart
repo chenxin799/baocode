@@ -4,6 +4,8 @@ import 'package:flutter/widgets.dart';
 
 import '../ide/ide_dialog.dart';
 import '../l10n/l10n.dart';
+import '../platform/app_platform.dart';
+import '../platform/event_log.dart' show appEvent;
 
 /// Asks before the app quits (⌘Q, the window's close button, Alt+F4…), so
 /// that a slip of the hand does not end the agents and terminals at work:
@@ -34,6 +36,12 @@ abstract final class QuitConfirmation {
   static Future<bool> confirm(BuildContext? context, {int remote = 0}) async {
     if (_skipNext) {
       _skipNext = false;
+      return true;
+    }
+    // Headless (offscreen CI): no one to click the question, and waiting
+    // for it would hang the quit. Let it go.
+    if (AppPlatform.isHeadless) {
+      appEvent('app', 'headless quit: skipping quit confirmation');
       return true;
     }
     if (context == null || !context.mounted) return true;

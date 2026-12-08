@@ -10,7 +10,7 @@ bool get hostIsTest => Platform.environment.containsKey('FLUTTER_TEST');
 /// Whether this process runs headless (`BAOCODE_HEADLESS=1` or `true`): no
 /// window animations, no semantics, tighter memory caches (see AppPlatform).
 bool get hostIsHeadless {
-  final value = Platform.environment['BAOCODE_HEADLESS'];
+  final value = Platform.environment['BAOCODE_HEADLESS']?.trim().toLowerCase();
   return value == '1' || value == 'true';
 }
 

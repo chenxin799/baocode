@@ -103,6 +103,7 @@ import 'link/screen_host_service.dart';
 import 'notifications/attention_host.dart';
 import 'notifications/attention_service.dart';
 import 'notifications/attention_settings.dart';
+import 'platform/app_platform.dart';
 import 'platform/data_dir.dart' show DataDirectory;
 import 'platform/event_log.dart' show appEvent;
 import 'platform/local_paths.dart'
@@ -871,8 +872,11 @@ class _WorkbenchState extends State<Workbench> implements WindowDelegate {
     if (settings?.files == null || !mounted) return;
     await _setUpChannel();
     if (!mounted) return;
-    await offerOldDataDirRemoval(context);
-    if (!mounted) return;
+    // Headless (offscreen CI): keep the old data directory, without asking.
+    if (!AppPlatform.isHeadless) {
+      await offerOldDataDirRemoval(context);
+      if (!mounted) return;
+    }
     await _startTips();
   }
 
@@ -900,6 +904,11 @@ class _WorkbenchState extends State<Workbench> implements WindowDelegate {
         await gate.find(language == 'zh' ? 'zh' : 'en');
       }
       if (gate.ready || !mounted) return;
+      // Headless (offscreen CI): no one to step through the welcome.
+      if (AppPlatform.isHeadless) {
+        appEvent('channel', 'headless: skipping channel setup welcome');
+        return;
+      }
       final diagnostics = widget.settings?.diagnostics;
       await showChannelSetupWelcome(
         context,
@@ -945,9 +954,14 @@ class _WorkbenchState extends State<Workbench> implements WindowDelegate {
   Future<SshPasswordAnswer?> _askSshPassword(
     SshPrompt prompt, {
     required bool keepable,
-  }) async => mounted
-      ? showSshPasswordDialog(context, prompt, keepable: keepable)
-      : null;
+  }) async {
+    // Headless (offscreen CI): no one to type the password; the host waits
+    // for a reconnect or goes without interaction instead.
+    if (AppPlatform.isHeadless) return null;
+    return mounted
+        ? showSshPasswordDialog(context, prompt, keepable: keepable)
+        : null;
+  }
 
   @override
   void dispose() {

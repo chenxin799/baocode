@@ -504,8 +504,13 @@ static void window_method_call_cb(FlMethodChannel* channel, FlMethodCall* call,
             (state & (GDK_SUPER_MASK | GDK_MOD4_MASK | GDK_META_MASK)) != 0));
     response = FL_METHOD_RESPONSE(fl_method_success_response_new(result));
   } else if (strcmp(name, "pickDirectory") == 0) {
-    GSList* names = choose_files(self->window, GTK_FILE_CHOOSER_ACTION_SELECT_FOLDER,
-                                 "Open Folder", FALSE, nullptr, nullptr, FALSE);
+    // Headless (offscreen CI): no chooser can show, and gtk_dialog_run
+    // would block the GTK main loop, hanging the channel. Answer cancelled.
+    GSList* names = nullptr;
+    if (!is_headless_mode()) {
+      names = choose_files(self->window, GTK_FILE_CHOOSER_ACTION_SELECT_FOLDER,
+                           "Open Folder", FALSE, nullptr, nullptr, FALSE);
+    }
     g_autoptr(FlValue) result = nullptr;
     if (names != nullptr) {
       result = fl_value_new_string((const char*)names->data);
@@ -513,24 +518,35 @@ static void window_method_call_cb(FlMethodChannel* channel, FlMethodCall* call,
     free_filenames(names);
     response = FL_METHOD_RESPONSE(fl_method_success_response_new(result));
   } else if (strcmp(name, "pickFiles") == 0) {
-    GSList* names =
-        choose_files(self->window, GTK_FILE_CHOOSER_ACTION_OPEN, "Open", TRUE,
-                     nullptr, nullptr, FALSE);
+    // Headless: as above, with an empty (cancelled) list.
+    GSList* names = nullptr;
+    if (!is_headless_mode()) {
+      names = choose_files(self->window, GTK_FILE_CHOOSER_ACTION_OPEN, "Open",
+                           TRUE, nullptr, nullptr, FALSE);
+    }
     g_autoptr(FlValue) result = filenames_as_file_maps(names);
     free_filenames(names);
     response = FL_METHOD_RESPONSE(fl_method_success_response_new(result));
   } else if (strcmp(name, "pickOpenFiles") == 0) {
-    GSList* names = choose_files(
-        self->window, GTK_FILE_CHOOSER_ACTION_OPEN, "Open File",
-        map_bool(args, "multiple", TRUE), map_string(args, "directory"),
-        nullptr, FALSE);
+    // Headless: as above, with an empty (cancelled) list.
+    GSList* names = nullptr;
+    if (!is_headless_mode()) {
+      names = choose_files(
+          self->window, GTK_FILE_CHOOSER_ACTION_OPEN, "Open File",
+          map_bool(args, "multiple", TRUE), map_string(args, "directory"),
+          nullptr, FALSE);
+    }
     g_autoptr(FlValue) result = filenames_as_strings(names);
     free_filenames(names);
     response = FL_METHOD_RESPONSE(fl_method_success_response_new(result));
   } else if (strcmp(name, "pickSaveFile") == 0) {
-    GSList* names = choose_files(
-        self->window, GTK_FILE_CHOOSER_ACTION_SAVE, "Save", FALSE,
-        map_string(args, "directory"), map_string(args, "name"), TRUE);
+    // Headless: as above, answering cancelled.
+    GSList* names = nullptr;
+    if (!is_headless_mode()) {
+      names = choose_files(
+          self->window, GTK_FILE_CHOOSER_ACTION_SAVE, "Save", FALSE,
+          map_string(args, "directory"), map_string(args, "name"), TRUE);
+    }
     g_autoptr(FlValue) result = nullptr;
     if (names != nullptr) {
       result = fl_value_new_string((const char*)names->data);
