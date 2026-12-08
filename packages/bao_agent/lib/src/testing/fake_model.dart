@@ -1,7 +1,9 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import '../../bao_agent.dart';
+import 'replay_store.dart';
 
 /// What the model answers a request with: its content blocks, and why it
 /// stopped.
@@ -69,8 +71,48 @@ typedef Responder = Reply? Function(ModelRequest request);
 class FakeModel implements ModelClient {
   FakeModel([List<Reply>? script, this.errands]) : script = script ?? [];
 
+  /// Plays [jsonl] back (see `replay_store.dart`) instead of [script].
+  factory FakeModel.fromJsonl(
+    String jsonl, {
+    Responder? errands,
+    bool fingerprint = true,
+  }) {
+    final model = FakeModel([], errands);
+    model.loadJsonl(jsonl, fingerprint: fingerprint);
+    return model;
+  }
+
+  /// Plays a recorded session file back (see [fromJsonl]).
+  static Future<FakeModel> fromJsonlFile(
+    String path, {
+    Responder? errands,
+    bool fingerprint = true,
+  }) async {
+    return FakeModel.fromJsonl(
+      await File(path).readAsString(),
+      errands: errands,
+      fingerprint: fingerprint,
+    );
+  }
+
+  /// Plays [jsonl] back (see `replay_store.dart`) instead of [script].
+  void loadJsonl(String jsonl, {bool fingerprint = true}) {
+    _replay = parseReplayJsonl(jsonl);
+    _cursor = 0;
+    fingerprintRouting = fingerprint;
+  }
+
   final List<Reply> script;
   final Responder? errands;
+
+  /// A recorded session played back instead of [script], and how far it
+  /// has played.
+  List<ReplayEntry>? _replay;
+  int _cursor = 0;
+
+  /// Whether replayed requests are matched to their recordings by
+  /// fingerprint (message count and last block), else played in order.
+  bool fingerprintRouting = true;
 
   /// Every request, the agent's and its errands'.
   final List<ModelRequest> requests = [];
@@ -118,6 +160,8 @@ class FakeModel implements ModelClient {
       reply = errands?.call(request) ?? Reply.text('');
     } else if (route?.call(request) case final routed?) {
       reply = routed;
+    } else if (_replay case final entries?) {
+      reply = _nextReplayed(request, entries);
     } else {
       if (script.isEmpty) {
         throw StateError(
@@ -136,6 +180,52 @@ class FakeModel implements ModelClient {
       }
       yield event;
     }
+  }
+
+  /// The next recording for [request]: the first one past the cursor
+  /// whose fingerprint fits, else the one at the cursor.
+  Reply _nextReplayed(ModelRequest request, List<ReplayEntry> entries) {
+    if (_cursor >= entries.length) {
+      throw StateError(
+        'The script has no reply for request ${requests.length}',
+      );
+    }
+    var at = _cursor;
+    if (fingerprintRouting) {
+      final seen = fingerprintOfRequest(request.body);
+      for (var i = _cursor; i < entries.length; i++) {
+        if (entries[i].matches(
+          seen.messageCount,
+          seen.lastKind,
+          seen.lastExcerpt,
+        )) {
+          at = i;
+          break;
+        }
+      }
+    }
+    final entry = entries[at];
+    _cursor = at + 1;
+    return _replyOf(entry);
+  }
+
+  /// [entry] as a scripted reply.
+  static Reply _replyOf(ReplayEntry entry) {
+    if (entry.error case final error?) {
+      return Reply.failing(
+        ApiError(
+          '${error['message'] ?? 'error'}',
+          status: error['status'] as int?,
+          type: error['type'] as String?,
+        ),
+      );
+    }
+    return Reply(
+      [for (final block in entry.blocks) {...block}],
+      stopReason: entry.stopReason,
+      usage: entry.usage,
+      requestId: entry.requestId,
+    );
   }
 }
 
