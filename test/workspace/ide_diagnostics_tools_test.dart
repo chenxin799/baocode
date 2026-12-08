@@ -131,6 +131,12 @@ void main() {
     final hook = DiagnosticsHooks.provider?.call(app);
     expect(hook, isNotNull);
     hook!.beforeEdit(bad);
+    // The sync answers with both errors; the tool (no baseline filter)
+    // shows both, unlike the hook's incremental check.
+    languages.onSync = (_) => [
+      _error(0, 'old trouble'),
+      _error(2, 'unknown name'),
+    ];
     // Relative path shows both pre-existing and newly synced errors.
     expect(await call({'path': 'bad.dart'}), contains('old trouble'));
     expect(await call({'path': 'bad.dart'}), contains('unknown name'));
