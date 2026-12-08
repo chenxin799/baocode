@@ -5,6 +5,7 @@
 import 'dart:io';
 
 import 'package:baocode/ide/lsp/lsp_protocol.dart';
+import 'package:baocode/kernel/agent_kernel.dart';
 import 'package:baocode/kernel/claude_code/claude_sdk_tools.dart';
 import 'package:baocode/kernel/mock/mock_kernels.dart';
 import 'package:baocode/workspace/ide_diagnostics_tools.dart';
