@@ -388,17 +388,39 @@ class _Elapsed extends StatefulWidget {
 }
 
 class _ElapsedState extends State<_Elapsed> {
-  late final Timer _tick;
+  Timer? _tick;
+
+  /// Ticks only while tickers run and motion is kept: still otherwise
+  /// ([didChangeDependencies] keeps this).
+  bool _tickAllowed = true;
 
   @override
   void initState() {
     super.initState();
-    _tick = Timer.periodic(const Duration(seconds: 1), (_) => setState(() {}));
+    _sync();
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _tickAllowed =
+        TickerMode.valuesOf(context).enabled &&
+        !MediaQuery.disableAnimationsOf(context);
+    _sync();
+  }
+
+  /// Counts the time up, once a second, while allowed.
+  void _sync() {
+    if (_tickAllowed == (_tick != null)) return;
+    _tick?.cancel();
+    _tick = _tickAllowed
+        ? Timer.periodic(const Duration(seconds: 1), (_) => setState(() {}))
+        : null;
   }
 
   @override
   void dispose() {
-    _tick.cancel();
+    _tick?.cancel();
     super.dispose();
   }
 

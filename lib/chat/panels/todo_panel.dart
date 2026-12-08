@@ -57,6 +57,10 @@ class _TodoDockState extends State<TodoDock> {
   DateTime? _since;
   Timer? _tick;
 
+  /// Ticks only while tickers run and motion is kept: still otherwise
+  /// ([didChangeDependencies] keeps this).
+  bool _tickAllowed = true;
+
   bool _savedOpenFor(Object? key) =>
       key == null ? false : (_rememberedOpen[key] ?? false);
 
@@ -80,6 +84,15 @@ class _TodoDockState extends State<TodoDock> {
     );
   }
 
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _tickAllowed =
+        TickerMode.valuesOf(context).enabled &&
+        !MediaQuery.disableAnimationsOf(context);
+    _gateTick();
+  }
+
   void _sync({required bool hadBoard}) {
     final board = widget.board;
     if (board == null) {
@@ -95,9 +108,7 @@ class _TodoDockState extends State<TodoDock> {
           _current = current;
           _since = current == null ? null : DateTime.now();
         }
-        _tick ??= Timer.periodic(const Duration(seconds: 1), (_) {
-          if (mounted) setState(() {});
-        });
+        _gateTick();
       case TodoBoardPhase.done:
         _stopMotion();
         if (_sawWorking && !_doneGone && _doneTimer == null) {
@@ -106,6 +117,19 @@ class _TodoDockState extends State<TodoDock> {
             setState(() => _doneGone = true);
           });
         }
+    }
+  }
+
+  /// Counts the current step's time up, once a second, while the plan is
+  /// worked on and allowed: still otherwise.
+  void _gateTick() {
+    if (widget.board?.phase == TodoBoardPhase.working && _tickAllowed) {
+      _tick ??= Timer.periodic(const Duration(seconds: 1), (_) {
+        if (mounted) setState(() {});
+      });
+    } else {
+      _tick?.cancel();
+      _tick = null;
     }
   }
 

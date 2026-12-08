@@ -445,6 +445,10 @@ class _CallsCardState extends State<_CallsCard> {
   /// Its calls under way, as last read.
   List<UsageCall> _underway = const [];
   Timer? _tick;
+
+  /// Refreshes only while tickers run and motion is kept: still otherwise
+  /// ([didChangeDependencies] keeps this).
+  bool _tickAllowed = true;
   int _version = -1;
 
   @override
@@ -469,6 +473,15 @@ class _CallsCardState extends State<_CallsCard> {
         !identical(old.calls, widget.calls)) {
       _read();
     }
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _tickAllowed =
+        TickerMode.valuesOf(context).enabled &&
+        !MediaQuery.disableAnimationsOf(context);
+    _read();
   }
 
   @override
@@ -516,7 +529,7 @@ class _CallsCardState extends State<_CallsCard> {
     } else {
       _underway = now;
     }
-    if (_underway.isEmpty) {
+    if (_underway.isEmpty || !_tickAllowed) {
       _tick?.cancel();
       _tick = null;
     } else {

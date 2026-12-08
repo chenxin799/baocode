@@ -18,8 +18,12 @@ const Duration cursorBlinkInterval = Duration(milliseconds: 600);
 
 /// Whether a blinking cursor shows, while the terminal is focused.
 class TerminalCursorBlink {
-  TerminalCursorBlink(this._renderCallback, {required bool isFocused}) {
-    if (isFocused) {
+  TerminalCursorBlink(
+    this._renderCallback, {
+    required bool isFocused,
+    bool blinkAllowed = true,
+  }) {
+    if (isFocused && blinkAllowed) {
       _restartInterval();
       _resetIdleTimer();
     }

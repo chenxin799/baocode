@@ -219,6 +219,20 @@ class MarkdownEditorState extends State<MarkdownEditor>
       _direction = direction;
       _look++;
     }
+    // The caret blinks only while tickers run and motion is kept (a
+    // headless run and reduced motion show it still).
+    final blinkAllowed =
+        TickerMode.valuesOf(context).enabled &&
+        !MediaQuery.disableAnimationsOf(context);
+    if (blinkAllowed == _blinkAllowed) return;
+    _blinkAllowed = blinkAllowed;
+    if (_blinkAllowed) {
+      if (_focus.hasPrimaryFocus) _restartBlink();
+    } else {
+      _blink?.cancel();
+      _blink = null;
+      _paint.caretOn = true;
+    }
   }
 
   @override
@@ -415,14 +429,19 @@ class MarkdownEditorState extends State<MarkdownEditor>
 
   Timer? _blink;
 
+  /// The caret blinks only while tickers run and motion is kept: without,
+  /// it shows still ([didChangeDependencies] keeps this).
+  bool _blinkAllowed = true;
+
   static const _blinkDelay = Duration(milliseconds: 500);
   static const _blinkHalf = Duration(milliseconds: 530);
 
   /// On at once (it moved), blinking from a moment later.
   void _restartBlink() {
     _blink?.cancel();
+    _blink = null;
     _paint.caretOn = true;
-    if (!_focus.hasPrimaryFocus) return;
+    if (!_blinkAllowed || !_focus.hasPrimaryFocus) return;
     _blink = Timer(_blinkDelay, () {
       _paint.caretOn = false;
       _blink = Timer.periodic(_blinkHalf, (_) {
