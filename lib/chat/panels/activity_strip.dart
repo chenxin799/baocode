@@ -281,10 +281,10 @@ class _ActivityStripState extends State<ActivityStrip> {
   void _syncTicker() {
     final running = widget.tasks.isNotEmpty && _tickAllowed;
     if (running && _ticker == null) {
-      _ticker = Timer.periodic(
-        const Duration(seconds: 1),
-        (_) => setState(() {}),
-      );
+      _ticker = Timer.periodic(const Duration(seconds: 1), (_) {
+        if (!mounted) return;
+        setState(() {});
+      });
     } else if (!running) {
       _ticker?.cancel();
       _ticker = null;

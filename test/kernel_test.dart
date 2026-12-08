@@ -5722,6 +5722,26 @@ void main() {
         },
       );
 
+      test('loadUntil stops paging after a bounded number of pages', () async {
+        var pages = 0;
+        final kernel = open((session, {required turns, before}) async {
+          pages++;
+          // Pages without end, without the prompt: history never runs out.
+          return ClaudeHistoryPage(
+            [prompt('u$pages'), answer('u$pages', 0)],
+            earlier: 'cursor-$pages',
+          );
+        });
+        await pumpEventQueue();
+        expect(kernel.hasEarlierHistory, isTrue);
+        await kernel.loadUntil('not-there');
+        await pumpEventQueue();
+        // The first page, then the fallback's cap: a prompt never found
+        // must not decode a whole huge session into memory.
+        expect(pages, 51);
+        kernel.dispose();
+      });
+
       test("reads a model's usage given as strings", () async {
         final kernel = open(
           (session, {required turns, before}) async => ClaudeHistoryPage([

@@ -317,6 +317,11 @@ class ClaudeCodeKernel
   String? _earlier;
   Future<void>? _earlierLoad;
 
+  /// How far back [loadUntil] pages for a prompt without an `until` pager:
+  /// past it, the prompt is taken as not found rather than decoding a whole
+  /// huge session into memory.
+  static const _loadUntilMaxPages = 50;
+
   /// How what was read begins, where that is within a turn (a long one is
   /// cut so; see [ClaudeTranslator.head]): the turn the page before it ends
   /// with goes on past it, and is timed to where it ends.
@@ -3801,8 +3806,11 @@ class ClaudeCodeKernel
       return;
     }
     // Fallback for custom pagers without `until`: page back until the prompt
-    // arrives or history ends.
-    while (_earlier != null && !_disposed) {
+    // arrives or history ends, at most [_loadUntilMaxPages] pages: a prompt
+    // never found must not decode a whole huge session into memory.
+    var pages = 0;
+    while (_earlier != null && !_disposed && pages < _loadUntilMaxPages) {
+      pages++;
       final before = _earlier;
       await loadEarlier();
       if (_earlier == before || _loadedEntryIds.contains(promptUuid)) break;

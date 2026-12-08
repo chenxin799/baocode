@@ -129,6 +129,7 @@ class _StashPanelViewState extends State<StashPanelView> {
       // Shown again: the keyboard in its text, at its end; unless it was
       // opened from the list, which keeps it (its arrows go on).
       WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
         if (_listFocus.hasFocus) return;
         _editor.currentState?.focusEnd();
       });
