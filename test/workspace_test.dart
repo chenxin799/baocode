@@ -455,6 +455,137 @@ void main() {
     await tester.pump(const Duration(seconds: 1));
   });
 
+  testWidgets('a draft with one unreadable field still comes back', (
+    tester,
+  ) async {
+    final drafts = MemoryPreferenceStore({
+      FakeCatalog.kept.id: {
+        'text': 'Half a question',
+        // Not a number: the caret starts over.
+        'base': 'oops',
+        'extent': 4,
+        'images': [
+          {
+            'bytes': '!!!',
+            'mediaType': 'image/png',
+            'name': 'shot.png',
+          },
+        ],
+      },
+    });
+    final workspace = await pumpLoaded(tester, drafts: drafts);
+    final draft = workspace.threads
+        .firstWhere((thread) => thread.id == FakeCatalog.kept.id)
+        .session
+        .draft;
+    expect(draft.content, 'Half a question');
+    expect(
+      draft.selection,
+      const TextSelection(baseOffset: 0, extentOffset: 4),
+    );
+    expect(draft.images, isEmpty);
+    await tester.pump(const Duration(seconds: 1));
+  });
+
+  testWidgets('a draft with unreadable pictures still comes back', (
+    tester,
+  ) async {
+    final drafts = MemoryPreferenceStore({
+      FakeCatalog.kept.id: {'text': 'Typed', 'images': 'oops'},
+    });
+    final workspace = await pumpLoaded(tester, drafts: drafts);
+    final draft = workspace.threads
+        .firstWhere((thread) => thread.id == FakeCatalog.kept.id)
+        .session
+        .draft;
+    expect(draft.content, 'Typed');
+    expect(draft.selection, const TextSelection.collapsed(offset: 0));
+    expect(draft.images, isEmpty);
+    await tester.pump(const Duration(seconds: 1));
+  });
+
+  testWidgets('a draft without text is not put back', (tester) async {
+    AgentThread keptThread(Workspace workspace) => workspace.threads
+        .firstWhere((thread) => thread.id == FakeCatalog.kept.id);
+    var workspace = await pumpLoaded(
+      tester,
+      drafts: MemoryPreferenceStore({
+        FakeCatalog.kept.id: {
+          'content': 'oops',
+          'base': 0,
+          'extent': 0,
+          'images': const [],
+        },
+      }),
+    );
+    expect(keptThread(workspace).session.draft.content, isNull);
+    await tester.pumpWidget(const SizedBox());
+    workspace = await pumpLoaded(
+      tester,
+      drafts: MemoryPreferenceStore({
+        FakeCatalog.kept.id: {'base': 1, 'images': const []},
+      }),
+    );
+    expect(keptThread(workspace).session.draft.content, isNull);
+    await tester.pump(const Duration(seconds: 1));
+  });
+
+  testWidgets('messages another agent sent are kept with who sent them', (
+    tester,
+  ) async {
+    final drafts = MemoryPreferenceStore();
+    // A CLI that keeps at its turn: the messages after it wait.
+    final cli = FakeCli();
+    late final KernelDescriptor busy;
+    busy = KernelDescriptor(
+      id: 'claude-code',
+      label: 'Claude Code',
+      icon: Icons.auto_awesome_rounded,
+      description: '',
+      catalog: FakeCatalog(),
+      create: (context) => ClaudeCodeKernel(
+        busy,
+        context,
+        start: (_) async => cli,
+        readHistory: _readHistory,
+      ),
+    );
+    var workspace = await pumpLoaded(tester, drafts: drafts, kernel: busy);
+    AgentThread keptThread() => workspace.threads.firstWhere(
+      (thread) => thread.id == FakeCatalog.kept.id,
+    );
+    workspace.select(keptThread());
+    await tester.pump();
+    final session = keptThread().session;
+    session.send(const ComposerMessage(text: 'Fix the build'));
+    await tester.pump(const Duration(milliseconds: 10));
+    expect(session.isStreaming, isTrue);
+    session.send(
+      const ComposerMessage(
+        text: '<agent-message from="helper">Please review</agent-message>',
+      ),
+    );
+    await tester.pump(const Duration(milliseconds: 10));
+    expect(
+      [for (final (_, item) in session.queued) item.fromAgent],
+      ['helper'],
+    );
+    session.draft.save(
+      'Half typed',
+      const TextSelection.collapsed(offset: 4),
+      const [],
+    );
+
+    await tester.runAsync(workspace.keepQueued);
+    await tester.pumpWidget(const SizedBox());
+    workspace = await pumpLoaded(tester, drafts: drafts);
+    expect(
+      keptThread().session.draft.content,
+      'Half typed\n\n[helper] Please review',
+    );
+    await tester.pump(const Duration(seconds: 1));
+  });
+
   testWidgets('a draft kept by a version before, as the old editor\'s '
       'operations, comes back as text, its tags tags', (tester) async {
     final tag = ComposerTokenEmbed.file('/tmp/project/lib/main.dart');

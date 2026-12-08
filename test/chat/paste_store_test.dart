@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -62,6 +63,44 @@ void main() {
     final text = _message([PastedText(number: 1, text: _log(30))]);
     expect(PasteStore.offload(text), text);
     expect(PasteStore.offload('Just words'), 'Just words');
+  });
+
+  test('a torn paste is not read, nor kept under its name', () async {
+    final text = _log(1500);
+    final kept = PasteStore.save(text)!;
+    expect(File(kept).readAsStringSync(), text);
+    // A kill mid-write, before atomic writes: half the bytes.
+    final bytes = File(kept).readAsBytesSync();
+    File(kept).writeAsBytesSync(bytes.sublist(0, bytes.length ~/ 2));
+    // Not read, and not kept under the name.
+    expect(await PasteStore.read(kept), isNull);
+    expect(PasteStore.readNow(kept), isNull);
+    expect(File(kept).existsSync(), isFalse);
+    // Kept again whole, under the same name.
+    expect(PasteStore.save(text), kept);
+    expect(await PasteStore.read(kept), text);
+  });
+
+  test('saving over a torn file writes it whole again', () {
+    final text = _log(1500);
+    final kept = PasteStore.save(text)!;
+    final bytes = File(kept).readAsBytesSync();
+    File(kept).writeAsBytesSync(bytes.sublist(0, 10));
+    expect(PasteStore.save(text), kept);
+    expect(File(kept).readAsStringSync(), text);
+  });
+
+  test('a torn image is not read, and written again whole', () {
+    final bytes = Uint8List.fromList(
+      List.generate(1000, (index) => index % 256),
+    );
+    final kept = PasteStore.saveImage(bytes, 'image/png')!;
+    expect(PasteStore.readImageNow(kept), bytes);
+    File(kept).writeAsBytesSync(bytes.sublist(0, bytes.length ~/ 2));
+    expect(PasteStore.readImageNow(kept), isNull);
+    expect(File(kept).existsSync(), isFalse);
+    expect(PasteStore.saveImage(bytes, 'image/png'), kept);
+    expect(PasteStore.readImageNow(kept), bytes);
   });
 
   test('Claude Code may read the folder they are kept in', () {
