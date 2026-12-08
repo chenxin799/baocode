@@ -483,11 +483,13 @@ abstract final class SessionTools {
           _sent.removeWhere(
             (_, record) => now.difference(record.$2) >= _resendAfter,
           );
-          if (input['force'] != true &&
-              _sent[key] case (final last, final at)
-              when last == text && now.difference(at) < _resendAfter) {
-            return 'Not delivered: the same message was sent to it '
-                '${BotTools.ago(at)}.';
+          if (input['force'] != true) {
+            if (_sent[key] case (final last, final at)
+                when last == text &&
+                    now.difference(at) < _resendAfter) {
+              return 'Not delivered: the same message was sent to it '
+                  '${BotTools.ago(at)}.';
+            }
           }
           if (!session.canSend) {
             return 'Not delivered: it is at work and takes no message '
