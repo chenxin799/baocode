@@ -131,6 +131,9 @@ class LspDiagnosticsGate {
 
   /// Versions told with each sync, increasing per file.
   final _versions = <String, int>{};
+
+  /// Files that have completed at least one full [checkFile] sync.
+  final _checked = <String>{};
   bool _disposed = false;
 
   static LanguageFeatures _defaultLanguages(String cwd) {
@@ -219,13 +222,14 @@ class LspDiagnosticsGate {
       }
       _baselines.remove(key);
       _versions.remove(key);
+      _checked.remove(key);
       return const [];
     }
     if (services is! LanguageDocumentSync) {
       return _current(key, services, sinceBaseline: sinceBaseline);
     }
     final sync = services as LanguageDocumentSync;
-    final cold = !_versions.containsKey(key);
+    final cold = !_checked.contains(key);
     final timeout = cold ? coldStartTimeout : diagnosticTimeout;
     final version = (_versions[key] ?? 0) + 1;
     _versions[key] = version;
@@ -249,6 +253,7 @@ class LspDiagnosticsGate {
     } finally {
       services.removeListener(onChange);
     }
+    _checked.add(key);
     return _current(key, services, sinceBaseline: sinceBaseline);
   }
 
@@ -310,6 +315,8 @@ class LspDiagnosticsGate {
     final services = _features;
     _features = null;
     _baselines.clear();
+    _versions.clear();
+    _checked.clear();
     if (_ownsFeatures && services is LspManager) {
       await services.shutdown();
       services.dispose();

@@ -10,8 +10,6 @@
 // the machine's own, null on the web (see `project_verify_io.dart` and
 // `project_verify_stub.dart`).
 
-import 'dart:async';
-
 import '../../settings/jsonc.dart';
 import 'project_verify_stub.dart'
     if (dart.library.io) 'project_verify_io.dart'

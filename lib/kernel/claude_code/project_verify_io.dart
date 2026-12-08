@@ -2,7 +2,6 @@
 // `.baocode/verify.json` and running its command. Web builds use
 // `project_verify_stub.dart` instead (no files, no processes).
 
-import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 

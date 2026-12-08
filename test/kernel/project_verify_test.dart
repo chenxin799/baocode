@@ -2,7 +2,6 @@
 // parsing, output truncation, fail-open orchestration, and the real
 // file/process behavior those pure units stand in for.
 
-import 'dart:async';
 import 'dart:io';
 
 import 'package:baocode/kernel/claude_code/project_verify.dart';

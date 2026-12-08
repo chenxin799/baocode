@@ -2,8 +2,6 @@
 // there is never a check to run (every read misses, every run throws
 // and the hook fails open).
 
-import 'dart:async';
-
 import 'project_verify.dart';
 
 /// No files on the web: always missing.

@@ -277,7 +277,7 @@ void main() {
   group('DiagnosticsHook project verify', () {
     const verifyJson = '{"command": "npm run check"}';
 
-    Future<DiagnosticsHook> _touchedHook(
+    Future<DiagnosticsHook> touchedHook(
       _Gate gate, {
       String? json,
       ProjectVerifyOutcome? outcome,
@@ -296,7 +296,7 @@ void main() {
 
     test('missing config lets the turn through', () async {
       final gate = _Gate();
-      final hook = await _touchedHook(gate, json: null);
+      final hook = await touchedHook(gate, json: null);
       expect(
         await hook.stopRequested(stopHookActive: false),
         isEmpty,
@@ -305,7 +305,7 @@ void main() {
 
     test('broken JSON lets the turn through', () async {
       final gate = _Gate();
-      final hook = await _touchedHook(gate, json: '{broken');
+      final hook = await touchedHook(gate, json: '{broken');
       expect(
         await hook.stopRequested(stopHookActive: false),
         isEmpty,
@@ -375,7 +375,7 @@ void main() {
 
     test('a passing check lets the turn through', () async {
       final gate = _Gate();
-      final hook = await _touchedHook(
+      final hook = await touchedHook(
         gate,
         json: verifyJson,
         outcome: ProjectVerifyOutcome.pass('ok'),
@@ -388,7 +388,7 @@ void main() {
 
     test('a failing check blocks once, then lets go', () async {
       final gate = _Gate();
-      final hook = await _touchedHook(
+      final hook = await touchedHook(
         gate,
         json: verifyJson,
         outcome: const ProjectVerifyOutcome(
@@ -408,7 +408,7 @@ void main() {
 
     test('a timed-out check blocks, a continued stop lets go', () async {
       final gate = _Gate();
-      final hook = await _touchedHook(
+      final hook = await touchedHook(
         gate,
         json: verifyJson,
         outcome: const ProjectVerifyOutcome(
@@ -430,7 +430,7 @@ void main() {
       final gate = _Gate();
       final head = List.filled(1500, 'h').join();
       final tail = List.filled(1500, 't').join();
-      final hook = await _touchedHook(
+      final hook = await touchedHook(
         gate,
         json: verifyJson,
         outcome: ProjectVerifyOutcome(

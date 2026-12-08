@@ -166,6 +166,9 @@ void main() {
         return null;
       };
       gate.beforeEdit('/p/a.dart');
+      // Even when prewarm already opened the document before checkFile,
+      // the first checkFile still gets the cold-start window.
+      await pumpEventQueue();
       expect(
         (await gate.checkFile('/p/a.dart')).map((e) => e.message),
         ['slow index'],
