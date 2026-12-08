@@ -190,7 +190,7 @@ class LinkPeer {
     this._onChannel,
     this.mirror,
   ) {
-    _control.messages.listen(
+    _controlSub = _control.messages.listen(
       _receive,
       onError: (Object _) => _end(),
       onDone: _end,
@@ -260,6 +260,7 @@ class LinkPeer {
   set onChannel(LinkChannelHandler? handler) => _onChannel = handler;
 
   int _nextId = 1;
+  StreamSubscription<Uint8List>? _controlSub;
   final Map<int, _Pending> _pending = {};
   final Set<LinkChannel> _channels = {};
   final _events = StreamController<LinkEvent>.broadcast();
@@ -595,6 +596,7 @@ class LinkPeer {
   }
 
   void _receive(Uint8List bytes) {
+    if (isClosed) return;
     final message = _decode(bytes);
     switch (message) {
       case {'ev': final String name}:
@@ -630,7 +632,7 @@ class LinkPeer {
         // after, as it happens).
         if (mirror case final mirror?) {
           if (_mirrorAnswer(mirror, pending, message['r']) case final event?) {
-            _events.add(event);
+            _emitEvent(event);
           }
         }
         pending.completer.complete(message['r']);
@@ -663,6 +665,10 @@ class LinkPeer {
     return null;
   }
 
+  void _emitEvent(LinkEvent event) {
+    if (!_events.isClosed) _events.add(event);
+  }
+
   void _event(String name, Object? data) {
     final mirror = this.mirror;
     if (name == LinkEvents.session &&
@@ -673,14 +679,14 @@ class LinkPeer {
       }
       if (mirror.stale(data)) return;
       final whole = mirror.apply(data);
-      _events.add(
+      _emitEvent(
         whole == null
             ? LinkEvent(LinkEvents.resync, {'session': data['session']})
             : LinkEvent(name, whole),
       );
       return;
     }
-    _events.add(LinkEvent(name, data));
+    _emitEvent(LinkEvent(name, data));
   }
 
   /// Takes the request streams the other end opens.
@@ -877,6 +883,7 @@ class LinkPeer {
       unawaited(channel.close());
     }
     _channels.clear();
+    if (_controlSub case final sub?) unawaited(sub.cancel());
     if (!_events.isClosed) unawaited(_events.close());
     _done.complete();
     connection.close();

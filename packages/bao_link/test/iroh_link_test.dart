@@ -8,6 +8,21 @@ import 'dart:typed_data';
 import 'package:bao_link/bao_link_io.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+/// Fake [InternetAddress] carrying a literal `%zone` suffix independent of
+/// host interface names (macOS `en0` does not exist on Linux runners).
+class _FakeZonedAddress implements InternetAddress {
+  _FakeZonedAddress(this.address, this.type);
+
+  @override
+  final String address;
+
+  @override
+  final InternetAddressType type;
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
 /// [info]'s port on the loopback.
 List<String> loopback(LinkNodeInfo info) => ['127.0.0.1:${info.port}'];
 
@@ -196,7 +211,7 @@ void main() {
               if (host == 'home.example.com') {
                 return [
                   InternetAddress('203.0.113.7'),
-                  InternetAddress('fe80::1%en0'),
+                  _FakeZonedAddress('fe80::1%en0', InternetAddressType.IPv6),
                   InternetAddress('2001:db8::7'),
                   InternetAddress('203.0.113.7'),
                 ];
