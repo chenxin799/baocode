@@ -354,13 +354,13 @@ abstract final class BotTools {
           (input, call) async {
             final thread = chat(input);
             final session = thread.session;
-            if (session.isStreaming) return 'It is still working.';
             // Waiting on the user is not stuck: only they can answer it,
             // and a nudge would land as their answer.
             if (session.pendingInteraction != null) {
               return 'It waits on the user, not stuck: only they can answer '
                   'it. Tell them what it asks, or wait for their answer.';
             }
+            if (session.isStreaming) return 'It is still working.';
             session.send(
               const ComposerMessage(text: 'Try again from where you stopped.'),
             );
