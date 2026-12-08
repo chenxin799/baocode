@@ -5,8 +5,8 @@
 import 'dart:io';
 
 import 'package:baocode/ide/lsp/lsp_protocol.dart';
-import 'package:baocode/kernel/agent_kernel.dart';
 import 'package:baocode/kernel/claude_code/claude_sdk_tools.dart';
+import 'package:baocode/kernel/mock/mock_kernels.dart';
 import 'package:baocode/workspace/ide_diagnostics_tools.dart';
 import 'package:baocode/workspace/workspace.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -29,7 +29,7 @@ void main() {
         .createTempSync('ide-diagnostics')
         .resolveSymbolicLinksSync();
     workspace = Workspace(
-      kernels: const [],
+      kernels: [MockKernels.claudeCode],
       projects: [Project('app', app)],
     );
     languages = FakeGateLanguages(
