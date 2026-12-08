@@ -2482,6 +2482,11 @@ class ClaudeCodeKernel
   /// How long an edit waits on the watch at most.
   static const _editWait = Duration(seconds: 10);
 
+  /// How long the turn's end waits on the stop gate at most: the gate
+  /// itself may run the project's verify command (default 15s) after
+  /// the language servers answer, so the outer wait stays wider.
+  static const _stopWait = Duration(seconds: 65);
+
   /// One of [_editHooks] called back: the watch told of the edit, and the
   /// CLI answered once it is done with it (the edit waits on that).
   Future<void> _hookCallback(String id, Map<String, Object?> request) async {
@@ -2497,7 +2502,7 @@ class ClaudeCodeKernel
               .stopRequested(
                 stopHookActive: input?['stop_hook_active'] == true,
               )
-              .timeout(_editWait);
+              .timeout(_stopWait);
         } on Object {
           answer = const {};
         }

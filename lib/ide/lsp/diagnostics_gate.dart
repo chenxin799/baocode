@@ -97,6 +97,7 @@ class LspDiagnosticsGate {
     LanguagesOf? languagesOf,
     DiagnosticTextReader? readText,
     this.diagnosticTimeout = const Duration(milliseconds: 1200),
+    this.coldStartTimeout = const Duration(milliseconds: 3000),
     this.settleDelay = const Duration(milliseconds: 150),
   }) : _languagesOf = languagesOf ?? _defaultLanguages,
        _readText = readText ?? ((path) => _readHostFile(cwd, path));
@@ -107,6 +108,12 @@ class LspDiagnosticsGate {
   /// How long fresh diagnostics are waited for after a sync; longer
   /// than a round trip, shorter than a turn.
   final Duration diagnosticTimeout;
+
+  /// How long the first sync with a language service waits instead:
+  /// cold servers (a fresh TypeScript server indexing) answer slower
+  /// than warm ones, so the first round gets the wider window while
+  /// later syncs stay on [diagnosticTimeout].
+  final Duration coldStartTimeout;
 
   /// How long a burst of publishes settles before the answer is read.
   final Duration settleDelay;
@@ -124,6 +131,9 @@ class LspDiagnosticsGate {
 
   /// Versions told with each sync, increasing per file.
   final _versions = <String, int>{};
+
+  /// Files that have completed at least one full [checkFile] sync.
+  final _checked = <String>{};
   bool _disposed = false;
 
   static LanguageFeatures _defaultLanguages(String cwd) {
@@ -148,15 +158,44 @@ class LspDiagnosticsGate {
   /// turn's own).
   bool hasBaseline(String path) => _baselines.containsKey(_hostPath(path));
 
-  /// Remembers [path]'s current errors, before the edit about to land.
+  /// Remembers [path]'s current errors, before the edit about to land,
+  /// and warms a not-yet-synced document's server without waiting: the
+  /// first open starts a cold server indexing while the edit lands.
   void beforeEdit(String path) {
     if (_disposed) return;
     final key = _hostPath(path);
+    final services = _services();
     _baselines[key] = {
-      for (final diagnostic in _services().diagnosticsFor(key))
+      for (final diagnostic in services.diagnosticsFor(key))
         if (diagnostic.severity == LspDiagnosticSeverity.error)
           diagnosticKey(diagnostic),
     };
+    if (!_versions.containsKey(key) && services is LanguageDocumentSync) {
+      unawaited(_prewarm(path, key, services));
+    }
+  }
+
+  /// Reads [path] and opens it on [sync] ahead of the first [checkFile]:
+  /// best effort only, never throwing, never blocking [beforeEdit].
+  Future<void> _prewarm(
+    String path,
+    String key,
+    LanguageDocumentSync sync,
+  ) async {
+    try {
+      final text = await _readText(path);
+      if (_disposed || text == null) return;
+      if (_versions.containsKey(key)) return;
+      final version = (_versions[key] ?? 0) + 1;
+      _versions[key] = version;
+      try {
+        sync.openDocument(key, text, version: version);
+      } on Object {
+        // No server serves it: the later check reports what is known.
+      }
+    } on Object {
+      // The edit goes on all the same (fail-open).
+    }
   }
 
   /// Syncs [path]'s text on disk to the servers and answers its errors:
@@ -170,10 +209,28 @@ class LspDiagnosticsGate {
     final key = _hostPath(path);
     final services = _services();
     final text = await _readText(path);
-    if (text == null || services is! LanguageDocumentSync) {
+    if (text == null) {
+      // Gone (or unreadable): drop the server's document and the local
+      // memory of it, so the turn is not blocked by a deleted file's
+      // stale errors.
+      if (services is LanguageDocumentSync) {
+        try {
+          services.closeDocument(key);
+        } on Object {
+          // Fail-open: forgetting locally is what matters.
+        }
+      }
+      _baselines.remove(key);
+      _versions.remove(key);
+      _checked.remove(key);
+      return const [];
+    }
+    if (services is! LanguageDocumentSync) {
       return _current(key, services, sinceBaseline: sinceBaseline);
     }
     final sync = services as LanguageDocumentSync;
+    final cold = !_checked.contains(key);
+    final timeout = cold ? coldStartTimeout : diagnosticTimeout;
     final version = (_versions[key] ?? 0) + 1;
     _versions[key] = version;
     final changed = Completer<void>();
@@ -189,13 +246,14 @@ class LspDiagnosticsGate {
         // Nothing serves it: report what is known.
         return _current(key, services, sinceBaseline: sinceBaseline);
       }
-      await changed.future.timeout(diagnosticTimeout, onTimeout: () {});
+      await changed.future.timeout(timeout, onTimeout: () {});
       if (changed.isCompleted && settleDelay > Duration.zero) {
         await Future<void>.delayed(settleDelay);
       }
     } finally {
       services.removeListener(onChange);
     }
+    _checked.add(key);
     return _current(key, services, sinceBaseline: sinceBaseline);
   }
 
@@ -257,6 +315,8 @@ class LspDiagnosticsGate {
     final services = _features;
     _features = null;
     _baselines.clear();
+    _versions.clear();
+    _checked.clear();
     if (_ownsFeatures && services is LspManager) {
       await services.shutdown();
       services.dispose();

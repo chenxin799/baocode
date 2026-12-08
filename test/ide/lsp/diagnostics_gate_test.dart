@@ -1,6 +1,8 @@
 // The incremental LSP error gate: baseline snapshots, new-error diffs,
 // and headless degrade (no server, no wait, no hang).
 
+import 'dart:async';
+
 import 'package:baocode/ide/lsp/diagnostics_gate.dart';
 import 'package:baocode/ide/lsp/lsp_protocol.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -115,25 +117,109 @@ void main() {
         languagesOf: (_) => languages,
         readText: (_) async => 'text',
         diagnosticTimeout: const Duration(milliseconds: 50),
+        coldStartTimeout: const Duration(milliseconds: 50),
       );
       addTearDown(gate.dispose);
       gate.beforeEdit('/p/a.dart');
       expect(await gate.checkFile('/p/a.dart'), isEmpty);
     });
 
-    test('an unreadable file reports what is known', () async {
+    test('a deleted file closes the document and reports nothing', () async {
+      String? text = 'text';
+      final languages = FakeGateLanguages();
+      final gate = LspDiagnosticsGate(
+        cwd: '/p',
+        languagesOf: (_) => languages,
+        readText: (_) async => text,
+        settleDelay: Duration.zero,
+      );
+      addTearDown(gate.dispose);
+      languages.publish('/p/a.dart', [_error(0, 'stale trouble')]);
+      gate.beforeEdit('/p/a.dart');
+      expect(gate.hasBaseline('/p/a.dart'), isTrue);
+      // The file is gone (Write then `rm`): the next read misses.
+      text = null;
+      expect(await gate.checkFile('/p/a.dart'), isEmpty);
+      expect(languages.closedPaths, ['/p/a.dart']);
+      expect(gate.hasBaseline('/p/a.dart'), isFalse);
+      // And nothing stale lingers for the turn after.
+      expect(await gate.checkFile('/p/a.dart'), isEmpty);
+    });
+
+    test('a cold first sync waits longer than a warm one', () async {
+      final languages = FakeGateLanguages();
+      final gate = LspDiagnosticsGate(
+        cwd: '/p',
+        languagesOf: (_) => languages,
+        readText: (_) async => 'text',
+        diagnosticTimeout: const Duration(milliseconds: 50),
+        coldStartTimeout: const Duration(milliseconds: 1000),
+        settleDelay: Duration.zero,
+      );
+      addTearDown(gate.dispose);
+      // The server answers 200ms after each sync: inside the cold
+      // window, outside the warm one.
+      languages.onSync = (path) {
+        Future.delayed(const Duration(milliseconds: 200), () {
+          languages.publish(path, [_error(1, 'slow index')]);
+        });
+        return null;
+      };
+      gate.beforeEdit('/p/a.dart');
+      // Even when prewarm already opened the document before checkFile,
+      // the first checkFile still gets the cold-start window.
+      await pumpEventQueue();
+      expect(
+        (await gate.checkFile('/p/a.dart')).map((e) => e.message),
+        ['slow index'],
+      );
+      // The slow error stands and is now baselined; a second slow
+      // answer arrives too late for the warm window to count.
+      gate.beforeEdit('/p/a.dart');
+      languages.onSync = (path) {
+        Future.delayed(const Duration(milliseconds: 200), () {
+          languages.publish(path, [
+            _error(1, 'slow index'),
+            _error(2, 'latecomer'),
+          ]);
+        });
+        return null;
+      };
+      expect(await gate.checkFile('/p/a.dart'), isEmpty);
+    });
+
+    test('beforeEdit warms an unsynced document without waiting', () async {
+      final languages = FakeGateLanguages();
+      final gate = LspDiagnosticsGate(
+        cwd: '/p',
+        languagesOf: (_) => languages,
+        readText: (_) async => 'text',
+        settleDelay: Duration.zero,
+      );
+      addTearDown(gate.dispose);
+      gate.beforeEdit('/p/a.dart');
+      // Sync, but prewarm already opened the document ahead of it.
+      await pumpEventQueue();
+      expect(languages.versions['/p/a.dart'], 1);
+      // A second snapshot does not open it again.
+      gate.beforeEdit('/p/a.dart');
+      await pumpEventQueue();
+      expect(languages.versions['/p/a.dart'], 1);
+    });
+
+    test('beforeEdit prewarm stays fail-open on unreadable files', () async {
       final languages = FakeGateLanguages();
       final gate = LspDiagnosticsGate(
         cwd: '/p',
         languagesOf: (_) => languages,
         readText: (_) async => null,
+        settleDelay: Duration.zero,
       );
       addTearDown(gate.dispose);
-      languages.publish('/p/a.dart', [_error(0, 'known')]);
-      expect(
-        (await gate.checkFile('/p/a.dart')).map((e) => e.message),
-        ['known'],
-      );
+      gate.beforeEdit('/p/a.dart');
+      await pumpEventQueue();
+      expect(languages.versions, isEmpty);
+      expect(gate.hasBaseline('/p/a.dart'), isTrue);
     });
   });
 }

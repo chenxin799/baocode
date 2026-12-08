@@ -4,6 +4,7 @@
 // hooks).
 
 import 'dart:async';
+import 'dart:io';
 
 import 'package:baocode/ide/lsp/diagnostics_gate.dart';
 import 'package:baocode/ide/lsp/lsp_protocol.dart';
@@ -11,6 +12,7 @@ import 'package:baocode/kernel/agent_kernel.dart';
 import 'package:baocode/kernel/claude_code/claude_code_kernel.dart';
 import 'package:baocode/kernel/claude_code/claude_code_transport.dart';
 import 'package:baocode/kernel/claude_code/diagnostics_hook.dart';
+import 'package:baocode/kernel/claude_code/project_verify.dart';
 import 'package:baocode/kernel/kernel_types.dart';
 import 'package:baocode/kernel/mock/mock_kernels.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -70,7 +72,32 @@ DiagnosticsHook _hook(_Gate gate, {int maxStopBlocks = 1}) =>
       gateOf: (_) => gate,
       cwd: '/p',
       maxStopBlocks: maxStopBlocks,
+      // No project check by default: these tests cover the LSP gate.
+      readVerify: (_) async => null,
+      runVerify: ({required cwd, required command, required timeout}) async =>
+          ProjectVerifyOutcome.pass(''),
     );
+
+/// A hook with a scripted `.baocode/verify.json` and runner.
+DiagnosticsHook _hookWithVerify(
+  _Gate gate, {
+  String? verifyJson,
+  ProjectVerifyOutcome? outcome,
+  int maxStopBlocks = 1,
+  void Function()? onRun,
+}) {
+  return DiagnosticsHook(
+    gateOf: (_) => gate,
+    cwd: '/p',
+    maxStopBlocks: maxStopBlocks,
+    readVerify: (_) async => verifyJson,
+    runVerify:
+        ({required cwd, required command, required timeout}) async {
+          onRun?.call();
+          return outcome ?? ProjectVerifyOutcome.pass('');
+        },
+  );
+}
 
 /// The CLI's side of the control channel: control requests answered
 /// with success, everything written kept.
@@ -244,6 +271,180 @@ void main() {
         await hook.stopRequested(stopHookActive: false),
         isEmpty,
       );
+    });
+  });
+
+  group('DiagnosticsHook project verify', () {
+    const verifyJson = '{"command": "npm run check"}';
+
+    Future<DiagnosticsHook> touchedHook(
+      _Gate gate, {
+      String? json,
+      ProjectVerifyOutcome? outcome,
+      void Function()? onRun,
+    }) async {
+      final hook = _hookWithVerify(
+        gate,
+        verifyJson: json,
+        outcome: outcome,
+        onRun: onRun,
+      );
+      hook.beforeEdit('/p/a.dart');
+      await hook.afterEdit('/p/a.dart');
+      return hook;
+    }
+
+    test('missing config lets the turn through', () async {
+      final gate = _Gate();
+      final hook = await touchedHook(gate, json: null);
+      expect(
+        await hook.stopRequested(stopHookActive: false),
+        isEmpty,
+      );
+    });
+
+    test('broken JSON lets the turn through', () async {
+      final gate = _Gate();
+      final hook = await touchedHook(gate, json: '{broken');
+      expect(
+        await hook.stopRequested(stopHookActive: false),
+        isEmpty,
+      );
+    });
+
+    test('a start failure lets the turn through', () async {
+      final gate = _Gate();
+      final hook = DiagnosticsHook(
+        gateOf: (_) => gate,
+        cwd: '/p',
+        readVerify: (_) async => verifyJson,
+        runVerify: ({required cwd, required command, required timeout}) async {
+          throw const ProcessException('sh', ['-c']);
+        },
+      );
+      hook.beforeEdit('/p/a.dart');
+      await hook.afterEdit('/p/a.dart');
+      expect(
+        await hook.stopRequested(stopHookActive: false),
+        isEmpty,
+      );
+    });
+
+    test('no edits never runs the check', () async {
+      final gate = _Gate();
+      var ran = false;
+      final hook = _hookWithVerify(
+        gate,
+        verifyJson: verifyJson,
+        outcome: const ProjectVerifyOutcome(
+          exitCode: 1,
+          output: 'would fail',
+          timedOut: false,
+        ),
+        onRun: () => ran = true,
+      );
+      expect(
+        await hook.stopRequested(stopHookActive: false),
+        isEmpty,
+      );
+      expect(ran, isFalse);
+    });
+
+    test('a loud LSP stop does not run the check again', () async {
+      final gate = _Gate();
+      var ran = false;
+      final hook = _hookWithVerify(
+        gate,
+        verifyJson: verifyJson,
+        outcome: const ProjectVerifyOutcome(
+          exitCode: 1,
+          output: 'verify says no',
+          timedOut: false,
+        ),
+        onRun: () => ran = true,
+      );
+      hook.beforeEdit('/p/a.dart');
+      gate.answers['/p/a.dart'] = [_error(0, 'broken')];
+      await hook.afterEdit('/p/a.dart');
+      final blocked = await hook.stopRequested(stopHookActive: false);
+      expect(blocked['decision'], 'block');
+      expect(blocked['reason'], contains('broken'));
+      expect(blocked['reason'], isNot(contains('verify says no')));
+      expect(ran, isFalse);
+    });
+
+    test('a passing check lets the turn through', () async {
+      final gate = _Gate();
+      final hook = await touchedHook(
+        gate,
+        json: verifyJson,
+        outcome: ProjectVerifyOutcome.pass('ok'),
+      );
+      expect(
+        await hook.stopRequested(stopHookActive: false),
+        isEmpty,
+      );
+    });
+
+    test('a failing check blocks once, then lets go', () async {
+      final gate = _Gate();
+      final hook = await touchedHook(
+        gate,
+        json: verifyJson,
+        outcome: const ProjectVerifyOutcome(
+          exitCode: 2,
+          output: 'type error on line 3',
+          timedOut: false,
+        ),
+      );
+      final blocked = await hook.stopRequested(stopHookActive: false);
+      expect(blocked['decision'], 'block');
+      expect(blocked['reason'], contains('type error on line 3'));
+      expect(
+        await hook.stopRequested(stopHookActive: false),
+        isEmpty,
+      );
+    });
+
+    test('a timed-out check blocks, a continued stop lets go', () async {
+      final gate = _Gate();
+      final hook = await touchedHook(
+        gate,
+        json: verifyJson,
+        outcome: const ProjectVerifyOutcome(
+          exitCode: -1,
+          output: 'still running',
+          timedOut: true,
+        ),
+      );
+      final blocked = await hook.stopRequested(stopHookActive: false);
+      expect(blocked['decision'], 'block');
+      expect(blocked['reason'], contains('timed out'));
+      expect(
+        await hook.stopRequested(stopHookActive: true),
+        isEmpty,
+      );
+    });
+
+    test('a huge failure keeps its head and tail', () async {
+      final gate = _Gate();
+      final head = List.filled(1500, 'h').join();
+      final tail = List.filled(1500, 't').join();
+      final hook = await touchedHook(
+        gate,
+        json: verifyJson,
+        outcome: ProjectVerifyOutcome(
+          exitCode: 1,
+          output: '$head ${List.filled(5000, 'm').join()} $tail',
+          timedOut: false,
+        ),
+      );
+      final blocked = await hook.stopRequested(stopHookActive: false);
+      final reason = blocked['reason'] as String;
+      expect(reason.length, lessThan(2600));
+      expect(reason, contains(head.substring(0, 100)));
+      expect(reason, contains(tail.substring(tail.length - 100)));
+      expect(reason, contains('truncated'));
     });
   });
 
