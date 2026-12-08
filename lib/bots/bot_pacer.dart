@@ -67,8 +67,17 @@ class BotPacer {
 
   bool get hasPending => _pending.isNotEmpty;
 
+  /// [event] to tell, with those it came with. An agent's latest alone:
+  /// what came of its earlier ones is past telling. One needing the
+  /// user, though, is never dropped for what came of it after: its
+  /// question stands, whatever followed.
   void add(BotEvent event) {
-    _pending.remove(event.chat);
+    final had = _pending[event.chat];
+    if (had != null &&
+        had.kind == BotEventKind.waiting &&
+        event.kind != BotEventKind.waiting) {
+      return;
+    }
     _pending[event.chat] = event;
   }
 

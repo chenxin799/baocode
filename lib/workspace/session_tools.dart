@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/foundation.dart';
+import 'package:path/path.dart' as p;
 
 import '../bots/bot_tools.dart';
 import '../chat/chat_models.dart';
@@ -90,7 +91,9 @@ abstract final class SessionTools {
       'can be on, as the user picks them.';
 
   /// What was sent lately, by whom to whom: the same task not sent twice.
-  static final Map<(String?, String), (String, DateTime)> _sent = {};
+  /// Keyed by the asking conversation (or where one with none works),
+  /// pruned as they age out.
+  static final Map<(String, String), (String, DateTime)> _sent = {};
 
   static const _resendAfter = Duration(minutes: 10);
 
@@ -304,7 +307,7 @@ abstract final class SessionTools {
         },
         (input, call) async {
           final thread = chat(input['session'], call);
-          final session = await _opened(thread);
+          final (:session, :loaded) = await _opened(thread);
           final count = ((input['count'] as num?)?.toInt() ?? 12).clamp(1, 60);
           var skip = ((input['skip'] as num?)?.toInt() ?? 0).clamp(0, 100000);
           final max = input['full'] == true ? _whole : 600;
@@ -330,6 +333,8 @@ abstract final class SessionTools {
                   final model? => ', on $model',
                   null => '',
                 }}.',
+            if (!loaded)
+              '(Its history was still loading: this may be incomplete.)',
             if (_waitsFor(session) case final asked?)
               '$asked Only the user can answer it.',
             for (final (_, message) in session.queued)
@@ -440,12 +445,19 @@ abstract final class SessionTools {
             'process now is resumed; one at work gets it in its queue, its '
             'turn not cut short. It reports back to you by itself once it '
             'is done, fails or waits on the user. Not given while it waits '
-            'on the user (they decide that), nor the same message twice. '
+            'on the user (they decide that), nor the same message twice '
+            'unless forced. '
             'With [model], it goes on on that model (as the user would pick '
             'it). Only what the user has you hand on.',
         {
           'session': sessionId,
           'text': {'type': 'string'},
+          'force': {
+            'type': 'boolean',
+            'description':
+                'Send it again all the same, past the check for the same '
+                'message just sent.',
+          },
           'model': {
             'type': 'string',
             'description':
@@ -457,15 +469,22 @@ abstract final class SessionTools {
           final thread = chat(input['session'], call);
           final text = (input['text'] as String? ?? '').trim();
           if (text.isEmpty) throw ArgumentError('text is empty');
-          final session = await _opened(thread);
+          final session = (await _opened(thread)).session;
           if (_waitsFor(session) case final asked?) {
             return 'Not delivered: it waits on the user. $asked Only they '
                 'can answer it: tell them.';
           }
           final target = idOf(thread);
-          final key = (call.sessionId, target);
+          // The caller's own same message twice: by their conversation,
+          // or where one with none works; aged out in a while, forced
+          // past.
+          final key = (call.sessionId ?? call.cwd, target);
           final now = DateTime.now();
-          if (_sent[key] case (final last, final at)
+          _sent.removeWhere(
+            (_, record) => now.difference(record.$2) >= _resendAfter,
+          );
+          if (input['force'] != true &&
+              _sent[key] case (final last, final at)
               when last == text && now.difference(at) < _resendAfter) {
             return 'Not delivered: the same message was sent to it '
                 '${BotTools.ago(at)}.';
@@ -563,21 +582,28 @@ abstract final class SessionTools {
           final until = DateTime.now().add(Duration(seconds: seconds));
           var cancelled = false;
           unawaited(call.cancelled?.then((_) => cancelled = true));
-          List<AgentThread> stopped() => [
-            for (final thread in threads)
-              if (!_working(_stateOf(thread))) thread,
-          ];
+          // One snapshot, read again while waiting: who is done, and what
+          // is told of each, is what it says after.
+          var states = {
+            for (final thread in threads) thread: _stateOf(thread),
+          };
           Future<void> wait() async {
             while (!cancelled &&
-                stopped().isEmpty &&
+                states.values.every(_working) &&
                 DateTime.now().isBefore(until)) {
               await Future<void>.delayed(const Duration(milliseconds: 500));
+              states = {
+                for (final thread in threads) thread: _stateOf(thread),
+              };
             }
           }
 
           await (_reports?.waiting(call.sessionId, {...threads}, wait) ??
               wait());
-          final done = stopped();
+          final done = [
+            for (final thread in threads)
+              if (!_working(states[thread]!)) thread,
+          ];
           final working = [
             for (final thread in threads)
               if (!done.contains(thread)) idOf(thread),
@@ -586,8 +612,15 @@ abstract final class SessionTools {
             return 'Still working after $seconds seconds: '
                 '${working.join(', ')}.';
           }
+          final stood = <String>[];
+          for (final thread in done) {
+            final (:session, :loaded) = await _opened(thread);
+            stood.add(
+              _standing(thread, session, states[thread]!, loaded: loaded),
+            );
+          }
           return [
-            for (final thread in done) _standing(thread, await _opened(thread)),
+            ...stood,
             if (working.isNotEmpty) 'Still working: ${working.join(', ')}.',
           ].join('\n\n');
         },
@@ -602,7 +635,15 @@ abstract final class SessionTools {
         {'session': sessionId},
         (input, call) async {
           final thread = chat(input['session'], call);
-          if (!thread.isOpen || !thread.session.isStreaming) {
+          if (!thread.isOpen) return 'It is not working on anything.';
+          final session = thread.session;
+          // Working: a turn running, another message queued, or what it
+          // started running on in the background. What waits on the user
+          // stops too: its question ends with it.
+          if (!session.isStreaming &&
+              session.queued.isEmpty &&
+              !thread.runsInBackground &&
+              session.pendingInteraction == null) {
             return 'It is not working on anything.';
           }
           // Stopped by the one who would be told of it.
@@ -650,7 +691,7 @@ abstract final class SessionTools {
         {'session': sessionId},
         (input, call) async {
           final thread = chat(input['session'], call);
-          final session = await _opened(thread);
+          final (:session, :loaded) = await _opened(thread);
           final pending = {
             for (final change in session.fileChanges) change.path: change,
           };
@@ -674,7 +715,9 @@ abstract final class SessionTools {
                   null => path,
                 },
             ],
-            if (at != null && !at.startsWith(thread.project.root))
+            if (!loaded)
+              '(Its history was still loading: this may be incomplete.)',
+            if (at != null && !withinRoot(thread.project.root, at))
               'It last worked at $at.',
           ].join('\n');
         },
@@ -686,7 +729,8 @@ abstract final class SessionTools {
 
   /// [text] to [thread] from the agent asking: as another agent's message,
   /// shown as such, with what the agent there should know of it. The one
-  /// asking is told when it is done ([_Reports]).
+  /// asking is told when it is done ([_Reports]): followed only once the
+  /// message went out, never for one that did not.
   static void _hand(
     Workspace workspace,
     ClaudeSdkCall call,
@@ -695,12 +739,7 @@ abstract final class SessionTools {
   ) {
     final bot = _botAt(call.cwd);
     final from = _callerOf(workspace, call);
-    if (bot != null) {
-      _bots!.handed(call.cwd, thread);
-    } else if (call.sessionId case final by?) {
-      _reports?.follow(by, thread);
-    }
-    thread.session.send(
+    final sent = thread.session.send(
       ComposerMessage(
         text: thread.kernel.id == 'claude-code'
             ? agentMessage(
@@ -726,6 +765,14 @@ abstract final class SessionTools {
               'to it by itself: no need to write to it.</system-reminder>',
       ],
     );
+    if (sent == null) {
+      throw StateError('Not delivered: it could not take the message.');
+    }
+    if (bot != null) {
+      _bots!.handed(call.cwd, thread);
+    } else if (call.sessionId case final by?) {
+      _reports?.follow(by, thread);
+    }
   }
 
   /// [text] as a message from another agent, [from] it: shown as its card.
@@ -795,6 +842,13 @@ abstract final class SessionTools {
 
   static final _started = RegExp(r'^Started: (\S+)');
 
+  /// Whether [path] is [root] or in it: by its directory, not by letters,
+  /// so a sibling whose name starts the same (…/app2 for …/app) is not
+  /// mistaken for it.
+  @visibleForTesting
+  static bool withinRoot(String root, String path) =>
+      path == root || p.isWithin(root, path);
+
   static KernelOption _modelNamed(List<KernelOption> options, String name) {
     final wanted = name.toLowerCase();
     return options.where((o) => o.id.toLowerCase() == wanted).firstOrNull ??
@@ -848,13 +902,17 @@ abstract final class SessionTools {
     return (path: path, branch: name);
   }
 
-  /// [thread]'s conversation, its history read.
-  static Future<ChatSession> _opened(AgentThread thread) async {
+  /// [thread]'s conversation, its history read if soon there; whether it
+  /// is all there ([loaded]): what reads it says when it is not, rather
+  /// than take it for an empty one.
+  static Future<({ChatSession session, bool loaded})> _opened(
+    AgentThread thread,
+  ) async {
     final session = thread.session;
     for (var i = 0; i < 50 && session.loadingHistory; i++) {
       await Future<void>.delayed(const Duration(milliseconds: 100));
     }
-    return session;
+    return (session: session, loaded: !session.loadingHistory);
   }
 
   static _State _stateOf(AgentThread thread) {
@@ -862,8 +920,9 @@ abstract final class SessionTools {
     return switch (thread.status) {
       ThreadStatus.needsInput => _State.waiting,
       ThreadStatus.running => _State.running,
-      // Taken up next.
+      // Taken up next, or running on in the background: at work still.
       _ when thread.session.queued.isNotEmpty => _State.running,
+      _ when thread.runsInBackground => _State.running,
       _ when BotTools.statusOf(thread) == 'failed' => _State.failed,
       _ => _State.done,
     };
@@ -873,22 +932,33 @@ abstract final class SessionTools {
       state == _State.sent || state == _State.running;
 
   /// Where [thread] stands, for the agent that handed it work: with its
-  /// whole reply once it stopped.
-  static String _standing(AgentThread thread, ChatSession session) {
+  /// whole reply once it stopped ([state], seen together with the rest, so
+  /// what is told of it is what it says after). What reads it while its
+  /// history is still loading ([loaded]) says so, rather than take it for
+  /// an empty one.
+  static String _standing(
+    AgentThread thread,
+    ChatSession session,
+    _State state, {
+    bool loaded = true,
+  }) {
     final name = '${idOf(thread)} ("${thread.title}")';
+    final stale = loaded
+        ? ''
+        : ' Its history was still loading: this may be incomplete.';
     String reply() => switch (session.lastTurnReply) {
       final reply? => '\nIts reply:\n\n${_clip(reply, _whole)}',
       null => '\nIt said nothing since it was last written to.',
     };
-    return switch (_stateOf(thread)) {
+    return switch (state) {
       _State.sent || _State.running => '$name is still working.',
       _State.waiting =>
         '$name waits on the user. ${_waitsFor(session) ?? ''} Only they '
-            'can answer it: tell them.',
+            'can answer it: tell them.$stale',
       _State.failed =>
         '$name stopped on an error: ${_error(session) ?? 'unknown'}.'
-            '${reply()}',
-      _State.done => '$name is done.${reply()}',
+            '${reply()}$stale',
+      _State.done => '$name is done.${reply()}$stale',
     };
   }
 
@@ -1127,6 +1197,11 @@ class _Reports {
     }
   }
 
+  /// Reports back to the agent each answers: each not going out its own,
+  /// but sent together when several are due. One not sent stays due, for
+  /// a later scheduling or timer. What waits on the user holds back
+  /// merely news, not what needs its answer: waiting or failed, which only
+  /// the user can answer, or it would stall for good.
   void _deliver() {
     for (final report in [..._undelivered]) {
       final (to, from, (:text, :note)) = report;
@@ -1135,30 +1210,42 @@ class _Reports {
         _undelivered.remove(report);
         continue;
       }
-      final session = agent.session;
-      // Not as an answer to what it waits on the user for.
-      if (session.loadingHistory ||
-          session.pendingInteraction != null ||
-          session.canStartPlan ||
-          !session.canSend) {
+      try {
+        final session = agent.session;
+        if (session.loadingHistory ||
+            session.canStartPlan ||
+            !session.canSend) {
+          continue;
+        }
+        final now = SessionTools._stateOf(from);
+        // Not as an answer to what it waits on the user for.
+        if (session.pendingInteraction != null &&
+            now != _State.waiting &&
+            now != _State.failed) {
+          continue;
+        }
+        final sent = session.send(
+          ComposerMessage(
+            text: SessionTools.agentMessage(
+              from.title,
+              text,
+              session: SessionTools.idOf(from),
+            ),
+          ),
+          notes: [
+            '<system-reminder>A report from a conversation you handed work '
+                'to (session_new or session_send), sent by the app, not by the '
+                'user: $note Go on with the coordinating as it needs, and tell '
+                'the user what they should know.</system-reminder>',
+          ],
+        );
+        if (sent == null) continue;
+      } catch (_) {
+        // One report's failure is its own: the rest are still told, and
+        // it stays due.
         continue;
       }
       _undelivered.remove(report);
-      session.send(
-        ComposerMessage(
-          text: SessionTools.agentMessage(
-            from.title,
-            text,
-            session: SessionTools.idOf(from),
-          ),
-        ),
-        notes: [
-          '<system-reminder>A report from a conversation you handed work '
-              'to (session_new or session_send), sent by the app, not by the '
-              'user: $note Go on with the coordinating as it needs, and tell '
-              'the user what they should know.</system-reminder>',
-        ],
-      );
     }
   }
 

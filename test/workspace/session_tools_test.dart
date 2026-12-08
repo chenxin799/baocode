@@ -193,6 +193,83 @@ void main() {
     tests.session.stop();
   });
 
+  test('session_send force sends the same message again', () async {
+    final lead = workspace.startAgent(workspace.projectAt(app));
+    lead.session.send(const ComposerMessage(text: 'coordinate'));
+    await settle(lead);
+    final tests = workspace.startAgent(workspace.projectAt(app));
+    workspace.rename(tests, 'Tests');
+    tests.session.send(const ComposerMessage(text: 'run the tests'));
+    await settle(tests);
+    final leadId = lead.id!;
+    final testsId = SessionTools.idOf(tests);
+
+    expect(
+      await call('session_send', {
+        'session': testsId,
+        'text': 'and lint',
+      }, from: leadId),
+      startsWith('Sent: it is on it'),
+    );
+    await settle(tests);
+    expect(
+      await call('session_send', {
+        'session': testsId,
+        'text': 'and lint',
+      }, from: leadId),
+      startsWith('Not delivered: the same message'),
+    );
+    // Forced: past the check, sent again all the same.
+    expect(
+      await call('session_send', {
+        'session': testsId,
+        'text': 'and lint',
+        'force': true,
+      }, from: leadId),
+      startsWith('Sent: it is on it'),
+    );
+    await settle(tests);
+  });
+
+  test('session_send dedup tells callers with no session apart by folder',
+      () async {
+    final tests = workspace.startAgent(workspace.projectAt(app));
+    workspace.rename(tests, 'Tests');
+    tests.session.send(const ComposerMessage(text: 'run the tests'));
+    await settle(tests);
+    final testsId = SessionTools.idOf(tests);
+    Future<String> sendFrom(String cwd) async {
+      final answer = await ClaudeSdkTools.handle({
+        'jsonrpc': '2.0',
+        'id': 2,
+        'method': 'tools/call',
+        'params': {
+          'name': 'session_send',
+          'arguments': {'session': testsId, 'text': 'and lint'},
+        },
+      }, ClaudeSdkCall(cwd: cwd));
+      final result = answer['result'] as Map;
+      return ((result['content'] as List).single as Map)['text'] as String;
+    }
+
+    // No session of their own: each folder its own caller, each delivered.
+    expect(await sendFrom(app), startsWith('Sent: it is on it'));
+    await settle(tests);
+    expect(
+      await sendFrom(p.join(app, 'elsewhere')),
+      startsWith('Sent: it is on it'),
+    );
+    await settle(tests);
+  });
+
+  test('withinRoot goes by directory, not letters', () {
+    expect(SessionTools.withinRoot('/work/app', '/work/app'), isTrue);
+    expect(SessionTools.withinRoot('/work/app', '/work/app/x'), isTrue);
+    expect(SessionTools.withinRoot('/work/app', '/work/app/docs/y'), isTrue);
+    expect(SessionTools.withinRoot('/work/app', '/work/app2/x'), isFalse);
+    expect(SessionTools.withinRoot('/work/app', '/work/elsewhere'), isFalse);
+  });
+
   /// [test] true, in time.
   Future<void> until(bool Function() test, {int seconds = 15}) async {
     for (var i = 0; i < seconds * 50 && !test(); i++) {
