@@ -1817,6 +1817,252 @@ void main() {
       expect(emitted.last['live'], isFalse);
     },
   );
+
+  test('an auto-woken bot is followed without an open, staying unread',
+      () async {
+    final setup = await botBridge();
+    final bots = setup.bots;
+    final bot = bots.bots.single;
+    final thread = setup.thread;
+    expect(bots.unread(bot), 0);
+    thread.session.send(const ComposerMessage(text: 'wake'));
+    await waitSessionWire(setup.wire);
+    // A whole first frame, though the phone never opened it.
+    final first = setup.wire.first;
+    expect(first['session'], setup.session);
+    expect(first['start'], 0);
+    expect(first['partial'], isNot(true));
+    expect(first['append'], isNull);
+    final mirror = LinkSessionMirror();
+    expect(mirror.apply(first), isNotNull);
+    for (var i = 0; i < 100 && !thread.session.isStreaming; i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+    }
+    // Its answer streams on as deltas, and still counts unread: the
+    // desktop never read it for the phone.
+    setup.cli().push({
+      'type': 'stream_event',
+      'event': {
+        'type': 'message_start',
+        'message': {
+          'id': 'm-bot',
+          'usage': {'input_tokens': 1},
+        },
+      },
+    });
+    setup.cli().push({
+      'type': 'stream_event',
+      'event': {
+        'type': 'content_block_start',
+        'index': 0,
+        'content_block': {'type': 'text', 'text': ''},
+      },
+    });
+    setup.cli().push({
+      'type': 'stream_event',
+      'event': {
+        'type': 'content_block_delta',
+        'index': 0,
+        'delta': {
+          'type': 'text_delta',
+          'text': '<bot_say>嗨</bot_say>',
+        },
+      },
+    });
+    setup.cli().push({'type': 'result', 'is_error': false});
+    await settle();
+    final applied = [
+      for (final update in setup.wire.skip(1)) mirror.apply(update),
+    ];
+    expect(applied, everyElement(isNotNull));
+    expect(
+      jsonEncode([for (final update in applied) update!['items']]),
+      contains('嗨'),
+    );
+    final unread = bots.unread(bot);
+    expect(unread, greaterThan(0));
+    setup.bridge.state();
+    expect(bots.unread(bot), unread);
+  });
+
+  test('a reconnect follows a running bot, taken over by open', () async {
+    final setup = await botBridge();
+    final bots = setup.bots;
+    final bot = bots.bots.single;
+    final thread = setup.thread;
+    expect(bots.unread(bot), 0);
+    thread.session.send(const ComposerMessage(text: 'wake'));
+    await waitSessionWire(setup.wire);
+    // Reconnect: a new bridge on a new connection, as LinkHost does.
+    final (phone, desktop) = await peers();
+    addTearDown(phone.close);
+    addTearDown(desktop.close);
+    final bridge = WorkspaceBridge(
+      workspace: setup.workspace,
+      peer: desktop,
+      device: () => const DeviceInfo(name: 'M', kind: 'mac', system: 'macOS'),
+      bots: bots,
+      throttle: const Duration(milliseconds: 10),
+    )..start();
+    addTearDown(bridge.dispose);
+    final wire = <Map<String, Object?>>[];
+    final sub = phone.events
+        .where((e) => e.name == LinkEvents.session)
+        .listen((e) => wire.add(e.data! as Map<String, Object?>));
+    addTearDown(sub.cancel);
+    await waitSessionWire(wire);
+    // A whole first frame with no open: the phone mirrors it cold.
+    expect(wire.first['session'], setup.session);
+    expect(wire.first['start'], 0);
+    expect(wire.first['append'], isNull);
+    final mirror = LinkSessionMirror();
+    expect(mirror.apply(wire.first), isNotNull);
+    for (var i = 0; i < 100 && !thread.session.isStreaming; i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+    }
+    // The bot answers meanwhile: deltas, and still unread.
+    setup.cli().push({
+      'type': 'stream_event',
+      'event': {
+        'type': 'message_start',
+        'message': {
+          'id': 'm-bot',
+          'usage': {'input_tokens': 1},
+        },
+      },
+    });
+    setup.cli().push({
+      'type': 'stream_event',
+      'event': {
+        'type': 'content_block_start',
+        'index': 0,
+        'content_block': {'type': 'text', 'text': ''},
+      },
+    });
+    setup.cli().push({
+      'type': 'stream_event',
+      'event': {
+        'type': 'content_block_delta',
+        'index': 0,
+        'delta': {
+          'type': 'text_delta',
+          'text': '<bot_say>嗨</bot_say>',
+        },
+      },
+    });
+    await settle();
+    for (final update in wire.skip(1)) {
+      expect(mirror.apply(update), isNotNull);
+    }
+    expect(bots.unread(bot), greaterThan(0));
+    // The phone opens with what it has: taken over, and read.
+    final opened =
+        jsonDecode(
+              jsonEncode(
+                await bridge.handle(LinkMethods.open, {
+                  'session': setup.session,
+                  'window': 50,
+                  'have': mirror.have(setup.session),
+                }),
+              ),
+            )
+            as Map<String, Object?>;
+    expect(mirror.opened(opened), isNotNull);
+    expect(bots.unread(bot), 0);
+    // The round's end still arrives on the taken-over stream.
+    final taken = wire.length;
+    setup.cli().push({'type': 'result', 'is_error': false});
+    await settle();
+    expect(wire.length, greaterThan(taken));
+    for (final update in wire.skip(taken)) {
+      expect(mirror.apply(update), isNotNull);
+    }
+    expect(wire.last['live'], isFalse);
+  });
+}
+
+/// A workspace whose agents run on a fake CLI, its bots, and a bridge
+/// telling the phone of them: for bot auto-follow tests.
+Future<
+  ({
+    Workspace workspace,
+    FakeCli Function() cli,
+    Bots bots,
+    WorkspaceBridge bridge,
+    LinkPeer phone,
+    AgentThread thread,
+    String session,
+    List<Map<String, Object?>> wire,
+  })
+>
+botBridge() async {
+  late FakeCli cli;
+  late final KernelDescriptor descriptor;
+  descriptor = KernelDescriptor(
+    id: 'claude-code',
+    label: 'Claude Code',
+    icon: Icons.auto_awesome_rounded,
+    description: '',
+    catalog: _KeptCatalog(),
+    create: (context) => ClaudeCodeKernel(
+      descriptor,
+      KernelContext(
+        cwd: '/p',
+        resume: SessionRecord(
+          id: 's',
+          title: 't',
+          updatedAt: DateTime(2026),
+          cwd: '/p',
+        ),
+      ),
+      start: (_) async => cli = FakeCli(),
+      readHistoryPage: (session, {required turns, before}) async =>
+          ClaudeHistoryPage(const []),
+    ),
+  );
+  final workspace = Workspace(
+    projects: const [Project('p', '/p')],
+    kernels: [descriptor],
+  );
+  addTearDown(workspace.dispose);
+  final bots = Bots(workspace: workspace, folders: MemoryBotFolders());
+  await bots.start();
+  addTearDown(bots.dispose);
+  final (phone, desktop) = await peers();
+  addTearDown(phone.close);
+  addTearDown(desktop.close);
+  final bridge = WorkspaceBridge(
+    workspace: workspace,
+    peer: desktop,
+    device: () => const DeviceInfo(name: 'Mac', kind: 'mac', system: 'macOS'),
+    bots: bots,
+    throttle: const Duration(milliseconds: 10),
+  )..start();
+  addTearDown(bridge.dispose);
+  final thread = bots.threadFor(bots.bots.single);
+  final wire = <Map<String, Object?>>[];
+  final sub = phone.events
+      .where((e) => e.name == LinkEvents.session)
+      .listen((e) => wire.add(e.data! as Map<String, Object?>));
+  addTearDown(sub.cancel);
+  return (
+    workspace: workspace,
+    cli: () => cli,
+    bots: bots,
+    bridge: bridge,
+    phone: phone,
+    thread: thread,
+    session: WorkspaceBridge.idOf(thread),
+    wire: wire,
+  );
+}
+
+/// Waits until a session update arrives on [wire].
+Future<void> waitSessionWire(List<Map<String, Object?>> wire) async {
+  for (var i = 0; i < 100 && wire.isEmpty; i++) {
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+  }
+  expect(wire, isNotEmpty);
 }
 
 class _GateLinkConnection implements LinkConnection {

@@ -170,6 +170,14 @@ class WorkspaceBridge {
 
   final Map<String, _Follow> _follows = {};
 
+  /// The conversations the phone opened itself ([LinkMethods.open]),
+  /// not yet closed: only those read as they come ([_linkBot]).
+  final Set<String> _opened = {};
+
+  /// Active bot conversations the phone closed mid-round: not followed
+  /// anew ([_syncAutoFollows]) while the round runs.
+  final Set<String> _closedByPhone = {};
+
   /// The groups the phone has open, each the last of its messages sent.
   final Map<String, int> _groupsOpen = {};
 
@@ -194,6 +202,9 @@ class WorkspaceBridge {
     bots?.groups.addListener(_groupsChanged);
     screenHost?.addListener(_stateChanged);
     _events = peer.events.listen(_event);
+    // A reconnect starts a new bridge with no follows: pick up the
+    // bots already at work, so the phone misses nothing.
+    _syncAutoFollows();
     unawaited(peer.done.then((_) => dispose()));
   }
 
@@ -222,6 +233,8 @@ class WorkspaceBridge {
       watch.dispose();
     }
     _watches.clear();
+    _opened.clear();
+    _closedByPhone.clear();
     _groupsSending.clear();
   }
 
@@ -472,8 +485,9 @@ class WorkspaceBridge {
   LinkBot _linkBot(Bots bots, Bot bot) {
     final thread = bots.threadOf(bot);
     final session = thread == null ? null : idOf(thread);
-    // Read as it comes, while the phone follows it.
-    if (session != null && _follows.containsKey(session)) bots.seen(bot);
+    // Read as it comes, while the phone opened it itself: what the
+    // desktop follows on its own never marks read.
+    if (session != null && _opened.contains(session)) bots.seen(bot);
     return LinkBot(
       id: bot.id,
       name: bot.name,
@@ -512,6 +526,8 @@ class WorkspaceBridge {
   void _stateChanged() {
     if (_disposed) return;
     _refollow();
+    // A bot that woke itself streams to the phone unopened.
+    _syncAutoFollows();
     if (_stateSending) {
       _stateDirty = true;
       return;
@@ -563,6 +579,74 @@ class WorkspaceBridge {
       final fresh = _follows[id] = follow.over(thread.session);
       unawaited(peer.emit(LinkEvents.session, fresh.start()));
     }
+  }
+
+  /// Follows the bots' conversations that are active without the phone
+  /// having opened them: a bot that woke itself ([Bots.deliver])
+  /// streams to the phone all the same, from a whole first frame
+  /// (`start` 0, not partial). A reconnect ([LinkHost._connect] starts
+  /// a new bridge) picks them up the same way. Kept until [dispose]
+  /// or [LinkMethods.close], so the round's last frame goes out whole.
+  void _syncAutoFollows() {
+    final all = bots;
+    if (all == null || _disposed) return;
+    final active = <String>{};
+    for (final bot in all.bots) {
+      final thread = all.threadOf(bot);
+      if (thread == null || !_threadActive(thread)) continue;
+      final id = idOf(thread);
+      active.add(id);
+      if (_follows.containsKey(id) || _closedByPhone.contains(id)) {
+        continue;
+      }
+      final follow = _follows[id] = _Follow(
+        id: id,
+        session: thread.session,
+        peer: peer,
+        throttle: throttle,
+        pathOf: (full) => _phonePath(thread.project, full),
+        sessionOf: _phoneSession,
+        quota: quota,
+        acks: acks,
+        maxInFlight: maxInFlight,
+      );
+      // A whole first frame, unless the phone opened it meanwhile (its
+      // `open` replaces this follow: never cover its stream).
+      unawaited(
+        follow.startAsync().then((wire) {
+          if (_disposed || _follows[id] != follow || wire.isEmpty) {
+            return;
+          }
+          unawaited(peer.emit(LinkEvents.session, wire));
+        }),
+      );
+    }
+    // Over, or taken over by an `open`: not the closed round.
+    _closedByPhone.retainWhere(active.contains);
+  }
+
+  /// Whether [thread] runs or waits on the user: streaming, asked, or
+  /// shown so.
+  static bool _threadActive(AgentThread thread) =>
+      thread.shownStatus == ThreadStatus.running ||
+      thread.shownStatus == ThreadStatus.needsInput ||
+      (thread.isOpen &&
+          (thread.session.isStreaming ||
+              thread.session.pendingInteraction != null));
+
+  /// Whether [id] names a bot's conversation that is active now (see
+  /// [_syncAutoFollows]): one the phone closed mid-round, not followed
+  /// anew while it runs.
+  bool _botActive(String id) {
+    final all = bots;
+    if (all == null) return false;
+    for (final bot in all.bots) {
+      final thread = all.threadOf(bot);
+      if (thread != null && idOf(thread) == id) {
+        return _threadActive(thread);
+      }
+    }
+    return false;
   }
 
   // --- Requests -------------------------------------------------------------
@@ -660,6 +744,10 @@ class WorkspaceBridge {
         if (bots?.botAt(thread.project.path) case final bot?) {
           bots!.seen(bot);
         }
+        // The phone's own: read as it comes, taking over an
+        // auto-follow of the same round.
+        _opened.add(id);
+        _closedByPhone.remove(id);
         _follows.remove(id)?.dispose();
         final follow = _follows[id] = _Follow(
           id: id,
@@ -695,6 +783,13 @@ class WorkspaceBridge {
       case LinkMethods.close:
         if (params['session'] case final String id) {
           _follows.remove(id)?.dispose();
+          _opened.remove(id);
+          // Looked away mid-round: not followed anew while it runs.
+          if (_botActive(id)) {
+            _closedByPhone.add(id);
+          } else {
+            _closedByPhone.remove(id);
+          }
         }
         return null;
       case LinkMethods.send:
