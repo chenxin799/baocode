@@ -53,6 +53,41 @@ class FakeApi {
     return api;
   }
 
+  /// Serves a recorded session (see `replay_store.dart`) over HTTP, as
+  /// the API would: each request answered from its recording, with no
+  /// network beyond this machine. The [script]/[errands] interface is
+  /// untouched; recordings route by request fingerprint, or in order.
+  static Future<FakeApi> replay(
+    String jsonl, {
+    Responder? errands,
+    bool fingerprint = true,
+  }) async {
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    final api = FakeApi._(
+      server,
+      FakeModel.fromJsonl(
+        jsonl,
+        errands: errands,
+        fingerprint: fingerprint,
+      ),
+    );
+    server.listen(api._handle);
+    return api;
+  }
+
+  /// Serves a recorded session file (see [replay]).
+  static Future<FakeApi> replayFile(
+    String path, {
+    Responder? errands,
+    bool fingerprint = true,
+  }) async {
+    return FakeApi.replay(
+      await File(path).readAsString(),
+      errands: errands,
+      fingerprint: fingerprint,
+    );
+  }
+
   final HttpServer _server;
 
   /// Picks the reply to each request, as under the engine's own tests.

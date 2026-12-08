@@ -5,3 +5,4 @@ library;
 
 export 'src/testing/fake_api.dart';
 export 'src/testing/fake_model.dart';
+export 'src/testing/replay_store.dart';
