@@ -78,6 +78,8 @@ jobs:
           flutter pub get
           flutter analyze --fatal-infos
           (cd packages/bao_markdown && flutter test)
+          (cd packages/bao_link && flutter test)
+          (cd packages/bao_remote && flutter test test/acp_process_transport_test.dart)
           flutter test \
             test/app_semantics_test.dart \
             test/base/step_clock_test.dart \
@@ -85,7 +87,22 @@ jobs:
             test/chat/thinking_section_test.dart \
             test/chat/todo_panel_test.dart \
             test/workspace/chat_terminal_test.dart \
-            test/chat/terminal_output_test.dart
+            test/chat/terminal_output_test.dart \
+            test/window/app_windows_test.dart \
+            test/workspace/quit_confirmation_test.dart \
+            test/workspace/preference_store_test.dart \
+            test/workspace_test.dart \
+            test/chat/paste_store_test.dart \
+            test/link/link_host_test.dart \
+            test/link/workspace_bridge_test.dart \
+            test/bots/bot_groups_test.dart \
+            test/bots/bots_test.dart \
+            test/workspace/session_tools_test.dart \
+            test/claude_process_test.dart \
+            test/kernel/core_ripgrep_test.dart \
+            test/kernel_test.dart \
+            test/models/proxy/model_proxy_test.dart \
+            test/models/proxy/translate/helpers_test.dart
 
       - name: Build Linux release
         run: |
