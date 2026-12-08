@@ -144,6 +144,7 @@ void main() {
     ]);
     const request = ModelRequest({
       'model': 'm',
+      'tools': <Object>[],
       'messages': [
         {'role': 'user', 'content': 'hi'},
       ],
@@ -154,7 +155,9 @@ void main() {
       return jsonEncode(seen);
     }
 
-    expect(await events(), await events());
+    final first = await events();
+    expect(first, await events());
+    expect(first, contains('Thought about it.'));
   });
 
   test('an error entry fails once, then the replay goes on', () async {
@@ -174,6 +177,7 @@ void main() {
     ]);
     const request = ModelRequest({
       'model': 'm',
+      'tools': <Object>[],
       'messages': [
         {'role': 'user', 'content': 'hi'},
       ],
