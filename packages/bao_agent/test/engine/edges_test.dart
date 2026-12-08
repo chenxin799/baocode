@@ -697,7 +697,7 @@ void main() {
       final results = h.toolResults;
       expect(
         '${results[0]['content']}',
-        allOf(contains('lines truncated'), startsWith('1\n'), endsWith('500')),
+        allOf(contains('lines truncated'), startsWith('1\n'), contains('500\n')),
       );
       final [none, missing] = results.sublist(1, 3);
       expect('${none['content']}', contains('No task found'));

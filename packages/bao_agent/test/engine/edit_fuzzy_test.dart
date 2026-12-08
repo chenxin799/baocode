@@ -73,6 +73,23 @@ void main() {
       expect(h.file('a.txt'), 'foo\nbaz\t\n');
     });
 
+    test('multi-line trailing-space edit ending with newline matches',
+        () async {
+      h = await Harness.start(files: {'a.txt': 'foo   \nbar\t\n'});
+      final path = p.join(h.cwd, 'a.txt');
+      h.model.script.addAll([
+        Reply.tool('Read', {'file_path': path}),
+        Reply.tool('Edit', {
+          'file_path': path,
+          'old_string': 'foo\nbar\n',
+          'new_string': 'foo\nbaz\n',
+        }),
+        Reply.text('ok'),
+      ]);
+      await h.turn('trailing-nl');
+      expect(h.file('a.txt'), 'foo\nbaz\n');
+    });
+
     test('several layout-level hits without replace_all are refused',
         () async {
       h = await Harness.start(files: {'a.txt': '“hi” and “hi”\n'});

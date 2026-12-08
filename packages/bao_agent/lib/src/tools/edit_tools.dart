@@ -327,9 +327,14 @@ List<(int, int)> _findTrailing(String content, String needle) {
     if (!ok) continue;
     final last = key(contentLines[i + needleLines.length - 1]);
     final keyLast = key(needleLines.last);
-    if (keyLast.isEmpty || !last.startsWith(keyLast)) continue;
+    final int end;
+    if (needleLines.last.isEmpty) {
+      end = starts[i + needleLines.length - 1];
+    } else {
+      if (keyLast.isEmpty || !last.startsWith(keyLast)) continue;
+      end = starts[i + needleLines.length - 1] + keyLast.length;
+    }
     final start = starts[i] + first.length - keyFirst.length;
-    final end = starts[i + needleLines.length - 1] + keyLast.length;
     // Overlaps cannot both be replaced: the first wins.
     if (start < floor) continue;
     floor = end;
