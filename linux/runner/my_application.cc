@@ -27,8 +27,18 @@ static const int kDefaultHeight = 760;
 static const int kMinWidth = 400;
 static const int kMinHeight = 540;
 
+// Whether the runner is in headless mode (offscreen CI, e.g. under Xvfb):
+// the top-level window is never mapped, so nothing is composited on screen,
+// while the Flutter engine and Dart isolate still start normally.
+static gboolean is_headless_mode() {
+  const gchar* value = g_getenv("BAOCODE_HEADLESS");
+  if (value == nullptr) return FALSE;
+  return strcmp(value, "1") == 0 || g_ascii_strcasecmp(value, "true") == 0;
+}
+
 // Called when first Flutter frame received.
 static void first_frame_cb(MyApplication* self, FlView* view) {
+  if (is_headless_mode()) return;
   gtk_widget_show(gtk_widget_get_toplevel(GTK_WIDGET(view)));
 }
 
@@ -552,16 +562,20 @@ static void window_method_call_cb(FlMethodChannel* channel, FlMethodCall* call,
     response = FL_METHOD_RESPONSE(fl_method_success_response_new(result));
   } else if (strcmp(name, "toggleFullScreen") == 0) {
     // Answered with whether it is going to be (the window manager's to do).
+    // Headless: the window is never mapped, so report its unchanged state.
+    const gboolean headless = is_headless_mode();
     GdkWindow* gdk_window = gtk_widget_get_window(GTK_WIDGET(self->window));
     const gboolean full_screen =
         gdk_window != nullptr &&
         (gdk_window_get_state(gdk_window) & GDK_WINDOW_STATE_FULLSCREEN) != 0;
-    if (full_screen) {
-      gtk_window_unfullscreen(self->window);
-    } else {
-      gtk_window_fullscreen(self->window);
+    if (!headless) {
+      if (full_screen) {
+        gtk_window_unfullscreen(self->window);
+      } else {
+        gtk_window_fullscreen(self->window);
+      }
     }
-    g_autoptr(FlValue) result = fl_value_new_bool(!full_screen);
+    g_autoptr(FlValue) result = fl_value_new_bool(headless ? full_screen : !full_screen);
     response = FL_METHOD_RESPONSE(fl_method_success_response_new(result));
   } else if (strcmp(name, "windowCommand") == 0) {
     const char* command = nullptr;
@@ -569,10 +583,13 @@ static void window_method_call_cb(FlMethodChannel* channel, FlMethodCall* call,
       command = fl_value_get_string(args);
     }
     if (self->window != nullptr && command != nullptr) {
+      // Headless: never map or change the state of the unmapped window;
+      // closing still works so the app can exit.
+      const gboolean headless = is_headless_mode();
       if (strcmp(command, "minimize") == 0) {
-        gtk_window_iconify(self->window);
+        if (!headless) gtk_window_iconify(self->window);
       } else if (strcmp(command, "maximize") == 0) {
-        toggle_maximized(self->window);
+        if (!headless) toggle_maximized(self->window);
       } else if (strcmp(command, "close") == 0) {
         gtk_window_close(self->window);
       }
@@ -583,20 +600,28 @@ static void window_method_call_cb(FlMethodChannel* channel, FlMethodCall* call,
         self->window == nullptr ? 0 : corner_radius(self->window));
     response = FL_METHOD_RESPONSE(fl_method_success_response_new(radius));
   } else if (strcmp(name, "dragWindow") == 0) {
-    drag_window(self, static_cast<guint32>(map_number(args, "time")));
+    // Headless: a move drag needs a mapped window; skip it but answer still.
+    if (!is_headless_mode()) {
+      drag_window(self, static_cast<guint32>(map_number(args, "time")));
+    }
     response = FL_METHOD_RESPONSE(fl_method_success_response_new(nullptr));
   } else if (strcmp(name, "handleTitleDoubleClick") == 0) {
-    if (self->window != nullptr) title_double_click(self->window);
+    if (!is_headless_mode() && self->window != nullptr) {
+      title_double_click(self->window);
+    }
     response = FL_METHOD_RESPONSE(fl_method_success_response_new(nullptr));
   } else if (strcmp(name, "showContextMenu") == 0) {
-    FlValue* items = nullptr;
-    if (args != nullptr && fl_value_get_type(args) == FL_VALUE_TYPE_MAP) {
-      items = fl_value_lookup_string(args, "items");
+    // Headless: popping a menu would map a window; answer dismissed instead.
+    g_autoptr(FlValue) result = nullptr;
+    if (!is_headless_mode()) {
+      FlValue* items = nullptr;
+      if (args != nullptr && fl_value_get_type(args) == FL_VALUE_TYPE_MAP) {
+        items = fl_value_lookup_string(args, "items");
+      }
+      g_autofree gchar* chosen = show_context_menu(
+          self, map_number(args, "x"), map_number(args, "y"), items);
+      if (chosen != nullptr) result = fl_value_new_string(chosen);
     }
-    g_autofree gchar* chosen = show_context_menu(
-        self, map_number(args, "x"), map_number(args, "y"), items);
-    g_autoptr(FlValue) result =
-        chosen == nullptr ? nullptr : fl_value_new_string(chosen);
     response = FL_METHOD_RESPONSE(fl_method_success_response_new(result));
   } else {
     response = FL_METHOD_RESPONSE(fl_method_not_implemented_response_new());
@@ -640,7 +665,13 @@ static void my_application_activate(GApplication* application) {
                           G_CALLBACK(composited_changed_cb), self,
                           static_cast<GConnectFlags>(0));
   gtk_window_set_title(window, "BaoCode");
-  gtk_window_set_default_size(window, kDefaultWidth, kDefaultHeight);
+  // Headless: keep the smallest allowed size so the offscreen frame buffer
+  // costs as few pixels as possible.
+  if (is_headless_mode()) {
+    gtk_window_set_default_size(window, kMinWidth, kMinHeight);
+  } else {
+    gtk_window_set_default_size(window, kDefaultWidth, kDefaultHeight);
+  }
   GdkGeometry geometry = {};
   geometry.min_width = kMinWidth;
   geometry.min_height = kMinHeight;
