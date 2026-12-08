@@ -10,6 +10,11 @@ import 'package:test/test.dart';
 /// A process under test: its exit and stdout told apart, the signals it
 /// is sent recorded.
 class _FakeProcess implements Process {
+  _FakeProcess() {
+    // Drain stdin so IOSink.close() completes without a child reading it.
+    unawaited(_in.stream.drain<void>());
+  }
+
   final _exit = Completer<int>();
   final _out = StreamController<List<int>>();
   final _err = StreamController<List<int>>();

@@ -77,10 +77,10 @@ jobs:
         run: |
           flutter pub get
           flutter analyze --fatal-infos
-          (cd packages/bao_markdown && flutter test)
-          (cd packages/bao_link && flutter test)
-          (cd packages/bao_remote && flutter test test/acp_process_transport_test.dart)
-          flutter test \
+          (cd packages/bao_markdown && timeout 180s flutter test)
+          (cd packages/bao_link && timeout 180s flutter test)
+          (cd packages/bao_remote && timeout 120s flutter test test/acp_process_transport_test.dart)
+          timeout 600s flutter test \
             test/app_semantics_test.dart \
             test/base/step_clock_test.dart \
             test/chat/turn_footer_test.dart \
