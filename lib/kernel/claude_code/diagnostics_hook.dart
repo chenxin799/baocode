@@ -9,6 +9,7 @@
 
 import '../../ide/lsp/diagnostics_gate.dart';
 import '../../ide/lsp/lsp_protocol.dart';
+import '../agent_kernel.dart';
 
 /// One turn's error gate for [ClaudeCodeKernel]: [beforeEdit] snapshots
 /// a file's errors ahead of an edit, [afterEdit] reports the edit's new
@@ -19,7 +20,7 @@ import '../../ide/lsp/lsp_protocol.dart';
 /// only baselined ones count at [stopRequested], since only those can
 /// be shown to be the turn's own. [resetTurn] starts a turn over: after
 /// a stop goes through, or when the next user turn begins.
-class DiagnosticsHook {
+class DiagnosticsHook implements TurnDiagnosticsHook {
   DiagnosticsHook({
     required LspDiagnosticsGate Function(String cwd) gateOf,
     required this.cwd,

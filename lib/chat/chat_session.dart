@@ -211,6 +211,12 @@ class ChatSession extends ChangeNotifier implements ChatFeed {
     )) {
       kernel.editWatch = _ReviewWatch(this);
     }
+    if ((_kernel, kernelContext.cwd) case (
+      final GatesDiagnostics kernel,
+      final String cwd,
+    )) {
+      kernel.diagnosticsHook = DiagnosticsHooks.provider?.call(cwd);
+    }
     _subscription = _kernel.events.listen(_apply);
   }
 

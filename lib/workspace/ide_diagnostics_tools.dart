@@ -9,7 +9,10 @@ import 'dart:async';
 
 import '../ide/lsp/diagnostics_gate.dart';
 import '../ide/lsp/lsp_protocol.dart';
+import '../kernel/agent_kernel.dart';
 import '../kernel/claude_code/claude_sdk_tools.dart';
+import '../kernel/claude_code/diagnostics_hook.dart';
+import '../remote/project_host.dart';
 import 'workspace.dart';
 
 /// The diagnostics tool, and the gates it reads through: one per project
@@ -34,6 +37,7 @@ abstract final class IdeDiagnosticsTools {
       'It only reads: it never fixes anything itself. After editing code, '
       'prefer fixing what the edit hooks already told you before asking it.';
 
+  static Workspace? _workspace;
   static LanguagesOf? _languagesOf;
   static DiagnosticTextReader? _readText;
   static final _gates = <String, LspDiagnosticsGate>{};
@@ -46,6 +50,7 @@ abstract final class IdeDiagnosticsTools {
     LanguagesOf? languagesOf,
     DiagnosticTextReader? readText,
   }) {
+    _workspace = workspace;
     _languagesOf = languagesOf;
     _readText = readText;
     ClaudeSdkTools.register(_tool(workspace));
@@ -53,6 +58,7 @@ abstract final class IdeDiagnosticsTools {
       feature,
       (cwd) => _offered(workspace, cwd) ? _instructions : null,
     );
+    DiagnosticsHooks.provider = hookFor;
   }
 
   static void unregister() {
@@ -60,12 +66,25 @@ abstract final class IdeDiagnosticsTools {
       ClaudeSdkTools.unregister(name);
     }
     ClaudeSdkTools.instruct(feature, null);
+    if (identical(DiagnosticsHooks.provider, hookFor)) {
+      DiagnosticsHooks.provider = null;
+    }
     for (final gate in _gates.values) {
       unawaited(gate.dispose());
     }
     _gates.clear();
+    _workspace = null;
     _languagesOf = null;
     _readText = null;
+  }
+
+  /// A turn's incremental LSP error hook for [cwd]; null when
+  /// diagnostics are not registered or not offered there (bot/app
+  /// folders).
+  static TurnDiagnosticsHook? hookFor(String cwd) {
+    final workspace = _workspace;
+    if (workspace == null || !_offered(workspace, cwd)) return null;
+    return DiagnosticsHook(gateOf: _gateFor, cwd: cwd);
   }
 
   /// A project's agent's, never the app's own (nor a bot's: those live
@@ -79,6 +98,13 @@ abstract final class IdeDiagnosticsTools {
         languagesOf: _languagesOf,
         readText: _readText,
       );
+
+  static String _resolvePath(String cwd, String raw) {
+    final host = ProjectHost.of(cwd);
+    final paths = host.paths;
+    if (paths.isAbsolute(raw)) return raw;
+    return paths.normalize(paths.join(host.pathOf(cwd), raw));
+  }
 
   static ClaudeSdkTool _tool(Workspace workspace) => ClaudeSdkTool(
     name: names.single,
@@ -105,15 +131,18 @@ abstract final class IdeDiagnosticsTools {
       final paths = [
         if (input['path'] case final String path
             when path.trim().isNotEmpty)
-          path.trim(),
+          _resolvePath(call.cwd, path.trim()),
         if (input['paths'] case final List<Object?> listed)
           for (final path in listed)
-            if (path is String && path.trim().isNotEmpty) path.trim(),
+            if (path is String && path.trim().isNotEmpty)
+              _resolvePath(call.cwd, path.trim()),
       ].toSet().toList();
       final gate = _gateFor(call.cwd);
       if (paths.isEmpty) return _summarize(gate.currentErrors);
       try {
-        return _summarize(await gate.checkFiles(paths));
+        return _summarize(
+          await gate.checkFiles(paths, sinceBaseline: false),
+        );
       } on Object {
         return 'No diagnostics known.';
       }

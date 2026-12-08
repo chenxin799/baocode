@@ -80,6 +80,7 @@ jobs:
           (cd packages/bao_markdown && timeout 180s flutter test)
           (cd packages/bao_link && timeout 180s flutter test)
           (cd packages/bao_remote && timeout 120s flutter test test/acp_process_transport_test.dart)
+          (cd packages/bao_agent && timeout 180s flutter test test/engine/replay_test.dart)
           timeout 600s flutter test \
             test/app_semantics_test.dart \
             test/base/step_clock_test.dart \
@@ -93,15 +94,19 @@ jobs:
             test/workspace/preference_store_test.dart \
             test/workspace_test.dart \
             test/chat/paste_store_test.dart \
+            test/ide/lsp/diagnostics_gate_test.dart \
             test/link/chat_codec_test.dart \
             test/link/link_host_test.dart \
             test/link/workspace_bridge_test.dart \
             test/bots/bot_groups_test.dart \
             test/bots/bot_life_test.dart \
             test/bots/bots_test.dart \
+            test/workspace/ide_diagnostics_tools_test.dart \
             test/workspace/session_tools_test.dart \
             test/claude_process_test.dart \
             test/kernel/core_ripgrep_test.dart \
+            test/kernel/diagnostics_hook_test.dart \
+            test/kernel/replay_fixture_test.dart \
             test/kernel_test.dart \
             test/models/proxy/model_proxy_test.dart \
             test/models/proxy/translate/helpers_test.dart

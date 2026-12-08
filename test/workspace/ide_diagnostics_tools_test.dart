@@ -5,6 +5,7 @@
 import 'dart:io';
 
 import 'package:baocode/ide/lsp/lsp_protocol.dart';
+import 'package:baocode/kernel/agent_kernel.dart';
 import 'package:baocode/kernel/claude_code/claude_sdk_tools.dart';
 import 'package:baocode/workspace/ide_diagnostics_tools.dart';
 import 'package:baocode/workspace/workspace.dart';
@@ -118,6 +119,24 @@ void main() {
         'path': p.join(app, 'fine.dart'),
       }),
       'No language errors known.',
+    );
+  });
+
+  test('relative paths resolve, hook shares gate, and tool shows all '
+      'errors', () async {
+    final bad = p.join(app, 'bad.dart');
+    File(bad).writeAsStringSync('void main() {}\n');
+    languages.publish(bad, [_error(0, 'old trouble')]);
+    final hook = DiagnosticsHooks.provider?.call(app);
+    expect(hook, isNotNull);
+    hook!.beforeEdit(bad);
+    // Relative path shows both pre-existing and newly synced errors.
+    expect(await call({'path': 'bad.dart'}), contains('old trouble'));
+    expect(await call({'path': 'bad.dart'}), contains('unknown name'));
+    workspace.appFolderRoot = p.join(app, 'bots');
+    expect(
+      DiagnosticsHooks.provider?.call(p.join(app, 'bots', 'mia')),
+      isNull,
     );
   });
 }

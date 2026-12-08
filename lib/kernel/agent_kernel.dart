@@ -324,6 +324,29 @@ abstract interface class WatchesEdits {
   set editWatch(EditWatch? watch);
 }
 
+/// An incremental error gate around a turn's edits and completion:
+/// captures a file's pre-edit error baseline, checks post-edit
+/// additions, and may block the turn's end while new errors stand.
+abstract interface class TurnDiagnosticsHook {
+  void beforeEdit(String path);
+  Future<Map<String, Object?>> afterEdit(String path);
+  Future<Map<String, Object?>> stopRequested({required bool stopHookActive});
+  void resetTurn();
+}
+
+/// A kernel that reports edits and turn stops to a [TurnDiagnosticsHook]:
+/// set before it starts.
+abstract interface class GatesDiagnostics {
+  set diagnosticsHook(TurnDiagnosticsHook? hook);
+}
+
+/// Registered by the diagnostics tools at startup: provides a
+/// [TurnDiagnosticsHook] for a project [cwd] (null where diagnostics
+/// are not offered, e.g. bot/app folders or tests without registration).
+abstract final class DiagnosticsHooks {
+  static TurnDiagnosticsHook? Function(String cwd)? provider;
+}
+
 abstract interface class RewindsConversation {
   /// Drops the conversation from the user message [itemId] (item [index],
   /// with [turns] turns after it) on, to go on from there. [lastSeen] is

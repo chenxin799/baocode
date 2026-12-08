@@ -47,7 +47,6 @@ import '../queued_messages.dart';
 import 'claude_code_transport.dart';
 import 'claude_code_translator.dart';
 import 'claude_elicitation.dart';
-import 'diagnostics_hook.dart';
 import 'claude_goal.dart';
 import 'claude_numbers.dart';
 import 'claude_sdk_tools.dart';
@@ -153,6 +152,7 @@ class ClaudeCodeKernel
         ConfirmsModelSwitch,
         ReportsModelFallback,
         WatchesEdits,
+        GatesDiagnostics,
         LoadsHistory {
   ClaudeCodeKernel(
     this.descriptor,
@@ -2471,12 +2471,13 @@ class ClaudeCodeKernel
     },
   ];
 
-  /// The incremental LSP error gate ([DiagnosticsHook]): snapshots a
+  /// The incremental LSP error gate ([TurnDiagnosticsHook]): snapshots a
   /// file's errors ahead of each edit, reports the edit's new errors
   /// with it, and holds the turn's end while they stand. Unset, only
   /// [editWatch] is told, exactly as before.
-  set diagnosticsHook(DiagnosticsHook? hook) => _diagnosticsHook = hook;
-  DiagnosticsHook? _diagnosticsHook;
+  @override
+  set diagnosticsHook(TurnDiagnosticsHook? hook) => _diagnosticsHook = hook;
+  TurnDiagnosticsHook? _diagnosticsHook;
 
   /// How long an edit waits on the watch at most.
   static const _editWait = Duration(seconds: 10);

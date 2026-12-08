@@ -43,18 +43,22 @@ class _Gate extends LspDiagnosticsGate {
   bool hasBaseline(String path) => baselined.contains(path);
 
   @override
-  Future<List<LspDiagnostic>> checkFile(String path) async {
+  Future<List<LspDiagnostic>> checkFile(
+    String path, {
+    bool sinceBaseline = true,
+  }) async {
     synced.add(path);
     return answers[path] ?? const [];
   }
 
   @override
   Future<Map<String, List<LspDiagnostic>>> checkFiles(
-    Iterable<String> paths,
-  ) async {
+    Iterable<String> paths, {
+    bool sinceBaseline = true,
+  }) async {
     final found = <String, List<LspDiagnostic>>{};
     for (final path in paths) {
-      final errors = await checkFile(path);
+      final errors = await checkFile(path, sinceBaseline: sinceBaseline);
       if (errors.isNotEmpty) found[path] = errors;
     }
     return found;

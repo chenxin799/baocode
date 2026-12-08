@@ -5,7 +5,6 @@
 // there is no server, no support, or no time.
 
 import 'dart:async';
-import 'dart:io';
 
 import '../../remote/project_host.dart';
 import 'language_features.dart';
@@ -22,13 +21,14 @@ typedef LanguagesOf = LanguageFeatures Function(String cwd);
 /// read, in which case the gate only reports what is already known.
 typedef DiagnosticTextReader = Future<String?> Function(String path);
 
-/// [path]'s text on this machine; null for anything else (a remote
-/// project, a file already gone).
-Future<String?> _readLocalFile(String path) async {
+/// [path]'s text on [cwd]'s host (local or SSH); null when unreadable.
+Future<String?> _readHostFile(String cwd, String path) async {
   try {
-    final file = File(path);
-    if (!await file.exists()) return null;
-    return file.readAsString();
+    final host = ProjectHost.of(cwd);
+    return await host.files(host.pathOf(cwd)).read(
+      host.pathOf(path),
+      force: true,
+    );
   } on Object {
     return null;
   }
@@ -99,7 +99,7 @@ class LspDiagnosticsGate {
     this.diagnosticTimeout = const Duration(milliseconds: 1200),
     this.settleDelay = const Duration(milliseconds: 150),
   }) : _languagesOf = languagesOf ?? _defaultLanguages,
-       _readText = readText ?? _readLocalFile;
+       _readText = readText ?? ((path) => _readHostFile(cwd, path));
 
   /// The project root whose files are checked.
   final String cwd;
@@ -126,8 +126,14 @@ class LspDiagnosticsGate {
   final _versions = <String, int>{};
   bool _disposed = false;
 
-  static LanguageFeatures _defaultLanguages(String cwd) =>
-      ProjectHost.of(cwd).languages(cwd);
+  static LanguageFeatures _defaultLanguages(String cwd) {
+    final host = ProjectHost.of(cwd);
+    return host.languages(host.pathOf(cwd));
+  }
+
+  /// Resolves [path] to the host's own path spelling when [cwd] is
+  /// remote; local paths stay unchanged.
+  String _hostPath(String path) => ProjectHost.of(cwd).pathOf(path);
 
   LanguageFeatures _services() {
     final existing = _features;
@@ -140,28 +146,36 @@ class LspDiagnosticsGate {
   /// Whether [path] has a snapshot to compare against (a stop is
   /// only held for baselined files: only those can be shown to be the
   /// turn's own).
-  bool hasBaseline(String path) => _baselines.containsKey(path);
+  bool hasBaseline(String path) => _baselines.containsKey(_hostPath(path));
 
   /// Remembers [path]'s current errors, before the edit about to land.
   void beforeEdit(String path) {
     if (_disposed) return;
-    _baselines[path] = {
-      for (final diagnostic in _services().diagnosticsFor(path))
+    final key = _hostPath(path);
+    _baselines[key] = {
+      for (final diagnostic in _services().diagnosticsFor(key))
         if (diagnostic.severity == LspDiagnosticSeverity.error)
           diagnosticKey(diagnostic),
     };
   }
 
-  /// Syncs [path]'s text on disk to the servers and answers the errors
-  /// new since [beforeEdit] (or the current errors with no snapshot).
-  Future<List<LspDiagnostic>> checkFile(String path) async {
+  /// Syncs [path]'s text on disk to the servers and answers its errors:
+  /// when [sinceBaseline] is true, only those added since [beforeEdit]
+  /// (or all current errors with no snapshot).
+  Future<List<LspDiagnostic>> checkFile(
+    String path, {
+    bool sinceBaseline = true,
+  }) async {
     if (_disposed) return const [];
+    final key = _hostPath(path);
     final services = _services();
     final sync = services is LanguageDocumentSync ? services : null;
     final text = await _readText(path);
-    if (text == null || sync == null) return _current(path, services);
-    final version = (_versions[path] ?? 0) + 1;
-    _versions[path] = version;
+    if (text == null || sync == null) {
+      return _current(key, services, sinceBaseline: sinceBaseline);
+    }
+    final version = (_versions[key] ?? 0) + 1;
+    _versions[key] = version;
     final changed = Completer<void>();
     void onChange() {
       if (!changed.isCompleted) changed.complete();
@@ -170,10 +184,10 @@ class LspDiagnosticsGate {
     services.addListener(onChange);
     try {
       try {
-        sync.openDocument(path, text, version: version);
+        sync.openDocument(key, text, version: version);
       } on Object {
         // Nothing serves it: report what is known.
-        return _current(path, services);
+        return _current(key, services, sinceBaseline: sinceBaseline);
       }
       await changed.future.timeout(diagnosticTimeout, onTimeout: () {});
       if (changed.isCompleted && settleDelay > Duration.zero) {
@@ -182,12 +196,16 @@ class LspDiagnosticsGate {
     } finally {
       services.removeListener(onChange);
     }
-    return _current(path, services);
+    return _current(key, services, sinceBaseline: sinceBaseline);
   }
 
-  List<LspDiagnostic> _current(String path, LanguageFeatures services) {
-    final diagnostics = services.diagnosticsFor(path);
-    final baseline = _baselines[path];
+  List<LspDiagnostic> _current(
+    String key,
+    LanguageFeatures services, {
+    required bool sinceBaseline,
+  }) {
+    final diagnostics = services.diagnosticsFor(key);
+    final baseline = sinceBaseline ? _baselines[key] : null;
     if (baseline == null) {
       return [
         for (final diagnostic in diagnostics)
@@ -204,11 +222,12 @@ class LspDiagnosticsGate {
 
   /// [checkFile] each of [paths], in order.
   Future<Map<String, List<LspDiagnostic>>> checkFiles(
-    Iterable<String> paths,
-  ) async {
+    Iterable<String> paths, {
+    bool sinceBaseline = true,
+  }) async {
     final found = <String, List<LspDiagnostic>>{};
     for (final path in paths) {
-      final errors = await checkFile(path);
+      final errors = await checkFile(path, sinceBaseline: sinceBaseline);
       if (errors.isNotEmpty) found[path] = errors;
     }
     return found;
@@ -240,6 +259,7 @@ class LspDiagnosticsGate {
     _baselines.clear();
     if (_ownsFeatures && services is LspManager) {
       await services.shutdown();
+      services.dispose();
     }
   }
 }
