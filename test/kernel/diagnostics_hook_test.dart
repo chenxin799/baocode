@@ -292,7 +292,7 @@ void main() {
     }
 
     test('no gate, no hooks in initialize', () async {
-      kernel()..send(const KernelTurn(id: 'u1', text: 'hi'));
+      kernel().send(const KernelTurn(id: 'u1', text: 'hi'));
       await launch();
       expect(cli.requests('initialize'), hasLength(1));
       expect(cli.requests('initialize').single.containsKey('hooks'), isFalse);
@@ -300,7 +300,7 @@ void main() {
 
     test('a watch alone keeps the old hooks, with no stop', () async {
       kernel(watch: _Watch())
-        ..send(const KernelTurn(id: 'u1', text: 'hi'));
+          .send(const KernelTurn(id: 'u1', text: 'hi'));
       await launch();
       final hooks = cli.requests('initialize').single['hooks'] as Map;
       expect(hooks.containsKey('Stop'), isFalse);
@@ -310,7 +310,7 @@ void main() {
     test('a gate adds the stop hook and answers callbacks', () async {
       final watch = _Watch();
       kernel(hook: _hook(gate), watch: watch)
-        ..send(const KernelTurn(id: 'u1', text: 'hi'));
+          .send(const KernelTurn(id: 'u1', text: 'hi'));
       await launch();
       final hooks = cli.requests('initialize').single['hooks'] as Map;
       expect(hooks.containsKey('Stop'), isTrue);
@@ -370,7 +370,7 @@ void main() {
           gateOf: (_) => throw StateError('no languages'),
           cwd: '/p',
         ),
-      )..send(const KernelTurn(id: 'u1', text: 'hi'));
+      ).send(const KernelTurn(id: 'u1', text: 'hi'));
       await launch();
       final hooks = cli.requests('initialize').single['hooks'] as Map;
       final stop =

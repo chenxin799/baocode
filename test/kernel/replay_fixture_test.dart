@@ -203,6 +203,7 @@ List<Map<String, Object?>> controlEntries(String jsonl) => [
         if (item != null) items[id] = item;
       case ItemRemoved(:final id):
         items.remove(id);
+      default:
     }
   }
   return (events: events, items: items);

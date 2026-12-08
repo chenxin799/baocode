@@ -169,11 +169,11 @@ class LspDiagnosticsGate {
     if (_disposed) return const [];
     final key = _hostPath(path);
     final services = _services();
-    final sync = services is LanguageDocumentSync ? services : null;
     final text = await _readText(path);
-    if (text == null || sync == null) {
+    if (text == null || services is! LanguageDocumentSync) {
       return _current(key, services, sinceBaseline: sinceBaseline);
     }
+    final LanguageDocumentSync sync = services;
     final version = (_versions[key] ?? 0) + 1;
     _versions[key] = version;
     final changed = Completer<void>();

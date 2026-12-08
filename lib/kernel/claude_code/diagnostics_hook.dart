@@ -22,10 +22,10 @@ import '../agent_kernel.dart';
 /// a stop goes through, or when the next user turn begins.
 class DiagnosticsHook implements TurnDiagnosticsHook {
   DiagnosticsHook({
-    required LspDiagnosticsGate Function(String cwd) gateOf,
+    required this._gateOf,
     required this.cwd,
     this.maxStopBlocks = 1,
-  }) : _gateOf = gateOf;
+  });
 
   /// The project root the agent works in.
   final String cwd;
@@ -48,6 +48,7 @@ class DiagnosticsHook implements TurnDiagnosticsHook {
   bool get hasPending => _pending.isNotEmpty;
 
   /// Snapshots [path]'s errors ahead of the edit about to land.
+  @override
   void beforeEdit(String path) {
     try {
       gate.beforeEdit(path);
@@ -58,6 +59,7 @@ class DiagnosticsHook implements TurnDiagnosticsHook {
 
   /// The edit's new errors as `PostToolUse` context, so the model
   /// repairs them in passing; `{}` where it added none.
+  @override
   Future<Map<String, Object?>> afterEdit(String path) async {
     List<LspDiagnostic> errors;
     try {
@@ -83,6 +85,7 @@ class DiagnosticsHook implements TurnDiagnosticsHook {
   /// stand (up to [maxStopBlocks] times a turn), free otherwise. A stop
   /// already continued ([stopHookActive]) is always let through, and
   /// letting one through starts the next turn over.
+  @override
   Future<Map<String, Object?>> stopRequested({
     required bool stopHookActive,
   }) async {
@@ -120,6 +123,7 @@ class DiagnosticsHook implements TurnDiagnosticsHook {
   }
 
   /// The next user turn begins: forget this one's files and blocks.
+  @override
   void resetTurn() => _reset();
 
   void _reset() {

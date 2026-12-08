@@ -128,7 +128,7 @@ abstract final class IdeDiagnosticsTools {
     },
     offeredIn: (cwd) => _offered(workspace, cwd),
     run: (input, call) async {
-      final paths = [
+      final paths = {
         if (input['path'] case final String path
             when path.trim().isNotEmpty)
           _resolvePath(call.cwd, path.trim()),
@@ -136,7 +136,7 @@ abstract final class IdeDiagnosticsTools {
           for (final path in listed)
             if (path is String && path.trim().isNotEmpty)
               _resolvePath(call.cwd, path.trim()),
-      ].toSet().toList();
+      }.toList();
       final gate = _gateFor(call.cwd);
       if (paths.isEmpty) return _summarize(gate.currentErrors);
       try {
