@@ -657,6 +657,7 @@ class WorkspaceBridge {
       case LinkMethods.open:
         final thread = _thread(params['session']);
         final id = idOf(thread);
+        final isBot = bots?.botAt(thread.project.path) != null;
         if (bots?.botAt(thread.project.path) case final bot?) {
           bots!.seen(bot);
         }
@@ -672,6 +673,7 @@ class WorkspaceBridge {
           quota: quota,
           acks: acks,
           maxInFlight: maxInFlight,
+          botFallback: isBot,
         );
         return follow.startAsync(
           have: [
@@ -1771,6 +1773,7 @@ class _Follow {
     this.quota,
     this.acks = false,
     this.maxInFlight = 2,
+    this.botFallback = false,
   });
 
   final String id;
@@ -1779,6 +1782,10 @@ class _Follow {
   final Duration throttle;
   final bool acks;
   final int maxInFlight;
+
+  /// Whether a bot's finished plain-text reply goes wrapped for the
+  /// phone ([ChatCodec.encode]'s `botFallback`).
+  final bool botFallback;
 
   /// The same following, of [session] (its conversation read anew).
   _Follow over(ChatSession session) => _Follow(
@@ -1792,6 +1799,7 @@ class _Follow {
     quota: quota,
     acks: acks,
     maxInFlight: maxInFlight,
+    botFallback: botFallback,
   );
 
   /// How many of the last items the phone follows at first, if it pages
@@ -1832,7 +1840,11 @@ class _Follow {
       return sessionOf(id);
     }
 
-    final encoded = _encodeItemWithCachedImages(item, resolveSession);
+    final encoded = _encodeItemWithCachedImages(
+      item,
+      resolveSession,
+      botFallback: botFallback,
+    );
     if (!dependsOnSession) {
       _encodedItems[item] = encoded;
       if (_encodedItems.length > _itemCacheLimit) {
@@ -2746,11 +2758,13 @@ void _collectUncachedImages(
 
 /// Encodes [item] identically to [ChatCodec.encode] (including map key order),
 /// substituting cached base64 strings for any [ImageAttachment]s so unchanged
-/// image bytes are never re-encoded.
+/// image bytes are never re-encoded. With [botFallback], a bot's finished
+/// plain-text reply goes wrapped, for digests and deltas alike.
 Map<String, Object?> _encodeItemWithCachedImages(
   ChatItem item,
-  String Function(String id) session,
-) {
+  String Function(String id) session, {
+  bool botFallback = false,
+}) {
   switch (item) {
     case UserMessageItem(:final images) when images.isNotEmpty:
       final encoded = ChatCodec.encode(
@@ -2816,11 +2830,19 @@ Map<String, Object?> _encodeItemWithCachedImages(
       );
       encoded['children'] = [
         for (final child in children)
-          _encodeItemWithCachedImages(child, session),
+          _encodeItemWithCachedImages(
+            child,
+            session,
+            botFallback: botFallback,
+          ),
       ];
       return encoded;
     default:
-      return ChatCodec.encode(item, session: session);
+      return ChatCodec.encode(
+        item,
+        session: session,
+        botFallback: botFallback,
+      );
   }
 }
 

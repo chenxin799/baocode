@@ -721,14 +721,26 @@ class Bots extends ChangeNotifier implements ClaudeSdkGate, SessionToolsBots {
 
   /// How many of a bot's messages [item] shows as in its chat: those of its
   /// reply and the agents it shows there (see [ChatCodec.botParts]); what
-  /// it sent with its tools.
-  static int _shown(ChatItem item) => switch (item) {
-    AssistantTextItem(:final text) => [
-      for (final (tag, _) in ChatCodec.botParts(text))
-        if (tag != ChatCodec.botNarrateTag) tag,
-    ].length,
-    _ => ChatCodec.botSent(item) ? 1 : 0,
-  };
+  /// it sent with its tools. A finished plain-text reply without tags
+  /// counts as one message too.
+  static int _shown(ChatItem item) {
+    if (item is AssistantTextItem) {
+      final shown = [
+        for (final (tag, _) in ChatCodec.botParts(item.text))
+          if (tag != ChatCodec.botNarrateTag) tag,
+      ].length;
+      if (shown > 0) return shown;
+      if (item.finalReply &&
+          ChatCodec.botSaysOf(
+            item.text,
+            fallback: true,
+          ).isNotEmpty) {
+        return 1;
+      }
+      return 0;
+    }
+    return ChatCodec.botSent(item) ? 1 : 0;
+  }
 
   /// Whether [bot] is at work in its chat with the user: whatever comes
   /// of it, as it is; not while at a group's.
@@ -778,8 +790,20 @@ class Bots extends ChangeNotifier implements ClaudeSdkGate, SessionToolsBots {
     for (var i = session.itemCount - 1; i >= 0; i--) {
       if (places[i] != null) continue;
       switch (session.itemAt(i)) {
-        case AssistantTextItem(:final text):
-          if (ChatCodec.botSays(text).lastOrNull case final said?) {
+        case AssistantTextItem(
+          :final text,
+          :final finalReply,
+        ):
+          final tagged = ChatCodec.botSays(text);
+          final says = tagged.isNotEmpty
+              ? tagged
+              : finalReply
+                  ? ChatCodec.botSaysOf(
+                      text,
+                      fallback: true,
+                    )
+                  : const <String>[];
+          if (says.lastOrNull case final said?) {
             if (firstLine(said) case final line?) return line;
           }
         case final ToolCallItem item when ChatCodec.botSentToUser(item) != null:
@@ -808,7 +832,13 @@ class Bots extends ChangeNotifier implements ClaudeSdkGate, SessionToolsBots {
     for (var i = session.itemCount - 1; i >= 0; i--) {
       if (places[i] != null) continue;
       final said = switch (session.itemAt(i)) {
-        AssistantTextItem(:final text) => ChatCodec.botSays(text).isNotEmpty,
+        AssistantTextItem(:final text, :final finalReply) =>
+          ChatCodec.botSays(text).isNotEmpty ||
+          (finalReply &&
+              ChatCodec.botSaysOf(
+                text,
+                fallback: true,
+              ).isNotEmpty),
         final ToolCallItem item =>
           ChatCodec.botSentToUser(item) != null ||
               item.status != ToolStatus.failed &&
@@ -1317,8 +1347,11 @@ class Bots extends ChangeNotifier implements ClaudeSdkGate, SessionToolsBots {
           ].join(' ');
           live(bot, place: privatePlace, who: userName, text: text);
           heardUser();
-        case AssistantTextItem(:final text):
-          final says = BotLife.saysOf(text);
+        case AssistantTextItem(:final text, :final finalReply):
+          final says = BotLife.saysOf(
+            text,
+            fallback: finalReply,
+          );
           live(bot, place: privatePlace, who: bot.name, text: says, mine: true);
         // Sent from a group's turn.
         case final ToolCallItem item when ChatCodec.botSentToUser(item) != null:

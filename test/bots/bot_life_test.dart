@@ -22,6 +22,22 @@ void main() {
     );
   });
 
+  test('a plain reply without tags says nothing, unless falling back', () {
+    expect(BotLife.saysOf('晚上好呀'), isEmpty);
+    expect(BotLife.saysOf('晚上好呀', fallback: true), '晚上好呀');
+    expect(
+      BotLife.saysOf(
+        '早点睡<bot_suggest>晚安</bot_suggest>',
+        fallback: true,
+      ),
+      '早点睡',
+    );
+    expect(
+      BotLife.saysOf('API Error: timeout', fallback: true),
+      isEmpty,
+    );
+  });
+
   test("a person's notes under their name; how it is now, its first line", () {
     var people = BotLife.withPersonNote('', '板板', '老板，脾气急');
     people = BotLife.withPersonNote(people, '周予', '爱抠口径');

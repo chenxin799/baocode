@@ -31,6 +31,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
 
+import '../kernel_test.dart' show FakeCli;
+
 void main() {
   test('a new bot runs on the first DeepSeek model offered; none, the '
       "app's", () {
@@ -571,6 +573,169 @@ void main() {
       await told('在吗');
       expect(bots.chattedAt(bot), isNotNull);
       expect(bots.chattedAt(bot)!.isBefore(before), isFalse);
+    });
+
+    test('a plain final reply without bot_say counts; one still '
+        'streaming does not', () async {
+      late FakeCli cli;
+      late final KernelDescriptor fake;
+      fake = KernelDescriptor(
+        id: 'claude-code',
+        label: 'Claude Code',
+        icon: Icons.auto_awesome_rounded,
+        description: '',
+        create: (context) => ClaudeCodeKernel(
+          fake,
+          context,
+          start: (_) async => cli = FakeCli(),
+        ),
+      );
+      final local = Workspace(
+        kernels: [fake],
+        projects: [Project('app', app)],
+      );
+      addTearDown(local.dispose);
+      final plain = Bots(
+        workspace: local,
+        folders: MemoryBotFolders(),
+        store: MemoryPreferenceStore(),
+        chinese: true,
+        clock: () => now,
+        computer: () async => 'Leo 的 MacBook',
+      );
+      addTearDown(plain.dispose);
+      await plain.start();
+      final bot = plain.bots.single;
+      final session = plain.threadFor(bot).session;
+      plain.seen(bot);
+      expect(plain.unread(bot), 0);
+      expect(plain.lastLine(bot), isNull);
+      session.send(const ComposerMessage(text: '在吗'));
+      await pumpEventQueue();
+      Future<void> stream(Map<String, Object?> event) async {
+        cli.push({'type': 'stream_event', 'event': event});
+        await pumpEventQueue();
+      }
+
+      await stream({
+        'type': 'message_start',
+        'message': {
+          'id': 'm1',
+          'usage': {'input_tokens': 1},
+        },
+      });
+      await stream({
+        'type': 'content_block_start',
+        'index': 0,
+        'content_block': {'type': 'text', 'text': ''},
+      });
+      await stream({
+        'type': 'content_block_delta',
+        'index': 0,
+        'delta': {'type': 'text_delta', 'text': '晚上好呀'},
+      });
+      await pumpEventQueue();
+      // Still streaming (finalReply false): not its message yet.
+      expect(plain.lastLine(bot), isNull);
+      expect(plain.unread(bot), 0);
+      expect(
+        plain.timeline(bot).lines.join('\n'),
+        isNot(contains('晚上好呀')),
+      );
+      await stream({'type': 'content_block_stop', 'index': 0});
+      await stream({
+        'type': 'message_delta',
+        'delta': {'stop_reason': 'end_turn'},
+        'usage': {'output_tokens': 4},
+      });
+      await stream({'type': 'message_stop'});
+      cli.push({'type': 'result', 'subtype': 'success'});
+      for (var i = 0; i < 200 && session.isStreaming; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+      await pumpEventQueue();
+      // Its finished reply: last line, unread and timeline adopt it.
+      expect(plain.lastLine(bot), '晚上好呀');
+      expect(plain.unread(bot), 1);
+      expect(plain.chattedAt(bot), isNotNull);
+      expect(plain.timeline(bot).lines.last, contains('晚上好呀'));
+    });
+
+    test('a finished plain reply read from history counts', () async {
+      Map<String, Object?> turn(String text) => {
+        'type': 'assistant',
+        'uuid': 'a-$text',
+        'message': {
+          'id': 'm-$text',
+          'role': 'assistant',
+          'model': 'claude-opus-5-5',
+          'stop_reason': 'end_turn',
+          'content': [
+            {'type': 'text', 'text': text},
+          ],
+        },
+      };
+      final listed = Completer<List<ProjectRecord>>();
+      late final KernelDescriptor reads;
+      reads = KernelDescriptor(
+        id: 'claude-code',
+        label: 'Claude Code',
+        icon: Icons.auto_awesome_rounded,
+        description: 'history',
+        catalog: _Catalog(listed.future),
+        create: (context) => ClaudeCodeKernel(
+          reads,
+          context,
+          start: MockClaudeCodeTransport.start,
+          readHistoryPage: (session, {required turns, before}) async {
+            if (before != null) return ClaudeHistoryPage(const []);
+            return ClaudeHistoryPage([turn('晚上好呀')]);
+          },
+        ),
+      );
+      final kept = Workspace(
+        kernels: [reads],
+        projects: [Project('app', app)],
+      )..load();
+      addTearDown(kept.dispose);
+      final later = Bots(
+        workspace: kept,
+        folders: MemoryBotFolders(),
+        store: MemoryPreferenceStore(),
+        chinese: true,
+        clock: () => now,
+        computer: () async => 'Leo 的 MacBook',
+      );
+      addTearDown(later.dispose);
+      final started = later.start();
+      await pumpEventQueue();
+      expect(kept.threads, isEmpty);
+      listed.complete([
+        ProjectRecord(
+          path: '/bots/assistant',
+          sessions: [
+            SessionRecord(
+              id: 'kept',
+              title: 'hi',
+              updatedAt: now.subtract(const Duration(hours: 1)),
+              cwd: '/bots/assistant',
+            ),
+          ],
+        ),
+      ]);
+      await started;
+      final assistant = later.bots.single;
+      final session = later.threadFor(assistant).session;
+      for (var i = 0; i < 200 && session.itemCount == 0; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+      for (var i = 0; i < 200 && session.loadingHistory; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+      expect(session.itemCount, greaterThan(0));
+      // No tags, but finished: its last line and chat time adopt it.
+      expect(later.lastLine(assistant), '晚上好呀');
+      expect(later.chattedAt(assistant), isNotNull);
     });
 
     test('its agent is told who it is, with all an agent has', () async {

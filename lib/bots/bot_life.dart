@@ -83,8 +83,10 @@ abstract final class BotLife {
   ].join('\n').trim();
 
   /// A bot's reply [text] as its timeline has it: its messages, not its
-  /// narration nor how they sound.
-  static String saysOf(String text) => ChatCodec.botSays(text).join(' / ');
+  /// narration nor how they sound. With [fallback], a plain-text reply
+  /// without tags counts as one message too.
+  static String saysOf(String text, {bool fallback = false}) =>
+      ChatCodec.botSaysOf(text, fallback: fallback).join(' / ');
 
   /// [text] (PEOPLE.md) with [note] added under [who]'s section, made if
   /// it has none.

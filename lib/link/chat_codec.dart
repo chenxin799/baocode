@@ -138,6 +138,63 @@ abstract final class ChatCodec {
           shown,
   ];
 
+  /// [text] (a bot's reply without any closed showable tag) as its
+  /// message, if it reads as one: [text] without a trailing
+  /// ([botSuggestTag], [botNextTag]) handoff, trimmed. Null when it has
+  /// a showable tag ([botParts]), when nothing is left, or when it is a
+  /// transport failure (`API Error…`) rather than something said.
+  static String? botFallbackSay(String text) {
+    if (botParts(text).isNotEmpty) return null;
+    final stripped = text
+        .replaceAll(_botSuggestStrip, '')
+        .replaceAll(_botNextStrip, '')
+        .trim();
+    if (stripped.isEmpty) return null;
+    if (stripped.startsWith('API Error')) return null;
+    return stripped;
+  }
+
+  static final _botSuggestStrip = RegExp(
+    '<$botSuggestTag>.*?</$botSuggestTag>',
+    dotAll: true,
+  );
+
+  static final _botNextStrip = RegExp(
+    '<$botNextTag>.*?</$botNextTag>',
+    dotAll: true,
+  );
+
+  static final _botTails = RegExp(
+    '<($botSuggestTag|$botNextTag)>.*?</\\1>',
+    dotAll: true,
+  );
+
+  /// [botSays], with a fallback for a bot that answered in plain text:
+  /// when [fallback] is true and [text] has no closed showable tag
+  /// ([botParts]), the stripped plain reply ([botFallbackSay]) as one
+  /// message ([withoutVoiceCues]). False by default: strict tag parsing.
+  static List<String> botSaysOf(String text, {bool fallback = false}) {
+    if (!fallback) return botSays(text);
+    if (botParts(text).isNotEmpty) return botSays(text);
+    final plain = botFallbackSay(text);
+    if (plain == null) return const [];
+    final shown = withoutVoiceCues(plain);
+    return shown.isEmpty ? const [] : [shown];
+  }
+
+  /// [text] with a plain-text final reply wrapped so the tags hold:
+  /// `<bot_say>…</bot_say>`, keeping any trailing ([botSuggestTag],
+  /// [botNextTag]) handoff after the wrapped block, in order. [text]
+  /// itself when it needs no fallback ([botFallbackSay] is null).
+  static String wrapBotSayFallback(String text) {
+    final plain = botFallbackSay(text);
+    if (plain == null) return text;
+    final kept = [
+      for (final match in _botTails.allMatches(text)) match[0]!,
+    ].join();
+    return '<$botSayTag>$plain</$botSayTag>$kept';
+  }
+
   /// How a bot's words sound, where it said: `[whispers]`, `[laughs]`, in
   /// its messages and narration. For them read aloud; not shown.
   static final voiceCue = RegExp(r"\[[a-z][a-z ,'-]{0,30}\]");
@@ -239,9 +296,13 @@ abstract final class ChatCodec {
 
   /// [item] for a phone; [session] gives a conversation's id as the phone
   /// knows it, for one that sent or was handed work ([SessionTools] ids).
+  /// With [botFallback], a bot's finished plain-text reply goes wrapped
+  /// ([wrapBotSayFallback]) so a phone from before reads it too; the item
+  /// itself is left alone.
   static Map<String, Object?> encode(
     ChatItem item, {
     String Function(String id) session = _same,
+    bool botFallback = false,
   }) => switch (item) {
     UserMessageItem() => {
       't': 'user',
@@ -271,7 +332,9 @@ abstract final class ChatCodec {
     ) =>
       {
         't': 'text',
-        'text': text,
+        'text': botFallback && finalReply
+            ? wrapBotSayFallback(text)
+            : text,
         'at': ?at?.millisecondsSinceEpoch,
         if (suggestions.isNotEmpty) 'suggest': suggestions,
         if (finalReply) 'final': true,
@@ -367,7 +430,12 @@ abstract final class ChatCodec {
       'model': ?item.model,
       if (item.children.isNotEmpty)
         'children': [
-          for (final child in item.children) encode(child, session: session),
+          for (final child in item.children)
+            encode(
+              child,
+              session: session,
+              botFallback: botFallback,
+            ),
         ],
       'result': ?item.result,
       if (item.background) 'background': true,
