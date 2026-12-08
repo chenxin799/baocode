@@ -166,6 +166,11 @@ class _Replacement {
 }
 
 /// [content] with [edit] made, or what is wrong with it.
+///
+/// Matching falls back through three levels: the exact text; the text with
+/// typographic characters levelled (curly quotes, dashes, odd spaces); and
+/// the text with trailing spaces and tabs at each line's end ignored. Every
+/// level counts its own hits: more than one without `replace_all` is refused.
 (String?, String?) _apply(String content, _Replacement edit) {
   if (edit.oldString == edit.newString) {
     return (
@@ -173,69 +178,169 @@ class _Replacement {
       'Nothing would change: old_string and new_string are the same.',
     );
   }
-  var old = edit.oldString;
-  var replacement = edit.newString;
-  var count = _count(content, old);
-  if (count == 0) {
-    // Typographic quotes where the model wrote straight ones, or the other
-    // way round: the file's own taken.
-    final actual = _findNormalized(content, old);
-    if (actual != null) {
-      replacement = _matchQuotes(replacement, actual, old);
-      old = actual;
-      count = _count(content, old);
+  var spans = _spans(content, edit.oldString);
+  String Function(String actual)? adapt;
+  if (spans.isEmpty) {
+    final layout = _findAllMapped(content, edit.oldString, _normalizeLayout);
+    if (layout.isNotEmpty) {
+      spans = layout;
+      // The file's own quotes stay: what the model wrote straight takes
+      // the shape of what is there.
+      adapt =
+          (actual) => _matchQuotes(edit.newString, actual, edit.oldString);
     }
   }
-  if (count == 0) {
+  if (spans.isEmpty) {
+    spans = _findTrailing(content, edit.oldString);
+  }
+  if (spans.isEmpty) {
     return (
       null,
       'old_string is not in the file. Read it again to see its text as it is now.\n'
           'old_string: ${edit.oldString}',
     );
   }
-  if (count > 1 && !edit.replaceAll) {
+  if (spans.length > 1 && !edit.replaceAll) {
     return (
       null,
-      'old_string is in the file $count times. To change one of them, take '
+      'old_string is in the file ${spans.length} times. To change one of them, take '
           'in more of the lines around it until it is found once; to change '
           'them all, set replace_all.\nold_string: ${edit.oldString}',
     );
   }
-  if (edit.replaceAll) {
-    return (content.replaceAll(old, replacement), null);
+  var updated = content;
+  final targets = edit.replaceAll ? spans : spans.take(1).toList();
+  for (final (start, end) in targets.reversed) {
+    final replacement =
+        adapt == null
+            ? edit.newString
+            : adapt(content.substring(start, end));
+    var stop = end;
+    // Deleting a whole line takes its line ending with it.
+    if (!edit.replaceAll &&
+        replacement.isEmpty &&
+        !content.substring(start, end).endsWith('\n') &&
+        stop < updated.length &&
+        updated[stop] == '\n') {
+      stop++;
+    }
+    updated =
+        '${updated.substring(0, start)}$replacement${updated.substring(stop)}';
   }
-  // Deleting a whole line takes its line ending with it.
-  if (replacement.isEmpty &&
-      !old.endsWith('\n') &&
-      content.contains('$old\n')) {
-    return (content.replaceFirst('$old\n', ''), null);
-  }
-  return (content.replaceFirst(old, replacement), null);
+  return (updated, null);
 }
 
-int _count(String content, String needle) {
-  if (needle.isEmpty) return 0;
-  var count = 0;
+/// Every non-overlapping place [needle] occurs in [content].
+List<(int, int)> _spans(String content, String needle) {
+  final spans = <(int, int)>[];
+  if (needle.isEmpty) return spans;
   var at = content.indexOf(needle);
   while (at >= 0) {
-    count++;
+    spans.add((at, at + needle.length));
     at = content.indexOf(needle, at + needle.length);
   }
-  return count;
+  return spans;
 }
 
 String _straight(String text) =>
     text.replaceAll(RegExp('[‘’‛]'), "'").replaceAll(RegExp('[“”‟]'), '"');
 
-/// Where [needle] is in [content] once quotes are made straight in both:
-/// the text of [content] there.
-String? _findNormalized(String content, String needle) {
-  final straightContent = _straight(content);
-  final straightNeedle = _straight(needle);
-  final at = straightContent.indexOf(straightNeedle);
-  if (at < 0) return null;
-  // Straightening keeps lengths, so the place is the same.
-  return content.substring(at, at + needle.length);
+/// Straight quotes, plain dashes and plain spaces for what else means the
+/// same: curly single and double quotes, common dashes and minus signs,
+/// and no-break and other wide spaces. Each maps to one character, so
+/// places found in levelled text are places in the text itself.
+String _normalizeLayout(String text) => _straight(text)
+    .replaceAll(RegExp('[\u2013\u2014\u2212\uFF0D]'), '-')
+    .replaceAll(
+      RegExp('[\u00A0\u1680\u2000-\u200A\u202F\u205F\u3000]'),
+      ' ',
+    );
+
+/// Everywhere [needle] occurs in [content] once both are run through
+/// [normalize]: spans into [content] itself.
+List<(int, int)> _findAllMapped(
+  String content,
+  String needle,
+  String Function(String) normalize,
+) {
+  if (needle.isEmpty) return const [];
+  final hay = normalize(content);
+  final pin = normalize(needle);
+  final spans = <(int, int)>[];
+  var at = hay.indexOf(pin);
+  while (at >= 0) {
+    spans.add((at, at + needle.length));
+    at = hay.indexOf(pin, at + pin.length);
+  }
+  return spans;
+}
+
+/// Spans where [needle] matches [content] with trailing spaces and tabs at
+/// each line's end ignored: the real spans in [content]. Leading
+/// indentation still has to match exactly.
+List<(int, int)> _findTrailing(String content, String needle) {
+  if (needle.isEmpty) return const [];
+  String key(String line) {
+    var end = line.length;
+    while (end > 0 &&
+        (line[end - 1] == ' ' ||
+            line[end - 1] == '\t' ||
+            line[end - 1] == '\r')) {
+      end--;
+    }
+    return line.substring(0, end);
+  }
+
+  final contentLines = content.split('\n');
+  final starts = <int>[0];
+  for (var i = 0; i < contentLines.length - 1; i++) {
+    starts.add(starts.last + contentLines[i].length + 1);
+  }
+  final needleLines = needle.split('\n');
+  if (needleLines.length == 1) {
+    final want = key(needleLines.single);
+    if (want.isEmpty) return const [];
+    final spans = <(int, int)>[];
+    for (var i = 0; i < contentLines.length; i++) {
+      final line = key(contentLines[i]);
+      var at = line.indexOf(want);
+      while (at >= 0) {
+        spans.add((starts[i] + at, starts[i] + at + want.length));
+        at = line.indexOf(want, at + want.length);
+      }
+    }
+    return spans;
+  }
+  final spans = <(int, int)>[];
+  var floor = 0;
+  for (var i = 0; i + needleLines.length <= contentLines.length; i++) {
+    final first = key(contentLines[i]);
+    final keyFirst = key(needleLines.first);
+    if (keyFirst.isEmpty || !first.endsWith(keyFirst)) continue;
+    var ok = true;
+    for (var j = 1; j < needleLines.length - 1; j++) {
+      if (key(contentLines[i + j]) != key(needleLines[j])) {
+        ok = false;
+        break;
+      }
+    }
+    if (!ok) continue;
+    final last = key(contentLines[i + needleLines.length - 1]);
+    final keyLast = key(needleLines.last);
+    final int end;
+    if (needleLines.last.isEmpty) {
+      end = starts[i + needleLines.length - 1];
+    } else {
+      if (keyLast.isEmpty || !last.startsWith(keyLast)) continue;
+      end = starts[i + needleLines.length - 1] + keyLast.length;
+    }
+    final start = starts[i] + first.length - keyFirst.length;
+    // Overlaps cannot both be replaced: the first wins.
+    if (start < floor) continue;
+    floor = end;
+    spans.add((start, end));
+  }
+  return spans;
 }
 
 /// [replacement] with the typographic quotes [actual] has where [written]

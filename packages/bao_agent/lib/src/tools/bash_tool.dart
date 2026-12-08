@@ -11,6 +11,7 @@ import '../util/ids.dart';
 import '../util/json.dart';
 import '../util/processes.dart';
 import '../util/windows_paths.dart';
+import 'output_limit.dart';
 import 'tool.dart';
 
 /// Runs a shell command.
@@ -278,12 +279,27 @@ ${_shellNote(session)}- ${_search(session)} Keep a search narrow (a folder, a fi
     final maxOutput =
         asInt(session.environment['BASH_MAX_OUTPUT_LENGTH']) ??
         defaultMaxOutput;
-    final stdout = _truncate(_trimEnd(running.stdout.toString()), maxOutput);
-    final stderr = _truncate(_trimEnd(running.stderr.toString()), maxOutput);
+    final limit = OutputLimit(maxChars: maxOutput);
+    final fullStdout = _trimEnd(running.stdout.toString());
+    final fullStderr = _trimEnd(running.stderr.toString());
+    final limitedStdout = limit.apply(fullStdout);
+    final limitedStderr = limit.apply(fullStderr);
+    final stdout = limitedStdout.text;
+    final stderr = limitedStderr.text;
     final parts = <String>[
       if (stdout.isNotEmpty) stdout,
       if (stderr.isNotEmpty) stderr,
     ];
+    String? savedTo;
+    if (limitedStdout.truncated || limitedStderr.truncated) {
+      savedTo = _saveFull(session, fullStdout, fullStderr);
+      final omitted = limitedStdout.omittedLines + limitedStderr.omittedLines;
+      final total = limitedStdout.totalLines + limitedStderr.totalLines;
+      parts.add(
+        '[Output truncated: $omitted of $total lines left out of the middle, '
+        'and long lines cut. ${savedTo == null ? 'The full output could not be saved.' : 'The full output is in $savedTo: read it in parts with Read, using offset and limit.'}]',
+      );
+    }
     var text = parts.join('\n');
     if (timedOut) {
       text = [
@@ -307,6 +323,7 @@ ${_shellNote(session)}- ${_search(session)} Keep a search narrow (a folder, a fi
         'isImage': false,
         'exitCode': code,
         if (timedOut) 'timedOut': true,
+        if (savedTo != null) 'outputFile': savedTo,
       },
     );
   }
@@ -383,15 +400,27 @@ ${_shellNote(session)}- ${_search(session)} Keep a search narrow (a folder, a fi
 
   static String _trimEnd(String text) => text.replaceFirst(RegExp(r'\s+$'), '');
 
-  /// [text] cut to [max] characters, from its middle.
-  static String _truncate(String text, int max) {
-    if (text.length <= max) return text;
-    final head = text.substring(0, max ~/ 2);
-    final tail = text.substring(text.length - max ~/ 2);
-    final dropped = '\n'
-        .allMatches(text.substring(max ~/ 2, text.length - max ~/ 2))
-        .length;
-    return '$head\n\n... [$dropped lines truncated] ...\n\n$tail';
+  /// Writes the whole of what a command printed to a log of its own, and
+  /// says where; null if it cannot be written (the command's result stands
+  /// without it).
+  static String? _saveFull(AgentSession session, String stdout, String stderr) {
+    try {
+      final dir = Directory(session.tasks.outputDir)
+        ..createSync(recursive: true);
+      final file = File(p.join(dir.path, 'bao-bash-${randomId(8)}.log'));
+      file.writeAsStringSync(
+        [
+          stdout,
+          if (stderr.isNotEmpty) ...[
+            if (stdout.isNotEmpty) '--- stderr ---',
+            stderr,
+          ],
+        ].join('\n'),
+      );
+      return file.path;
+    } on FileSystemException {
+      return null;
+    }
   }
 }
 
