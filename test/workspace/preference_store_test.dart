@@ -26,10 +26,12 @@ void main() {
     final kept = store();
     await kept.write({'a': 1, 'nested': {'b': [true]}});
     expect(await kept.read(), {'a': 1, 'nested': {'b': [true]}});
+    // Nothing beside the file yet.
+    expect(files(), [path]);
     await kept.write({'a': 2});
     expect(await kept.read(), {'a': 2});
-    // Nothing beside the file.
-    expect(files(), [path]);
+    // The second write kept the first beside it.
+    expect(files(), unorderedEquals([path, '$path.bak']));
   });
 
   test('writes queue: the last one made is the last one written', () async {
