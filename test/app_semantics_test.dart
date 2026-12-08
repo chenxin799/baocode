@@ -60,4 +60,21 @@ void main() {
     expect(find.bySemanticsLabel('Open a project folder'), findsOneWidget);
     semantics.dispose();
   }, variant: TargetPlatformVariant.only(TargetPlatform.linux));
+
+  testWidgets('headless, no semantics under the root', (tester) async {
+    AppPlatform.debugHeadless = true;
+    addTearDown(() => AppPlatform.debugHeadless = null);
+    final semantics = tester.ensureSemantics();
+    await pumpApp(tester);
+    expect(find.bySemanticsLabel('Open a project folder'), findsNothing);
+    final root = tester
+        .binding
+        .renderViews
+        .single
+        .owner!
+        .semanticsOwner!
+        .rootSemanticsNode;
+    expect(root?.childrenCount ?? 0, 0);
+    semantics.dispose();
+  }, variant: TargetPlatformVariant.only(TargetPlatform.linux));
 }
