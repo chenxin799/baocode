@@ -1,0 +1,245 @@
+// The incremental LSP error gate behind agent edits: what a file's
+// errors were before an edit, and which errors the edit added. Headless
+// and panel-free: it holds its own language services for a project root,
+// syncs file text to them after edits, and degrades to no errors where
+// there is no server, no support, or no time.
+
+import 'dart:async';
+import 'dart:io';
+
+import '../../remote/project_host.dart';
+import 'language_features.dart';
+import 'lsp_manager.dart';
+import 'lsp_protocol.dart';
+
+/// How [LspDiagnosticsGate] gets its language services for a project
+/// root: [ProjectHost]'s, unless a test (or the workspace) injects a
+/// fake. The gate owns what the factory makes and shuts it down (where
+/// it can) on [LspDiagnosticsGate.dispose].
+typedef LanguagesOf = LanguageFeatures Function(String cwd);
+
+/// Reads [path]'s current text for the servers; null where it cannot be
+/// read, in which case the gate only reports what is already known.
+typedef DiagnosticTextReader = Future<String?> Function(String path);
+
+/// [path]'s text on this machine; null for anything else (a remote
+/// project, a file already gone).
+Future<String?> _readLocalFile(String path) async {
+  try {
+    final file = File(path);
+    if (!await file.exists()) return null;
+    return file.readAsString();
+  } on Object {
+    return null;
+  }
+}
+
+/// What identifies one diagnostic across snapshots: its range and text.
+String diagnosticKey(LspDiagnostic diagnostic) {
+  final start = diagnostic.range.start;
+  final end = diagnostic.range.end;
+  return '${start.line}:${start.character}'
+      '-${end.line}:${end.character}|${diagnostic.message}';
+}
+
+/// [after]'s errors not already in [before]: the edit's own. Anything
+/// but [LspDiagnosticSeverity.error] never counts (warnings, hints and
+/// the rest are pre-existing noise).
+List<LspDiagnostic> newErrors(
+  List<LspDiagnostic> before,
+  List<LspDiagnostic> after,
+) {
+  final known = {
+    for (final diagnostic in before)
+      if (diagnostic.severity == LspDiagnosticSeverity.error)
+        diagnosticKey(diagnostic),
+  };
+  return [
+    for (final diagnostic in after)
+      if (diagnostic.severity == LspDiagnosticSeverity.error &&
+          !known.contains(diagnosticKey(diagnostic)))
+        diagnostic,
+  ];
+}
+
+/// [errors] as `path:line:column: message` lines, newest last, cut to
+/// [maxLines] so a broken file cannot flood the model's context.
+String formatNewErrors(
+  String path,
+  List<LspDiagnostic> errors, {
+  int maxLines = 20,
+}) {
+  final lines = errors.take(maxLines).map((diagnostic) {
+    final line = diagnostic.range.start.line + 1;
+    final column = diagnostic.range.start.character + 1;
+    final message = diagnostic.message.trim().replaceAll('\n', ' ');
+    return '$path:$line:$column: $message';
+  }).toList();
+  if (errors.length > lines.length) {
+    lines.add('…and ${errors.length - lines.length} more.');
+  }
+  return lines.join('\n');
+}
+
+/// A file's errors before an edit, and which errors the edit added:
+/// one per project root ([cwd]), holding its own language services.
+///
+/// Before an edit [beforeEdit] snapshots the file's current errors;
+/// after it [checkFile] syncs the file's text on disk to the servers,
+/// waits briefly for them to answer ([diagnosticTimeout], then a short
+/// [settleDelay]), and answers the errors new since the snapshot. With
+/// no snapshot it reports the current errors; with no server, no
+/// support, or no answer in time it answers no errors, never hanging
+/// the caller.
+class LspDiagnosticsGate {
+  LspDiagnosticsGate({
+    required this.cwd,
+    LanguagesOf? languagesOf,
+    DiagnosticTextReader? readText,
+    this.diagnosticTimeout = const Duration(milliseconds: 1200),
+    this.settleDelay = const Duration(milliseconds: 150),
+  }) : _languagesOf = languagesOf ?? _defaultLanguages,
+       _readText = readText ?? _readLocalFile;
+
+  /// The project root whose files are checked.
+  final String cwd;
+
+  /// How long fresh diagnostics are waited for after a sync; longer
+  /// than a round trip, shorter than a turn.
+  final Duration diagnosticTimeout;
+
+  /// How long a burst of publishes settles before the answer is read.
+  final Duration settleDelay;
+
+  final LanguagesOf _languagesOf;
+  final DiagnosticTextReader _readText;
+
+  LanguageFeatures? _features;
+
+  /// Whether [_features] is the gate's own ([dispose] shuts it down).
+  bool _ownsFeatures = false;
+
+  /// Error signatures at each file's last [beforeEdit].
+  final _baselines = <String, Set<String>>{};
+
+  /// Versions told with each sync, increasing per file.
+  final _versions = <String, int>{};
+  bool _disposed = false;
+
+  static LanguageFeatures _defaultLanguages(String cwd) =>
+      ProjectHost.of(cwd).languages(cwd);
+
+  LanguageFeatures _services() {
+    final existing = _features;
+    if (existing != null) return existing;
+    final services = _features = _languagesOf(cwd);
+    _ownsFeatures = true;
+    return services;
+  }
+
+  /// Whether [path] has a snapshot to compare against (a stop is
+  /// only held for baselined files: only those can be shown to be the
+  /// turn's own).
+  bool hasBaseline(String path) => _baselines.containsKey(path);
+
+  /// Remembers [path]'s current errors, before the edit about to land.
+  void beforeEdit(String path) {
+    if (_disposed) return;
+    _baselines[path] = {
+      for (final diagnostic in _services().diagnosticsFor(path))
+        if (diagnostic.severity == LspDiagnosticSeverity.error)
+          diagnosticKey(diagnostic),
+    };
+  }
+
+  /// Syncs [path]'s text on disk to the servers and answers the errors
+  /// new since [beforeEdit] (or the current errors with no snapshot).
+  Future<List<LspDiagnostic>> checkFile(String path) async {
+    if (_disposed) return const [];
+    final services = _services();
+    final sync = services is LanguageDocumentSync ? services : null;
+    final text = await _readText(path);
+    if (text == null || sync == null) return _current(path, services);
+    final version = (_versions[path] ?? 0) + 1;
+    _versions[path] = version;
+    final changed = Completer<void>();
+    void onChange() {
+      if (!changed.isCompleted) changed.complete();
+    }
+
+    services.addListener(onChange);
+    try {
+      try {
+        sync.openDocument(path, text, version: version);
+      } on Object {
+        // Nothing serves it: report what is known.
+        return _current(path, services);
+      }
+      await changed.future.timeout(diagnosticTimeout, onTimeout: () {});
+      if (changed.isCompleted && settleDelay > Duration.zero) {
+        await Future<void>.delayed(settleDelay);
+      }
+    } finally {
+      services.removeListener(onChange);
+    }
+    return _current(path, services);
+  }
+
+  List<LspDiagnostic> _current(String path, LanguageFeatures services) {
+    final diagnostics = services.diagnosticsFor(path);
+    final baseline = _baselines[path];
+    if (baseline == null) {
+      return [
+        for (final diagnostic in diagnostics)
+          if (diagnostic.severity == LspDiagnosticSeverity.error) diagnostic,
+      ];
+    }
+    return [
+      for (final diagnostic in diagnostics)
+        if (diagnostic.severity == LspDiagnosticSeverity.error &&
+            !baseline.contains(diagnosticKey(diagnostic)))
+          diagnostic,
+    ];
+  }
+
+  /// [checkFile] each of [paths], in order.
+  Future<Map<String, List<LspDiagnostic>>> checkFiles(
+    Iterable<String> paths,
+  ) async {
+    final found = <String, List<LspDiagnostic>>{};
+    for (final path in paths) {
+      final errors = await checkFile(path);
+      if (errors.isNotEmpty) found[path] = errors;
+    }
+    return found;
+  }
+
+  /// The files known to have errors now, for the read-only tool.
+  Map<String, List<LspDiagnostic>> get currentErrors {
+    if (_disposed) return const {};
+    final known = _services().allDiagnostics;
+    return {
+      for (final entry in known.entries)
+        if (entry.value.any(
+          (diagnostic) =>
+              diagnostic.severity == LspDiagnosticSeverity.error,
+        ))
+          entry.key: [
+            for (final diagnostic in entry.value)
+              if (diagnostic.severity == LspDiagnosticSeverity.error)
+                diagnostic,
+          ],
+    };
+  }
+
+  /// Closes what was opened and shuts down the owned services, if any.
+  Future<void> dispose() async {
+    _disposed = true;
+    final services = _features;
+    _features = null;
+    _baselines.clear();
+    if (_ownsFeatures && services is LspManager) {
+      await services.shutdown();
+    }
+  }
+}

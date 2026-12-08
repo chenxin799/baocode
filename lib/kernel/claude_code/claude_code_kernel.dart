@@ -47,6 +47,7 @@ import '../queued_messages.dart';
 import 'claude_code_transport.dart';
 import 'claude_code_translator.dart';
 import 'claude_elicitation.dart';
+import 'diagnostics_hook.dart';
 import 'claude_goal.dart';
 import 'claude_numbers.dart';
 import 'claude_sdk_tools.dart';
@@ -881,7 +882,10 @@ class ClaudeCodeKernel
           // of the CLI's, each a request of its own.
           'promptSuggestions': false,
           if (sdkServers.isNotEmpty) 'sdkMcpServers': sdkServers,
-          if (_editWatch != null) 'hooks': _editHooks,
+          if (_editWatch != null || _diagnosticsHook != null)
+            'hooks': _diagnosticsHook == null
+                ? _editHooks
+                : {..._editHooks, 'Stop': _stopHooks},
         }),
       );
       if (_mode != _cliMode) {
@@ -1147,6 +1151,8 @@ class ClaudeCodeKernel
   @override
   void send(KernelTurn sent) {
     if (_sent.containsKey(sent.id)) return;
+    // A new user turn: the last one's error gate starts over.
+    _diagnosticsHook?.resetTurn();
     var turn = sent;
     if (_startsPlan) {
       _startsPlan = false;
@@ -2433,6 +2439,7 @@ class ClaudeCodeKernel
   /// a subagent's, for an [EditWatch].
   static const _beforeEdit = 'baocode-before-edit';
   static const _afterEdit = 'baocode-after-edit';
+  static const _stopGate = 'baocode-stop-gate';
   static const _editTools = 'Edit|Write|MultiEdit|NotebookEdit';
 
   static final Map<String, Object?> _editHooks = {
@@ -2456,33 +2463,87 @@ class ClaudeCodeKernel
       ],
   };
 
+  /// The stop hook, only with a diagnostics gate: holds the turn while
+  /// the turn's own new errors stand.
+  static const _stopHooks = [
+    {
+      'hookCallbackIds': [_stopGate],
+    },
+  ];
+
+  /// The incremental LSP error gate ([DiagnosticsHook]): snapshots a
+  /// file's errors ahead of each edit, reports the edit's new errors
+  /// with it, and holds the turn's end while they stand. Unset, only
+  /// [editWatch] is told, exactly as before.
+  set diagnosticsHook(DiagnosticsHook? hook) => _diagnosticsHook = hook;
+  DiagnosticsHook? _diagnosticsHook;
+
   /// How long an edit waits on the watch at most.
   static const _editWait = Duration(seconds: 10);
 
   /// One of [_editHooks] called back: the watch told of the edit, and the
   /// CLI answered once it is done with it (the edit waits on that).
   Future<void> _hookCallback(String id, Map<String, Object?> request) async {
+    final callbackId = request['callback_id'];
+    final gate = _diagnosticsHook;
+    // The turn's end: held while its own new errors stand, or let go.
+    if (callbackId == _stopGate) {
+      Map<String, Object?> answer = const {};
+      if (gate != null) {
+        final input = (request['input'] as Map?)?.cast<String, Object?>();
+        try {
+          answer = await gate
+              .stopRequested(
+                stopHookActive: input?['stop_hook_active'] == true,
+              )
+              .timeout(_editWait);
+        } on Object {
+          answer = const {};
+        }
+      }
+      _control?.respond(id, answer);
+      return;
+    }
     final input = (request['input'] as Map?)?.cast<String, Object?>();
     final tool = (input?['tool_input'] as Map?)?.cast<String, Object?>();
     final path = tool?['file_path'] ?? tool?['notebook_path'];
     final watch = _editWatch;
+    Map<String, Object?> answer = const {};
     // A plan is not a change to review.
-    if (watch != null &&
-        path is String &&
+    if (path is String &&
         path.isNotEmpty &&
         !ClaudeTranslator.isPlanPath(path)) {
-      final told = switch (request['callback_id']) {
-        _beforeEdit => watch.beforeEdit(path),
-        _afterEdit => watch.afterEdit(path),
-        _ => null,
-      };
-      try {
-        await told?.timeout(_editWait);
-      } on Object {
-        // The edit goes on all the same.
+      if (watch != null) {
+        final told = switch (callbackId) {
+          _beforeEdit => watch.beforeEdit(path),
+          _afterEdit => watch.afterEdit(path),
+          _ => null,
+        };
+        try {
+          await told?.timeout(_editWait);
+        } on Object {
+          // The edit goes on all the same.
+        }
+      }
+      if (gate != null) {
+        if (callbackId == _beforeEdit) {
+          // A snapshot: synchronous, nothing to wait on.
+          try {
+            gate.beforeEdit(path);
+          } on Object {
+            // The edit goes on all the same.
+          }
+        } else if (callbackId == _afterEdit) {
+          try {
+            answer = await gate.afterEdit(path).timeout(_editWait);
+          } on Object {
+            // The edit goes on all the same.
+            answer = const {};
+          }
+        }
       }
     }
-    _control?.respond(id, const {});
+    _control?.respond(id, answer);
   }
 
   /// What the agent says to one of the app's own MCP servers (see

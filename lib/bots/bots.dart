@@ -28,6 +28,7 @@ import 'bot_life.dart';
 import 'bot_pacer.dart';
 import 'bot_permissions.dart';
 import 'bot_prompt.dart';
+import '../workspace/ide_diagnostics_tools.dart';
 import '../workspace/session_tools.dart';
 import 'bot_tools.dart';
 import 'bot_watch.dart';
@@ -172,6 +173,7 @@ class Bots extends ChangeNotifier implements ClaudeSdkGate, SessionToolsBots {
     ClaudeSdkTools.gate = this;
     BotTools.register(this);
     SessionTools.register(workspace, bots: this);
+    IdeDiagnosticsTools.register(workspace);
     // The conversations kept from the last run listed first: else each
     // bot, finding none yet, would start another and go on in that.
     if (workspace.loading) await workspace.loaded;
@@ -197,6 +199,7 @@ class Bots extends ChangeNotifier implements ClaudeSdkGate, SessionToolsBots {
       if (identical(ClaudeSdkTools.gate, this)) ClaudeSdkTools.gate = null;
       BotTools.unregister();
       SessionTools.unregister();
+      IdeDiagnosticsTools.unregister();
       workspace.agentSetup = null;
       if (workspace.appFolderRoot == folders.root) {
         workspace.appFolderRoot = null;
