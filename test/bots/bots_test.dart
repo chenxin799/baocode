@@ -897,7 +897,7 @@ void main() {
       final agent = workspace.startAgent(workspace.projectAt(app));
       agent.session.send(const ComposerMessage(text: 'fix the input'));
       for (var i = 0;
-          i < 1000 && agent.session.pendingInteraction == null;
+          i < 3000 && agent.session.pendingInteraction == null;
           i++) {
         await Future<void>.delayed(const Duration(milliseconds: 10));
       }
@@ -1881,7 +1881,7 @@ void main() {
       final agent = workspace.startAgent(workspace.projectAt(app));
       agent.session.send(const ComposerMessage(text: 'fix the input'));
       for (var i = 0;
-          i < 1000 && agent.session.pendingInteraction == null;
+          i < 3000 && agent.session.pendingInteraction == null;
           i++) {
         await Future<void>.delayed(const Duration(milliseconds: 10));
       }

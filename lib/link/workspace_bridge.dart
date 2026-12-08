@@ -173,6 +173,11 @@ class WorkspaceBridge {
   /// The groups the phone has open, each the last of its messages sent.
   final Map<String, int> _groupsOpen = {};
 
+  /// Open groups whose batch emit is in flight, so re-entrant notifications
+  /// from [BotGroups.turnEnded] or [BotGroups.seen] never emit the same
+  /// batch twice.
+  final Set<String> _groupsSending = {};
+
   /// Task outputs the phone watches, by session and task.
   final Map<String, OutputWatch> _watches = {};
   StreamSubscription<LinkEvent>? _events;
@@ -217,6 +222,7 @@ class WorkspaceBridge {
       watch.dispose();
     }
     _watches.clear();
+    _groupsSending.clear();
   }
 
   /// A command task's output as it is now; null when there is none.
@@ -408,6 +414,7 @@ class WorkspaceBridge {
     final groups = bots?.groups;
     if (groups != null) {
       for (final MapEntry(key: id, value: sent) in [..._groupsOpen.entries]) {
+        if (_groupsSending.contains(id)) continue;
         final fresh = [
           for (final message in groups.messages(id))
             if (message.seq > sent) message,
@@ -416,15 +423,19 @@ class WorkspaceBridge {
         // The cursor only moves once the phone got what follows it: what
         // is not sent is sent again on the next change, with no gap.
         final cursor = fresh.last.seq;
-        groups.seen(id);
+        _groupsSending.add(id);
         unawaited(
           peer.emit(LinkEvents.group, {
             'group': id,
             'messages': [for (final message in fresh) message.toJson()],
           }).then((ok) {
-            if (!ok || _disposed) return;
+            _groupsSending.remove(id);
+            if (!ok || _disposed || !_groupsOpen.containsKey(id)) return;
             final have = _groupsOpen[id];
             if (have == null || cursor > have) _groupsOpen[id] = cursor;
+            groups.seen(id);
+            final latest = groups.messages(id).lastOrNull?.seq ?? 0;
+            if (latest > (_groupsOpen[id] ?? 0)) _groupsChanged();
           }),
         );
       }

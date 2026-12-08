@@ -139,15 +139,18 @@ void main() {
     expect(host.pending, isNotNull);
     // The phone compares codes: its confirm waits on the desktop.
     final confirming = peer.call(LinkMethods.confirm);
-    await host.setEnabled(false);
-    // Told pairing is over (not left hanging): either the unpaired answer
-    // or the connection going down with the endpoint.
-    await expectLater(
+    // Attach the expectation before stopping so a connection-closed error
+    // delivered during setEnabled(false) is not unhandled in the zone.
+    final rejected = expectLater(
       confirming.timeout(const Duration(seconds: 5)),
       throwsA(
         anyOf([isA<LinkRemoteException>(), isA<LinkClosedException>()]),
       ),
     );
+    await host.setEnabled(false);
+    // Told pairing is over (not left hanging): either the unpaired answer
+    // or the connection going down with the endpoint.
+    await rejected;
     expect(host.pending, isNull);
   });
 

@@ -438,15 +438,22 @@ void main() {
       'event', () async {
     // A chunk, then the connection dies with the body promised but unsent.
     upstream.handle = (request, _) async {
-      request.response.statusCode = 200;
-      request.response.contentLength = 1 << 20;
-      request.response.write(
-        'data: {"id":"c1","object":"chat.completion.chunk","created":1,'
-        '"model":"gpt-5","choices":[{"index":0,"delta":{"role":"assistant",'
-        '"content":"Reading."},"finish_reason":null}]}\n\n',
-      );
+      request.response
+        ..statusCode = 200
+        ..bufferOutput = false
+        ..contentLength = 1 << 20
+        ..write(
+          'data: {"id":"c1","object":"chat.completion.chunk","created":1,'
+          '"model":"gpt-5","choices":[{"index":0,"delta":{"role":"assistant",'
+          '"content":"Reading."},"finish_reason":null}]}\n\n',
+        );
       await request.response.flush();
-      await request.response.close();
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      try {
+        await request.response.close();
+      } on HttpException {
+        // Expected: promised 1 MiB, closed after the first chunk.
+      }
     };
     final answer = await post(
       await messages(),
@@ -476,12 +483,14 @@ void main() {
     });
     try {
       upstream.handle = (request, _) async {
-        request.response.statusCode = 200;
-        request.response.write(
-          'data: {"id":"c1","object":"chat.completion.chunk","created":1,'
-          '"model":"gpt-5","choices":[{"index":0,"delta":{"role":"assistant",'
-          '"content":"Reading."},"finish_reason":null}]}\n\n',
-        );
+        request.response
+          ..statusCode = 200
+          ..bufferOutput = false
+          ..write(
+            'data: {"id":"c1","object":"chat.completion.chunk","created":1,'
+            '"model":"gpt-5","choices":[{"index":0,"delta":{"role":"assistant",'
+            '"content":"Reading."},"finish_reason":null}]}\n\n',
+          );
         await request.response.flush();
         // Then nothing: the idle timeout fires mid-stream.
         await hang.future;

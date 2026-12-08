@@ -1217,6 +1217,7 @@ void main() {
         .where((e) => e.name == LinkEvents.state)
         .listen((e) => states.add(e.data! as Map<String, Object?>));
     addTearDown(sub.cancel);
+    bots.save(name: 'Init', identity: '', abilities: {});
     await settle();
     expect(states, hasLength(1));
 

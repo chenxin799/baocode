@@ -20,6 +20,8 @@ import 'package:baocode/models/model_providers.dart' show ModelProviders;
 import 'package:baocode/chat/widgets/tool_call_row.dart';
 import 'package:baocode/chat/chat_session.dart';
 import 'package:baocode/kernel/agent_kernel.dart';
+import 'package:baocode/kernel/antigravity/agy_runtime.dart';
+import 'package:baocode/kernel/antigravity/agy_runtime_io.dart';
 import 'package:baocode/kernel/claude_code/claude_code_kernel.dart';
 import 'package:baocode/kernel/claude_code/claude_code_transport.dart';
 import 'package:baocode/kernel/claude_code/claude_code_translator.dart';
@@ -6285,8 +6287,25 @@ void main() {
       );
 
       test(
-        'on Antigravity ACP, no quota is fetched and Claude limits are hidden',
+        'on Antigravity ACP, no Claude quota is fetched and Claude limits are hidden',
         () async {
+          final previousAgy = AgyRuntime.local;
+          final agyDir = Directory.systemTemp.createTempSync('agy-usage-test');
+          AgyRuntime.local = LocalAgyRuntime(
+            root: agyDir.path,
+            environment: () async => const {},
+            runQuota: ({
+              required executable,
+              required environment,
+              timeout = const Duration(seconds: 60),
+            }) async => throw const AgyUnavailable('missing'),
+          );
+          addTearDown(() {
+            AgyRuntime.local = previousAgy;
+            ClaudeCodeKernel.forgetAccount();
+            if (agyDir.existsSync()) agyDir.deleteSync(recursive: true);
+          });
+
           final cli = FakeCli(answers: {'get_usage': usage});
           final claudeSession = claude(cli);
           await claudeSession.kernel.refreshUsage();
@@ -6327,7 +6346,7 @@ void main() {
           expect(launches, isEmpty);
           expect(agyKernel.accountLimits, isEmpty);
           expect(transcript.stats!.limits, isEmpty);
-          expect(transcript.stats!.limitsState, LimitsState.idle);
+          expect(transcript.stats!.limitsState, LimitsState.unavailable);
 
           agyKernel.dispose();
           claudeSession.kernel.dispose();
