@@ -93,9 +93,11 @@ jobs:
             test/workspace/preference_store_test.dart \
             test/workspace_test.dart \
             test/chat/paste_store_test.dart \
+            test/link/chat_codec_test.dart \
             test/link/link_host_test.dart \
             test/link/workspace_bridge_test.dart \
             test/bots/bot_groups_test.dart \
+            test/bots/bot_life_test.dart \
             test/bots/bots_test.dart \
             test/workspace/session_tools_test.dart \
             test/claude_process_test.dart \
