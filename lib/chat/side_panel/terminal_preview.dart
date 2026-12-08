@@ -78,6 +78,10 @@ class _TerminalPreviewState extends State<TerminalPreview> {
   /// was added to it.
   String? _screen;
   Timer? _ticker;
+
+  /// Refreshes only while tickers run and motion is kept: still otherwise
+  /// ([didChangeDependencies] keeps this).
+  bool _tickAllowed = true;
   String _text = '';
   Object? _error;
   bool _reading = false;
@@ -102,6 +106,10 @@ class _TerminalPreviewState extends State<TerminalPreview> {
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    _tickAllowed =
+        TickerMode.valuesOf(context).enabled &&
+        !MediaQuery.disableAnimationsOf(context);
+    _sync();
     _print();
   }
 
@@ -164,7 +172,8 @@ class _TerminalPreviewState extends State<TerminalPreview> {
 
   void _sync() {
     _ticker?.cancel();
-    if (_running) {
+    _ticker = null;
+    if (_running && _tickAllowed) {
       _ticker = Timer.periodic(const Duration(seconds: 1), (_) {
         if (mounted) setState(() {});
         unawaited(_read());

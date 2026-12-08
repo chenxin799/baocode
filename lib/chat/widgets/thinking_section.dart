@@ -114,8 +114,12 @@ class _ThinkingSectionState extends State<ThinkingSection> {
   /// Ticks the time shown while it streams.
   Timer? _clock;
 
+  /// Ticks only while tickers run and motion is kept: still otherwise
+  /// ([didChangeDependencies] keeps this).
+  bool _clockAllowed = true;
+
   void _syncClock() {
-    final ticking = _streaming && widget.startedAt != null;
+    final ticking = _streaming && widget.startedAt != null && _clockAllowed;
     if (ticking == (_clock != null)) return;
     _clock?.cancel();
     _clock = ticking
@@ -128,6 +132,15 @@ class _ThinkingSectionState extends State<ThinkingSection> {
     super.initState();
     _syncClock();
     ChatSelectionHold.held.addListener(_heldChanged);
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _clockAllowed =
+        TickerMode.valuesOf(context).enabled &&
+        !MediaQuery.disableAnimationsOf(context);
+    _syncClock();
   }
 
   /// New lines come in while a press that selects is held: followed once

@@ -742,6 +742,27 @@ void main() {
       );
     },
   );
+
+  testWidgets('with motion turned down, the live time holds still', (
+    tester,
+  ) async {
+    await _pump(
+      tester,
+      MediaQuery(
+        data: const MediaQueryData(disableAnimations: true),
+        child: TurnFooter(
+          live: const TurnOutput(tokens: 1234, tokensPerSecond: 42),
+          since: DateTime.now().subtract(const Duration(seconds: 3)),
+        ),
+      ),
+    );
+    expect(find.text('3s'), findsOneWidget);
+    // Past the seconds it would have ticked on: still there, not on.
+    await tester.pump(const Duration(seconds: 2));
+    await tester.pump();
+    expect(find.text('3s'), findsOneWidget);
+    expect(find.text('5s'), findsNothing);
+  });
 }
 
 class _MemoryTurnStats implements TurnStats {

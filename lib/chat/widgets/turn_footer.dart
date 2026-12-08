@@ -220,9 +220,22 @@ class _LiveStats extends StatefulWidget {
 class _LiveStatsState extends State<_LiveStats> {
   Timer? _ticker;
 
+  /// Follows the seconds only while tickers run and motion is kept
+  /// ([didChangeDependencies] keeps this).
+  bool _followAllowed = true;
+
   @override
   void initState() {
     super.initState();
+    _follow();
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _followAllowed =
+        TickerMode.valuesOf(context).enabled &&
+        !MediaQuery.disableAnimationsOf(context);
     _follow();
   }
 
@@ -237,7 +250,7 @@ class _LiveStatsState extends State<_LiveStats> {
     _ticker?.cancel();
     _ticker = null;
     final since = widget.since;
-    if (since == null) return;
+    if (since == null || !_followAllowed) return;
     final past = DateTime.now().difference(since).inMilliseconds % 1000;
     _ticker = Timer(Duration(milliseconds: 1000 - past), () {
       if (!mounted) return;

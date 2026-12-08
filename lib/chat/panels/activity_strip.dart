@@ -138,6 +138,10 @@ class _ActivityStripState extends State<ActivityStrip> {
   bool _tasksExpanded = true;
   Timer? _ticker;
 
+  /// Ticks only while tickers run and motion is kept: still otherwise
+  /// ([didChangeDependencies] keeps this).
+  bool _tickAllowed = true;
+
   /// The files' tree's height as dragged; null for its own.
   double? _treeHeight;
   final _tree = GlobalKey<ChangeTreeState>();
@@ -259,6 +263,15 @@ class _ActivityStripState extends State<ActivityStrip> {
   }
 
   @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _tickAllowed =
+        TickerMode.valuesOf(context).enabled &&
+        !MediaQuery.disableAnimationsOf(context);
+    _syncTicker();
+  }
+
+  @override
   void dispose() {
     _ticker?.cancel();
     super.dispose();
@@ -266,7 +279,7 @@ class _ActivityStripState extends State<ActivityStrip> {
 
   /// Ticks once a second only while a task is running, for elapsed time.
   void _syncTicker() {
-    final running = widget.tasks.isNotEmpty;
+    final running = widget.tasks.isNotEmpty && _tickAllowed;
     if (running && _ticker == null) {
       _ticker = Timer.periodic(
         const Duration(seconds: 1),

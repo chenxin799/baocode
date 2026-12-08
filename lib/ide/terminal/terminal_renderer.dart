@@ -344,7 +344,7 @@ class TerminalRenderer {
     if (value == _isFocused) return;
     _isFocused = value;
     if (value) {
-      _cursorBlink?.resume();
+      if (_cursorBlinkAllowed) _cursorBlink?.resume();
     } else {
       _cursorBlink?.pause();
     }
@@ -353,6 +353,21 @@ class TerminalRenderer {
 
   /// Whether the viewport is on screen; blinking text stops when not.
   set viewportVisible(bool value) => _textBlink.setViewportVisible(value);
+
+  /// The cursor blinks only while tickers run and motion is kept (a
+  /// headless run and reduced motion show it still); blinking text follows
+  /// [viewportVisible].
+  bool _cursorBlinkAllowed = true;
+  set cursorBlinkAllowed(bool value) {
+    if (value == _cursorBlinkAllowed) return;
+    _cursorBlinkAllowed = value;
+    if (value) {
+      if (_isFocused) _cursorBlink?.resume();
+    } else {
+      _cursorBlink?.pause();
+    }
+    _refreshAll();
+  }
 
   TerminalSelectionRange? _selection;
   TerminalSelectionRange? get selection => _selection;
@@ -1806,7 +1821,11 @@ class TerminalRenderer {
     final blink = source.cursorBlink ?? _options.cursorBlink;
     _cursorBlink?.dispose();
     _cursorBlink = blink
-        ? TerminalCursorBlink(_requestPaint, isFocused: _isFocused)
+        ? TerminalCursorBlink(
+            _requestPaint,
+            isFocused: _isFocused,
+            blinkAllowed: _cursorBlinkAllowed,
+          )
         : null;
     if (requestPaint) _requestPaint();
   }

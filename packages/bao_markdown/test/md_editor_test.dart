@@ -1063,6 +1063,41 @@ void main() {
       scroll.dispose();
     },
   );
+
+  testWidgets('with tickers off, the caret shows still', (tester) async {
+    final controller = MarkdownController(text: 'hello');
+    await tester.pumpWidget(
+      WidgetsApp(
+        color: const Color(0xFFFFFFFF),
+        builder: (context, _) => Align(
+          alignment: Alignment.topLeft,
+          child: SizedBox(
+            width: 400,
+            height: 400,
+            child: TickerMode(
+              enabled: false,
+              child: MarkdownEditor(
+                controller: controller,
+                style: _style,
+                padding: const EdgeInsets.all(10),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    final state = tester.state<MarkdownEditorState>(
+      find.byType(MarkdownEditor),
+    );
+    state.requestFocus();
+    await tester.pump();
+    expect(state.caretShowing, isTrue);
+    // Past the blink's delay and halves: still on, no timer behind it.
+    await tester.pump(const Duration(milliseconds: 500));
+    await tester.pump(const Duration(milliseconds: 530 * 3));
+    await tester.pump();
+    expect(state.caretShowing, isTrue);
+  });
 }
 
 /// Images as tall as [height] says.

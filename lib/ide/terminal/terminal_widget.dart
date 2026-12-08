@@ -426,7 +426,14 @@ class _TerminalWidgetState extends State<TerminalWidget>
   void didChangeDependencies() {
     super.didChangeDependencies();
     _renderer.devicePixelRatio = _devicePixelRatio;
-    _renderer.viewportVisible = TickerMode.valuesOf(context).enabled;
+    // Still while tickers are off (a headless run) or motion is turned
+    // down: the cursor and blinking text show without blinking.
+    final animationsAllowed =
+        TickerMode.valuesOf(context).enabled &&
+        !MediaQuery.disableAnimationsOf(context);
+    _renderer
+      ..viewportVisible = animationsAllowed
+      ..cursorBlinkAllowed = animationsAllowed;
   }
 
   @override
