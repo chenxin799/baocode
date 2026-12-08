@@ -600,20 +600,19 @@ class LinkPeer {
       case {'ev': final String name}:
         _event(name, message['p']);
       case {'id': final int id, 'm': final String method}:
-        unawaited(
-          _answer(method, message['p']).then((answer) {
-            if (isClosed) return false;
-            return _write(_control, {
-              'id': id,
-              // Pieces go on a stream of their own, not this one.
-              ...answer['r'] is LinkPieces
-                  ? const {
-                      'e': {'c': 'failed', 'm': 'Pieces on the control stream'},
-                    }
-                  : answer,
-            });
-          }),
-        );
+        unawaited(() async {
+          final answer = await _answer(method, message['p']);
+          if (isClosed) return;
+          await _write(_control, {
+            'id': id,
+            // Pieces go on a stream of their own, not this one.
+            ...answer['r'] is LinkPieces
+                ? const {
+                    'e': {'c': 'failed', 'm': 'Pieces on the control stream'},
+                  }
+                : answer,
+          });
+        }());
       case {
         'id': final int id,
         'e': {'c': final String code, 'm': final String text},
