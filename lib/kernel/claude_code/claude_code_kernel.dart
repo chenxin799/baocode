@@ -974,7 +974,10 @@ class ClaudeCodeKernel
     _control?.failAll('Claude Code stopped');
     _control = null;
     if (_transport case final transport?) {
-      // A process that will not end is not waited on for ever.
+      // The transport kept while it ends: close() asks the process to
+      // go and escalates a lingering one to SIGKILL, so no orphan
+      // `claude` and MCP servers stay behind on a model switch or
+      // restart. Not waited on forever either, so the UI never hangs.
       _stopped = transport.exited.timeout(
         const Duration(seconds: 5),
         onTimeout: () {},

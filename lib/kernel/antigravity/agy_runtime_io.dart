@@ -580,12 +580,43 @@ class LocalAgyRuntime implements AgyRuntime, AgyCredentialSync {
   @override
   Future<void> stopAll() async {
     _spareEnds?.cancel();
+    final spare = _spare;
     _spare = null;
-    for (final process in [..._live]) {
-      process.kill();
+    if (spare != null && !spare.ended) {
+      // The warmed-up spare: ended through its transport (which
+      // escalates to SIGKILL itself), not dropped, so no booted
+      // `agy acp` is left behind.
+      spare.close();
+      try {
+        await spare.exited.timeout(const Duration(seconds: 5));
+      } on TimeoutException {
+        // Its close already escalated; done waiting.
+      }
     }
+    final live = [..._live];
     _live.clear();
+    await Future.wait([for (final process in live) _end(process)]);
     await registry.flush();
+  }
+
+  /// Ends [process]: asked politely, then SIGKILL where it lingers, so
+  /// no 210MB+ `agy acp` orphan survives the app quitting.
+  static Future<void> _end(Process process) async {
+    try {
+      if (!process.kill()) return;
+    } on Object {
+      // Gone under us.
+      return;
+    }
+    try {
+      await process.exitCode.timeout(const Duration(seconds: 5));
+    } on TimeoutException {
+      try {
+        process.kill(ProcessSignal.sigkill);
+      } on Object {
+        // Gone under us.
+      }
+    }
   }
 }
 

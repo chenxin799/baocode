@@ -118,7 +118,7 @@ class FileIndex {
         workingDirectory: root,
         environment: executable == ripgrep ? _ripgrepEnvironment : environment,
       );
-      unawaited(cancel?.whenCancelled.then((_) => process.kill()));
+      unawaited(cancel?.whenCancelled.then((_) => _kill(process)));
       final stdout = process.stdout.transform(utf8.decoder).join();
       unawaited(process.stderr.drain<void>());
       final code = await process.exitCode;
@@ -134,6 +134,26 @@ class FileIndex {
       ];
     } on ProcessException {
       return null;
+    }
+  }
+
+  /// Ends [process] for a cancelled search: asked politely, then SIGKILL
+  /// where it lingers, so no `rg` is left behind.
+  static Future<void> _kill(Process process) async {
+    try {
+      if (!process.kill()) return;
+    } on Object {
+      // Gone under us.
+      return;
+    }
+    try {
+      await process.exitCode.timeout(const Duration(seconds: 3));
+    } on TimeoutException {
+      try {
+        process.kill(ProcessSignal.sigkill);
+      } on Object {
+        // Gone under us.
+      }
     }
   }
 

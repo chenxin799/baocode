@@ -102,6 +102,27 @@ void main() {
     ]);
   });
 
+  test('close escalates a process that ignores SIGTERM to SIGKILL',
+      () async {
+    final grace = ProcessTransport.killGrace;
+    ProcessTransport.killGrace = const Duration(milliseconds: 200);
+    try {
+      // A shell that ignores SIGTERM and keeps its stdin open.
+      final process = await Process.start(
+        'sh',
+        ['-c', 'trap "" TERM; sleep 30'],
+      );
+      final transport = ProcessTransport.forProcess(process);
+      transport.close();
+      await transport.exited.timeout(const Duration(seconds: 10));
+      expect(await process.exitCode, isNot(0));
+      // Closing again sends nothing more.
+      transport.close();
+    } finally {
+      ProcessTransport.killGrace = grace;
+    }
+  });
+
   test('a missing or unreadable file reaps nothing', () async {
     final signalled = <int>[];
     ClaudeProcessRegistry registry(File file) => ClaudeProcessRegistry(
