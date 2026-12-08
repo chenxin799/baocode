@@ -1,0 +1,130 @@
+name: Custom Linux x64 Build
+
+on:
+  push:
+    branches: [custom-linux]
+    paths-ignore:
+      - '**.md'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: custom-linux-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  FLUTTER_VERSION: 3.47.5
+
+jobs:
+  build-linux-x64:
+    name: Build BaoCode Linux x64
+    runs-on: ubuntu-22.04
+    container:
+      image: ubuntu:20.04
+      options: --dns 8.8.8.8 --dns 1.1.1.1
+    steps:
+      - name: Install build dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sed -i 's#http://\(archive\|security\)\.ubuntu\.com#http://azure.archive.ubuntu.com#' \
+            /etc/apt/sources.list
+          for attempt in 1 2 3 4 5; do
+            apt-get -o Acquire::Retries=5 update 2>&1 | tee "$RUNNER_TEMP/apt.log" || true
+            grep -q '^[WE]: Failed to fetch' "$RUNNER_TEMP/apt.log" || break
+            [ "$attempt" = 5 ] && exit 1
+            sleep 15
+          done
+          apt-get -o Acquire::Retries=5 install -y build-essential ca-certificates curl git jq unzip \
+            xz-utils zip file clang cmake ninja-build pkg-config libgtk-3-dev \
+            libx11-dev libxext-dev libxdamage-dev libxfixes-dev libxtst-dev libxrandr-dev \
+            liblzma-dev python3 procps xvfb xauth dbus-x11 zstd
+          git config --global --add safe.directory '*'
+
+      - uses: actions/checkout@v5
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+
+      - id: iroh
+        uses: ./.github/actions/bao-iroh-prebuilt
+
+      - if: steps.iroh.outputs.hit != 'true'
+        uses: ./.github/actions/setup-rust
+
+      - name: Build bao_iroh prebuilt
+        if: steps.iroh.outputs.hit != 'true'
+        shell: bash
+        working-directory: packages/bao_iroh/rust
+        run: |
+          cargo build --release --locked --package bao_iroh --target x86_64-unknown-linux-gnu \
+            --target-dir "$RUNNER_TEMP/target"
+          mkdir -p ../build/prebuilt/x86_64-unknown-linux-gnu
+          cp "$RUNNER_TEMP/target/x86_64-unknown-linux-gnu/release/libbao_iroh.so" \
+            ../build/prebuilt/x86_64-unknown-linux-gnu/
+
+      - if: steps.iroh.outputs.hit != 'true'
+        uses: ./.github/actions/bao-iroh-prebuilt
+        with:
+          save: true
+
+      - name: Build Linux release
+        run: |
+          mkdir -p build/symbols
+          flutter build linux --release \
+            "--extra-gen-snapshot-options=--save-debugging-info=$PWD/build/symbols/app.linux-x64.symbols"
+
+      - name: Package deb and tarball
+        run: |
+          sh tool/package_linux_deb.sh
+          dpkg-deb --info build/installers/BaoCode-*.deb
+          dpkg-deb --contents build/installers/BaoCode-*.deb | grep -q 'lib/libbao_iroh.so$'
+          need=$(dpkg-deb --field build/installers/BaoCode-*.deb Depends \
+            | sed -n 's/.*libc6 (>= \([0-9.]*\)).*/\1/p')
+          have=$(ldd --version | head -1 | grep -o '[0-9.]*$')
+          echo "glibc needed: $need, container glibc: $have"
+          if [ -z "$need" ] || [ "$(printf '%s\n' "$need" "$have" | sort -V | tail -1)" != "$have" ]; then
+            echo "::error::The package needs glibc $need, newer than container $have"
+            exit 1
+          fi
+
+      - name: Smoke test launch
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get install -y ./build/installers/BaoCode-*.deb
+          log="$RUNNER_TEMP/launch.log"
+          export XDG_RUNTIME_DIR="$RUNNER_TEMP/runtime"
+          mkdir -m 700 "$XDG_RUNTIME_DIR"
+          mkdir "$RUNNER_TEMP/launch-data"
+          BAOCODE_DATA_DIR="$RUNNER_TEMP/launch-data" \
+            dbus-run-session -- xvfb-run -a /opt/baocode/baocode > "$log" 2>&1 &
+          sleep 12
+          if ! pgrep -x baocode > /dev/null; then
+            cat "$log"
+            echo "::error::BaoCode exited within 12 seconds of launch"
+            exit 1
+          fi
+          echo "BaoCode launch smoke test passed"
+          pkill -x baocode || true
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: baocode-linux-x64
+          retention-days: 14
+          if-no-files-found: error
+          path: |
+            build/installers/BaoCode-*.deb
+            build/installers/BaoCode-*.tar.gz
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: baocode-linux-x64-symbols
+          retention-days: 14
+          if-no-files-found: error
+          path: build/symbols/app.linux-x64.symbols
