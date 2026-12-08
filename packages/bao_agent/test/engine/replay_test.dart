@@ -180,7 +180,10 @@ void main() {
     });
     // Straight from the model: one throw, then the answer.
     final model = FakeModel.fromJsonl(jsonl);
-    await expectLater(model.stream(request), throwsA(isA<ApiError>()));
+    await expectLater(
+      model.stream(request).toList(),
+      throwsA(isA<ApiError>()),
+    );
     final text = await model
         .stream(request)
         .where((e) => e['type'] == 'content_block_delta')
