@@ -16,13 +16,41 @@ abstract final class CoreRipgrep {
   /// The build last asked, and whether it is ripgrep with `ARGV0=rg`.
   static (String, bool)? _asked;
 
+  /// When a missing CLI was last seen, so every session start does not
+  /// log `No ripgrep for the core` to journald again.
+  static DateTime? _missingAt;
+
+  /// Whether the missing CLI was already reported since [_missingAt].
+  static bool _missingLogged = false;
+
+  /// How long a missing CLI is believed before looking again: a CLI
+  /// installed since is picked up, without logging on every start.
+  /// Shortened by tests.
+  @visibleForTesting
+  static Duration missingRetryAfter = const Duration(minutes: 10);
+
+  /// Forgets what [addTo] remembered, for tests.
+  @visibleForTesting
+  static void resetForTest() {
+    _asked = null;
+    _missingAt = null;
+    _missingLogged = false;
+  }
+
   /// [environment] with `rg` on its `PATH` and Claude Code's build named
   /// for the core's own searches ([FileIndex.multicallVariable]), where it
   /// has no `rg` and that build gives one; else as it is.
   static Future<void> addTo(Map<String, String> environment) async {
     if (FileIndex(environment).which('rg', scripts: false) != null) return;
+    if (_missingAt case final at?
+        when DateTime.now().difference(at) < missingRetryAfter) {
+      // Still missing, as last time: no locate, no log line.
+      return;
+    }
     try {
       final cli = await LocalClaude.locate(install: false);
+      _missingAt = null;
+      _missingLogged = false;
       final executable = cli.executable;
       if (!await _isRipgrep(executable)) return;
       final bin = await writeShims(
@@ -41,8 +69,13 @@ abstract final class CoreRipgrep {
           ? bin
           : '$bin${Platform.isWindows ? ';' : ':'}$path';
     } on Object catch (error) {
-      // Searched without, as before.
-      debugPrint('No ripgrep for the core: $error');
+      // Searched without, as before: remembered, and said once, so the
+      // next starts do not locate and log it all over again.
+      _missingAt = DateTime.now();
+      if (!_missingLogged) {
+        _missingLogged = true;
+        debugPrint('No ripgrep for the core: $error');
+      }
     }
   }
 

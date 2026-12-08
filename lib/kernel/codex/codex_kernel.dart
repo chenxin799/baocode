@@ -24,7 +24,11 @@ class CodexKernel
         RewindsConversation,
         AcceptsImages {
   CodexKernel(this.descriptor, this._transport) {
-    _subscription = _transport.messages.listen(_receive);
+    _subscription = _transport.messages.listen(
+      _receive,
+      onError: _transportError,
+      onDone: _transportDone,
+    );
   }
 
   @override
@@ -142,6 +146,12 @@ class CodexKernel
 
   // --- Commands -------------------------------------------------------------
 
+  /// How long a request waits for the server's answer before it fails:
+  /// a request never answered does not hang the turn forever.
+  /// Shortened by tests.
+  @visibleForTesting
+  static Duration requestTimeout = const Duration(seconds: 60);
+
   Future<Map<String, Object?>> _request(
     String method,
     Map<String, Object?> params,
@@ -149,9 +159,35 @@ class CodexKernel
     final id = ++_requests;
     final response = Completer<Map<String, Object?>>();
     _responses[id] = response;
-    _transport.write({'id': id, 'method': method, 'params': params});
-    return response.future;
+    try {
+      _transport.write({'id': id, 'method': method, 'params': params});
+    } on Object catch (error) {
+      _responses.remove(id);
+      return Future.error(error);
+    }
+    return response.future.timeout(
+      requestTimeout,
+      onTimeout: () {
+        _responses.remove(id);
+        throw TimeoutException('Codex did not answer $method in time');
+      },
+    );
   }
+
+  /// Fails every request still waiting: the transport is gone, so no
+  /// turn spins on an answer that never comes.
+  void _failAll(Object error) {
+    if (_responses.isEmpty) return;
+    final pending = [..._responses.values];
+    _responses.clear();
+    for (final response in pending) {
+      if (!response.isCompleted) response.completeError(error);
+    }
+  }
+
+  void _transportError(Object error) => _failAll(error);
+
+  void _transportDone() => _failAll(StateError('Codex stopped'));
 
   @override
   void send(KernelTurn turn) {
@@ -174,37 +210,50 @@ class CodexKernel
   }
 
   Future<void> _start(KernelTurn turn) async {
-    if (!_initialized) {
-      _initialized = true;
-      await _request('initialize', {
-        'clientInfo': {'name': 'baocode', 'version': '1.0.0'},
+    try {
+      if (!_initialized) {
+        _initialized = true;
+        await _request('initialize', {
+          'clientInfo': {'name': 'baocode', 'version': '1.0.0'},
+        });
+      }
+      if (_threadId == null) {
+        final started = await _request('thread/start', {
+          'model': model.selected,
+        });
+        _threadId = (started['thread'] as Map)['id'] as String;
+      }
+      final readOnly = mode.selected == 'ask';
+      final started = await _request('turn/start', {
+        'threadId': _threadId,
+        'input': [
+          {'type': 'text', 'text': turn.text},
+          for (final note in turn.notes) {'type': 'text', 'text': note},
+        ],
+        'model': model.selected,
+        'approvalPolicy': readOnly ? 'never' : 'on-request',
+        'sandboxPolicy': {'type': readOnly ? 'readOnly' : 'workspaceWrite'},
       });
+      _serverTurn ??= (started['turn'] as Map)['id'] as String;
+      // Stopped before the server knew the turn: stop it there too.
+      if (_turn != turn.id) _interrupt();
+    } on Object {
+      // The transport went away, or never answered: end the turn
+      // interrupted rather than spinning on it forever. Already
+      // ended (by dispose, say) when it is no longer ours.
+      if (_turn == turn.id) _endTurn(turn.id, interrupted: true);
     }
-    if (_threadId == null) {
-      final started = await _request('thread/start', {'model': model.selected});
-      _threadId = (started['thread'] as Map)['id'] as String;
-    }
-    final readOnly = mode.selected == 'ask';
-    final started = await _request('turn/start', {
-      'threadId': _threadId,
-      'input': [
-        {'type': 'text', 'text': turn.text},
-        for (final note in turn.notes) {'type': 'text', 'text': note},
-      ],
-      'model': model.selected,
-      'approvalPolicy': readOnly ? 'never' : 'on-request',
-      'sandboxPolicy': {'type': readOnly ? 'readOnly' : 'workspaceWrite'},
-    });
-    _serverTurn ??= (started['turn'] as Map)['id'] as String;
-    // Stopped before the server knew the turn: stop it there too.
-    if (_turn != turn.id) _interrupt();
   }
 
   void _interrupt() {
     final serverTurn = _serverTurn;
     if (serverTurn == null || _threadId == null) return;
+    // The server may already be gone: nothing to interrupt then.
     unawaited(
-      _request('turn/interrupt', {'threadId': _threadId, 'turnId': serverTurn}),
+      _request('turn/interrupt', {
+        'threadId': _threadId,
+        'turnId': serverTurn,
+      }).then<void>((_) {}, onError: (_) {}),
     );
   }
 
@@ -228,8 +277,10 @@ class CodexKernel
   @override
   void cancel() {
     final turn = _turn;
-    if (turn == null) return;
+    // The server's turn is stopped even where there is no local one
+    // anymore (or never was one): it would otherwise run on unseen.
     _interrupt();
+    if (turn == null) return;
     _endTurn(turn, interrupted: true);
   }
 
@@ -241,8 +292,12 @@ class CodexKernel
     String? lastSeen,
   }) async {
     if (_threadId case final threadId? when turns > 0) {
+      // The server may already be gone: nothing rolled back then.
       unawaited(
-        _request('thread/rollback', {'threadId': threadId, 'numTurns': turns}),
+        _request('thread/rollback', {
+          'threadId': threadId,
+          'numTurns': turns,
+        }).then<void>((_) {}, onError: (_) {}),
       );
     }
     emit(Rewound(nextSeq, itemId: itemId, index: index));
@@ -251,8 +306,13 @@ class CodexKernel
 
   @override
   void dispose() {
-    unawaited(_subscription.cancel());
+    _failAll(StateError('Codex disposed'));
+    final turn = _turn;
     _transport.close();
+    unawaited(_subscription.cancel());
+    // The turn ends here, synchronously: its failed requests only
+    // reach [_start] later, when the events are already closed.
+    if (turn != null) _endTurn(turn, interrupted: true);
     closeEvents();
   }
 

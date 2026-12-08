@@ -9109,6 +9109,55 @@ exec /usr/bin/env "\$@"
       expect(kernel, isNot(isA<RevertsChanges>()));
       expect(kernel, isA<SelectsMode>());
     });
+
+    test('a turn ends interrupted when the transport goes away', () async {
+      server.silent = true;
+      kernel.send(const KernelTurn(id: 't1', text: 'hi'));
+      await pumpEventQueue();
+      server.close();
+      await pumpEventQueue();
+      final ended = events.last;
+      expect(ended, isA<TurnEnded>());
+      expect((ended as TurnEnded).interrupted, isTrue);
+    });
+
+    test('a request the server never answers fails instead of hanging',
+        () async {
+      final timeout = CodexKernel.requestTimeout;
+      CodexKernel.requestTimeout = const Duration(milliseconds: 50);
+      try {
+        server.silent = true;
+        kernel.send(const KernelTurn(id: 't1', text: 'hi'));
+        await Future<void>.delayed(const Duration(milliseconds: 300));
+        await pumpEventQueue();
+        final ended = events.last;
+        expect(ended, isA<TurnEnded>());
+        expect((ended as TurnEnded).interrupted, isTrue);
+      } finally {
+        CodexKernel.requestTimeout = timeout;
+      }
+    });
+
+    test('cancel with no local turn still stops the server turn', () async {
+      kernel.send(const KernelTurn(id: 't1', text: 'hi'));
+      await pumpEventQueue();
+      kernel.cancel();
+      kernel.cancel();
+      await pumpEventQueue();
+      expect(
+        server.written.where((m) => m['method'] == 'turn/interrupt'),
+        hasLength(2),
+      );
+      expect(events.last, isA<TurnEnded>());
+    });
+
+    test('dispose ends a turn waiting on the server', () async {
+      server.silent = true;
+      kernel.send(const KernelTurn(id: 't1', text: 'hi'));
+      await pumpEventQueue();
+      kernel.dispose();
+      expect(events.last, isA<TurnEnded>());
+    });
   });
 }
 
@@ -9118,6 +9167,9 @@ class _FakeServer implements CodexTransport {
       StreamController.broadcast(sync: true);
   final List<Map<String, Object?>> written = [];
 
+  /// When set, requests are recorded but never answered.
+  bool silent = false;
+
   @override
   Stream<Map<String, Object?>> get messages => _out.stream;
 
@@ -9126,6 +9178,7 @@ class _FakeServer implements CodexTransport {
   @override
   void write(Map<String, Object?> message) {
     written.add(message);
+    if (silent) return;
     final result = switch (message['method']) {
       'thread/start' => {
         'thread': {'id': 'th'},

@@ -50,6 +50,16 @@ class ProcessTransport implements ClaudeCodeTransport {
   factory ProcessTransport.forProcess(Process process) =>
       ProcessTransport._(process);
 
+  /// How long [close] waits after SIGTERM before sending SIGKILL, so a
+  /// CLI that ignores the polite stop (or whose MCP servers hold it) is
+  /// not left behind on a model switch or restart. Shortened by tests.
+  @visibleForTesting
+  static Duration killGrace = const Duration(seconds: 3);
+
+  /// Whether [close] was called: the polite stop is sent once, and the
+  /// SIGKILL escalation scheduled once, however often it is called.
+  bool _closing = false;
+
   /// Where the running processes are kept track of across runs.
   @visibleForTesting
   static ClaudeProcessRegistry registry = ClaudeProcessRegistry(
@@ -81,7 +91,11 @@ class ProcessTransport implements ClaudeCodeTransport {
     try {
       await _process.exitCode.timeout(timeout);
     } on TimeoutException {
-      _process.kill(ProcessSignal.sigkill);
+      try {
+        _process.kill(ProcessSignal.sigkill);
+      } on Object {
+        // Gone under us, or a stand-in that cannot be signalled.
+      }
     }
   }
 
@@ -263,12 +277,40 @@ class ProcessTransport implements ClaudeCodeTransport {
 
   @override
   void close() {
-    if (_exitCode != null) return;
+    if (_exitCode != null || _closing) return;
+    _closing = true;
     unawaited(_process.stdin.close().catchError((_) {}));
     if (Platform.isWindows) {
       unawaited(_endTree());
     } else {
-      _process.kill();
+      try {
+        _process.kill();
+      } on Object {
+        // Gone under us, or a stand-in that cannot be signalled.
+        return;
+      }
+      // A CLI that ignores SIGTERM is not left behind with its MCP
+      // servers: SIGKILL once [killGrace] passes without it going.
+      // [_teardown] only waits on [exited], so the upgrade happens
+      // here rather than with its caller.
+      unawaited(_escalate());
+    }
+  }
+
+  /// Sends SIGKILL where SIGTERM did not end the process within
+  /// [killGrace]: model switches and restarts leave no orphan behind.
+  Future<void> _escalate() async {
+    try {
+      await _process.exitCode.timeout(killGrace);
+    } on TimeoutException {
+      if (_exitCode != null) return;
+      try {
+        _process.kill(ProcessSignal.sigkill);
+      } on Object {
+        // Gone under us, or a stand-in that cannot be signalled.
+      }
+    } on Object {
+      // Its exit failed: nothing to wait on.
     }
   }
 
