@@ -551,7 +551,7 @@ class BotGroups extends ChangeNotifier {
     return [
       for (final member in found.members)
         if (bots.byId(member) case final bot?)
-          if (_answering.containsKey((member, group))
+          if (_answering.containsKey((member, group)))
             if (bots.threadOf(bot) case final thread?)
               if (thread.isOpen && thread.session.isStreaming) member,
     ];

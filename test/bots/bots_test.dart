@@ -908,7 +908,10 @@ void main() {
         'chat': BotTools.idOf(agent),
       });
       expect(result['isError'], isNot(isTrue));
-      expect(text(result), contains('waits on the user'));
+      expect(
+        ((result['content'] as List).single as Map)['text'],
+        contains('waits on the user'),
+      );
       // No nudge sent into its question.
       expect(agent.session.itemCount, count);
     });
