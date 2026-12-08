@@ -13,6 +13,7 @@ class FakeGateLanguages extends ChangeNotifier
   List<LspDiagnostic>? Function(String path)? onSync;
   final diagnostics = <String, List<LspDiagnostic>>{};
   final versions = <String, int>{};
+  final closedPaths = <String>[];
 
   void publish(String path, List<LspDiagnostic> list) {
     diagnostics[path] = list;
@@ -47,7 +48,11 @@ class FakeGateLanguages extends ChangeNotifier
   void saveDocument(String path, String text) {}
 
   @override
-  void closeDocument(String path) {}
+  void closeDocument(String path) {
+    closedPaths.add(path);
+    diagnostics.remove(path);
+    versions.remove(path);
+  }
 
   @override
   Future<void> shutdown() async {}

@@ -10,6 +10,7 @@
 import '../../ide/lsp/diagnostics_gate.dart';
 import '../../ide/lsp/lsp_protocol.dart';
 import '../agent_kernel.dart';
+import 'project_verify.dart';
 
 /// One turn's error gate for [ClaudeCodeKernel]: [beforeEdit] snapshots
 /// a file's errors ahead of an edit, [afterEdit] reports the edit's new
@@ -22,10 +23,14 @@ import '../agent_kernel.dart';
 /// a stop goes through, or when the next user turn begins.
 class DiagnosticsHook implements TurnDiagnosticsHook {
   DiagnosticsHook({
-    required this._gateOf,
+    required LspDiagnosticsGate Function(String cwd) gateOf,
     required this.cwd,
     this.maxStopBlocks = 1,
-  });
+    ProjectVerifyFileReader? readVerify,
+    ProjectVerifyRunner? runVerify,
+  }) : _gateOf = gateOf,
+       _readVerify = readVerify ?? defaultVerifyFileReader,
+       _runVerify = runVerify ?? defaultVerifyRunner;
 
   /// The project root the agent works in.
   final String cwd;
@@ -36,6 +41,12 @@ class DiagnosticsHook implements TurnDiagnosticsHook {
 
   final LspDiagnosticsGate Function(String cwd) _gateOf;
   LspDiagnosticsGate? _gate;
+
+  /// Reads `.baocode/verify.json` (injected in tests).
+  final ProjectVerifyFileReader _readVerify;
+
+  /// Runs the verify command (injected in tests).
+  final ProjectVerifyRunner _runVerify;
 
   /// The gate, made on the first edit (nothing runs before that).
   LspDiagnosticsGate get gate => _gate ??= _gateOf(cwd);
@@ -99,11 +110,12 @@ class DiagnosticsHook implements TurnDiagnosticsHook {
         for (final path in _touched)
           if (gate.hasBaseline(path)) path,
       ];
-      if (baselined.isEmpty) {
-        _reset();
-        return const {};
-      }
-      remaining = await gate.checkFiles(baselined);
+      // Without baselines there is nothing the language servers can
+      // attribute to this turn; the project check below still sees the
+      // touched files.
+      remaining = baselined.isEmpty
+          ? const <String, List<LspDiagnostic>>{}
+          : await gate.checkFiles(baselined);
     } on Object {
       _reset();
       return const {};
@@ -111,14 +123,37 @@ class DiagnosticsHook implements TurnDiagnosticsHook {
     _pending
       ..clear()
       ..addAll(remaining);
-    if (_pending.isEmpty) {
+    if (_pending.isNotEmpty) {
+      _blocks += 1;
+      return {
+        'decision': 'block',
+        'reason': _formatBlock(),
+      };
+    }
+    // The language servers are quiet: run the project's own check
+    // (`.baocode/verify.json`) where one is configured and this turn
+    // touched files. A failing check blocks like new errors do; a
+    // missing, broken, or unstartable one lets the turn through.
+    final ProjectVerifyOutcome? verify;
+    try {
+      verify = await runProjectVerify(
+        cwd: cwd,
+        hasEdits: _touched.isNotEmpty,
+        readFile: _readVerify,
+        runCommand: _runVerify,
+      );
+    } on Object {
+      _reset();
+      return const {};
+    }
+    if (verify == null || !verify.failed) {
       _reset();
       return const {};
     }
     _blocks += 1;
     return {
       'decision': 'block',
-      'reason': _formatBlock(),
+      'reason': _formatVerifyBlock(verify),
     };
   }
 
@@ -145,4 +180,14 @@ class DiagnosticsHook implements TurnDiagnosticsHook {
     for (final entry in _pending.entries)
       formatNewErrors(entry.key, entry.value),
   ].join('\n');
+
+  String _formatVerifyBlock(ProjectVerifyOutcome verify) {
+    final head = verify.timedOut
+        ? 'Project verification timed out after repair: '
+            'fix the failure below before finishing.'
+        : 'Project verification failed (exit ${verify.exitCode}): '
+            'fix the failure below before finishing.';
+    if (verify.output.trim().isEmpty) return head;
+    return '$head\n${truncateVerifyOutput(verify.output)}';
+  }
 }
