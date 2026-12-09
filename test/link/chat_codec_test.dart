@@ -771,7 +771,11 @@ void main() {
       // Plain words stream as they are.
       expect(streamed('晚上好'), '晚上好');
       expect(streamed('x < 5'), 'x < 5');
-      expect(streamed('在呢<'), '在呢<');
+      // A lone `<` is plain text: sanitizeBotReply leaves it alone (a
+      // trailing `<` through AssistantTextItem is ReplySuggestions'
+      // streaming prefix handling, before encode is reached).
+      expect(ChatCodec.sanitizeBotReply('在呢<'), '在呢<');
+      expect(streamed('在呢<5'), '在呢<5');
       // A half-written tag never goes bare; its next chunk completes it.
       expect(streamed('在呢<bot_s'), '在呢');
       expect(streamed('在呢</bot_'), '在呢');
