@@ -406,7 +406,7 @@ abstract final class ChatCodec {
   static final _escapedBotTags = RegExp(
     '&lt;\\s*(/?)\\s*(${_botTagNames.join('|')})'
     '(?:\\s+[\\w-]+\\s*=\\s*(?:"[^"]*"|\'[^\']*\'|[^\\s&>]+))*'
-    '\\s*(/)?(?:&gt;|&|$)',
+    '\\s*(/)?(?:&gt;|&|\$)',
     caseSensitive: false,
   );
 
@@ -416,7 +416,7 @@ abstract final class ChatCodec {
   /// or `<5` is ordinary text and is left alone. Held back from a frame,
   /// then sent whole with the next chunk.
   static final _botTagPrefix = RegExp(
-    '(?:<|&lt;)\\s*/?\\s*(?:bot|bao)[\\w-]*$',
+    '(?:<|&lt;)\\s*/?\\s*(?:bot|bao)[\\w-]*\$',
     caseSensitive: false,
   );
 
@@ -505,15 +505,15 @@ abstract final class ChatCodec {
     int from,
     String name,
   ) {
-    final close = RegExp('</\\s*$name\\s*>', caseSensitive: false).firstMatch(
-      text,
-      from,
-    );
+    final close = RegExp(
+      '</\\s*$name\\s*>',
+      caseSensitive: false,
+    ).allMatches(text, from).firstOrNull;
     if (close == null) return null;
     final other = RegExp(
       '</\\s*(?:${_botTagNames.join('|')})\\s*>',
       caseSensitive: false,
-    ).firstMatch(text, from);
+    ).allMatches(text, from).firstOrNull;
     if (other != null && other.start < close.start) return null;
     return (start: close.start, end: close.end);
   }
@@ -546,7 +546,7 @@ abstract final class ChatCodec {
   /// as its bare number. Others (hyphenated names, say) are dropped.
   static String _normalizeAttributes(String shell) => [
     for (final match in _botAttributes.allMatches(shell))
-      if (_normalizeAttribute(match[0]!) case final attribute?) attribute,
+      ?_normalizeAttribute(match[0]!),
   ].join(' ');
 
   static String? _normalizeAttribute(String attribute) {
