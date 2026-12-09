@@ -578,6 +578,138 @@ void main() {
       expect(bots.chattedAt(bot)!.isBefore(before), isFalse);
     });
 
+    test('a wake moves its chat; a group\'s note and silence do not',
+        () async {
+      late FakeCli cli;
+      late final KernelDescriptor fake;
+      fake = KernelDescriptor(
+        id: 'claude-code',
+        label: 'Claude Code',
+        icon: Icons.auto_awesome_rounded,
+        description: '',
+        create: (context) => ClaudeCodeKernel(
+          fake,
+          context,
+          start: (_) async => cli = FakeCli(),
+        ),
+      );
+      final local = Workspace(
+        kernels: [fake],
+        projects: [Project('app', app)],
+      );
+      addTearDown(local.dispose);
+      final woken = Bots(
+        workspace: local,
+        folders: MemoryBotFolders(),
+        store: MemoryPreferenceStore(),
+        chinese: true,
+        clock: () => now,
+        computer: () async => 'Leo 的 MacBook',
+      );
+      addTearDown(woken.dispose);
+      await woken.start();
+      final bot = woken.bots.single;
+      final session = woken.threadFor(bot).session;
+      woken.seen(bot);
+
+      Future<void> until(bool Function() done) async {
+        for (var i = 0; i < 300 && !done(); i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 10));
+        }
+        await pumpEventQueue();
+      }
+
+      Future<void> stream(Map<String, Object?> event) async {
+        cli.push({'type': 'stream_event', 'event': event});
+        await pumpEventQueue();
+      }
+
+      // A round in which it says nothing but the placeholder for it.
+      Future<void> quiet(String id) async {
+        await stream({
+          'type': 'message_start',
+          'message': {
+            'id': id,
+            'usage': {'input_tokens': 1},
+          },
+        });
+        await stream({
+          'type': 'content_block_start',
+          'index': 0,
+          'content_block': {'type': 'text', 'text': ''},
+        });
+        await stream({
+          'type': 'content_block_delta',
+          'index': 0,
+          'delta': {'type': 'text_delta', 'text': '(silent)'},
+        });
+        await stream({'type': 'content_block_stop', 'index': 0});
+        await stream({
+          'type': 'message_delta',
+          'delta': {'stop_reason': 'end_turn'},
+          'usage': {'output_tokens': 2},
+        });
+        await stream({'type': 'message_stop'});
+        cli.push({'type': 'result', 'subtype': 'success'});
+        await until(() => !session.isStreaming);
+      }
+
+      Future<void> wake() async {
+        woken.later(bot, const Duration(minutes: 1), 'Ask how it went');
+        now = now.add(const Duration(minutes: 2));
+        woken.deliver();
+        await until(() => session.isStreaming);
+      }
+
+      expect(woken.chattedAt(bot), isNull);
+      // Woken, and not a word yet: the chat is at the wake, its note
+      // nowhere in what the chat list shows.
+      await wake();
+      expect(woken.typing(bot), isTrue);
+      final first = woken.atWork(bot)!.since;
+      expect(first, isNotNull);
+      expect(woken.chattedAt(bot), first);
+      expect(woken.lastLine(bot), isNull);
+      expect(woken.unread(bot), 0);
+      // It kept quiet: nothing was said, so none of the chat is moved.
+      await quiet('m1');
+      expect(woken.typing(bot), isFalse);
+      expect(woken.chattedAt(bot), isNull);
+      expect(woken.lastLine(bot), isNull);
+      expect(woken.unread(bot), 0);
+      // The user spoke (its reply silent): that is when the chat was.
+      session.send(const ComposerMessage(text: '在吗'));
+      await pumpEventQueue();
+      await quiet('m2');
+      final said = woken.chattedAt(bot);
+      expect(said, isNotNull);
+      // Woken again: the wake moves it past what was said.
+      await wake();
+      expect(woken.typing(bot), isTrue);
+      final second = woken.atWork(bot)!.since!;
+      expect(second.isAfter(said!), isTrue);
+      expect(woken.chattedAt(bot), second);
+      expect(woken.lastLine(bot), isNull);
+      // Quiet again: back to what was said.
+      await quiet('m3');
+      expect(woken.chattedAt(bot), said);
+      // A group's note: at work there, the chat of the user not moved.
+      session.send(
+        ComposerMessage(
+          text: botEventMessage(
+            '[group g1] The group chat "Team": you.\nNew in it.',
+          ),
+        ),
+      );
+      await until(() => session.isStreaming);
+      expect(woken.typing(bot), isFalse);
+      expect(woken.atWork(bot)!.group, 'g1');
+      expect(woken.chattedAt(bot), said);
+      await quiet('m4');
+      expect(woken.chattedAt(bot), said);
+      expect(woken.lastLine(bot), isNull);
+    });
+
     test('a plain final reply without bot_say counts; one still '
         'streaming does not', () async {
       late FakeCli cli;
