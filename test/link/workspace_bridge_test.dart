@@ -2236,6 +2236,7 @@ void main() {
     expect(entry.session, setup.session);
     expect(entry.updatedAt, isNotNull);
     await waitSessionWire(setup.wire);
+    await pumpEventQueue();
     final first = setup.wire.first;
     expect(first['session'], setup.session);
     expect(first['start'], 0);
@@ -2281,6 +2282,7 @@ void main() {
       await Future<void>.delayed(const Duration(milliseconds: 20));
     }
     await waitSessionWire(setup.wire);
+    await pumpEventQueue();
     expect(
       setup.wire.where((update) => update['start'] == 0),
       hasLength(1),
@@ -2350,7 +2352,10 @@ void main() {
       await Future<void>.delayed(const Duration(milliseconds: 20));
     }
     // Its session's own id, as a bot's card names it: the same agent, and
-    // the phone's id for it does not change under it.
+    // the phone's id for it does not change under it. The wire first, so
+    // the kernel's start has handed over its fake CLI.
+    await waitSessionWire(setup.wire);
+    await pumpEventQueue();
     setup.cli().push({
       'type': 'system',
       'subtype': 'init',
@@ -2361,7 +2366,6 @@ void main() {
     expect(WorkspaceBridge.idOf(thread), setup.session);
     // Open by it, with what the auto-follow brought: taken over all the
     // same, mirrored from there.
-    await waitSessionWire(setup.wire);
     final mirror = LinkSessionMirror();
     expect(mirror.apply(setup.wire.first), isNotNull);
     final opened =
