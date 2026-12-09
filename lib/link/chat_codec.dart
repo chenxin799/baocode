@@ -205,37 +205,41 @@ abstract final class ChatCodec {
   static String sanitizeBotReply(String text, {bool finalReply = false}) {
     final tokens = _botTokens(_normalizeBotTags(text));
     final written = StringBuffer();
+    final words = StringBuffer();
+    final kept = StringBuffer();
+    var showable = false;
     for (final (:kind, :tag, :attrs, :body) in tokens) {
+      final open = attrs.isEmpty ? '<$tag>' : '<$tag $attrs>';
       switch (kind) {
         case 'text':
           written.write(body);
+          words.write(body);
         case 'tag':
-          final a = attrs.isEmpty ? '' : ' $attrs';
-          written.write('<$tag$a>$body</$tag>');
-        case 'open':
-          // A bare escaped tag has no body: it is stray markup, not a
-          // message, so no shell is sent (and no bare `<bot_` either).
-          if (body.isNotEmpty) {
-            final a = attrs.isEmpty ? '' : ' $attrs';
-            written.write('<$tag$a>$body');
+          final whole = '$open$body</$tag>';
+          written.write(whole);
+          if (_showable.contains(tag)) {
+            showable = true;
+          } else {
+            kept.write(whole);
           }
+        case 'open':
+          // An empty shell is stray markup, not a message.
+          if (body.trim().isEmpty) continue;
+          showable = true;
+          written.write(
+            finalReply ? '$open${body.trim()}</$tag>' : '$open$body',
+          );
         // 'partial': held back until the tag is whole.
       }
     }
     final clean = written.toString();
     if (!finalReply || clean.trim().isEmpty) return clean;
     if (clean.trimLeft().startsWith('API Error')) return clean.trim();
-    if (tokens.any(
-      (t) => (t.kind == 'tag' || t.kind == 'open') && _showable.contains(t.tag),
-    )) {
-      return clean.trim();
-    }
-    final handoff = _botTails.firstMatch(clean);
-    if (handoff == null) return '<$botSayTag>${clean.trim()}</$botSayTag>';
-    final words = clean.substring(0, handoff.start).trim();
-    return words.isEmpty
-        ? clean.trim()
-        : '<$botSayTag>$words</$botSayTag>${clean.substring(handoff.start)}';
+    if (showable) return clean.trim();
+    final said = words.toString().trim();
+    return said.isEmpty
+        ? kept.toString()
+        : '<$botSayTag>$said</$botSayTag>$kept';
   }
 
   /// [text] for a place that only shows plain words (a chat list's last
@@ -409,10 +413,7 @@ abstract final class ChatCodec {
       }
       final close = _botTagEnd(text, end, name);
       if (close != null) {
-        final attrs = _botAttributes
-            .allMatches(match[0]!)
-            .map((a) => a[0]!.trim())
-            .join(' ');
+        final attrs = _normalizeAttributes(match[0]!);
         tokens.add(
           (
             kind: 'tag',
@@ -425,14 +426,18 @@ abstract final class ChatCodec {
         continue;
       }
       // Unclosed: only a `bot_say`'s body is kept, with its shell so a
-      // stream can show the words as they arrive.
+      // stream can show the words as they arrive. Known shells inside it
+      // and a half-written tag at its end are taken off.
       if (name == botSayTag) {
         tokens.add(
           (
             kind: 'open',
             tag: name,
-            attrs: '',
-            body: text.substring(end),
+            attrs: _normalizeAttributes(match[0]!),
+            body: text
+                .substring(end)
+                .replaceAll(_botTagShell, '')
+                .replaceFirst(_botTagPrefix, ''),
           ),
         );
       }
@@ -454,11 +459,11 @@ abstract final class ChatCodec {
     );
     if (close == null) return null;
     final other = RegExp(
-      '</\\s*${_botTagNames.join('|')}\\s*>',
+      '</\\s*(?:${_botTagNames.join('|')})\\s*>',
       caseSensitive: false,
     ).firstMatch(text, from);
     if (other != null && other.start < close.start) return null;
-    return (close.start, close.end);
+    return (start: close.start, end: close.end);
   }
 
   /// Normalizes known bot tags only: case, space after `<` or `</`,
@@ -469,10 +474,7 @@ abstract final class ChatCodec {
     var out = text.replaceAllMapped(_escapedBotTags, (m) {
       final close = m[1] ?? '';
       final selfClosing = m[3] ?? '';
-      final attributes = _botAttributes
-          .allMatches(m[0]!)
-          .map((a) => a[0]!.trim().replaceFirst(RegExp(r'\s*=\s*'), '='))
-          .join(' ');
+      final attributes = _normalizeAttributes(m[0]!);
       return '<$close${m[2]!.toLowerCase()}'
           '${attributes.isEmpty ? '' : ' $attributes'}$selfClosing>';
     });
@@ -482,14 +484,33 @@ abstract final class ChatCodec {
       final name = m[2]!.toLowerCase();
       final close = m[1] ?? '';
       final selfClosing = m[3] ?? '';
-      final attributes = _botAttributes
-          .allMatches(m[0]!)
-          .map((a) => a[0]!.trim().replaceFirst(RegExp(r'\s*=\s*'), '='))
-          .join(' ');
-      final ref = _botRef.firstMatch(attributes)?.group(1);
-      final attrs = ref == null ? attributes : '$botRefAttribute="$ref"';
+      final attrs = _normalizeAttributes(m[0]!);
       return '<$close$name${attrs.isEmpty ? '' : ' $attrs'}$selfClosing>';
     });
+  }
+
+  /// The attributes of a tag shell in the one form the phone's strict
+  /// parser reads: lowercase letters-only names, double-quoted values, `ref`
+  /// as its bare number. Others (hyphenated names, say) are dropped.
+  static String _normalizeAttributes(String shell) => [
+    for (final match in _botAttributes.allMatches(shell))
+      if (_normalizeAttribute(match[0]!) case final attribute?) attribute,
+  ].join(' ');
+
+  static String? _normalizeAttribute(String attribute) {
+    final at = attribute.indexOf('=');
+    final key = attribute.substring(0, at).trim().toLowerCase();
+    if (!RegExp(r'^[a-z]+$').hasMatch(key)) return null;
+    var value = attribute.substring(at + 1).trim();
+    if (value.length >= 2 &&
+        (value.startsWith('"') && value.endsWith('"') ||
+            value.startsWith("'") && value.endsWith("'"))) {
+      value = value.substring(1, value.length - 1);
+    }
+    if (key == botRefAttribute) {
+      value = RegExp(r'^\s*#?(\d+)\s*$').firstMatch(value)?[1] ?? value;
+    }
+    return '$key="${value.replaceAll('"', "'")}"';
   }
 
   /// Whether [item] is something a bot sent into its chat with its tools:

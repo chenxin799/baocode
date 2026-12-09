@@ -609,7 +609,50 @@ void main() {
         '<bot_say>早</bot_say><bot_suggest>晚安</bot_suggest>',
       );
       // Comparisons are not tags, at the boundary or in display text.
-      expect(ChatCodec.sanitizeBotReply('x < 5'), '<bot_say>x < 5</bot_say>');
+      expect(ChatCodec.sanitizeBotReply('x < 5'), 'x < 5');
+      expect(
+        ChatCodec.sanitizeBotReply('x < 5', finalReply: true),
+        '<bot_say>x < 5</bot_say>',
+      );
+      // A tag's name in its words is not a mismatched close.
+      expect(
+        ChatCodec.botParts('<bot_say>请用 bot_narrate 说明</bot_say>'),
+        [(ChatCodec.botSayTag, '请用 bot_narrate 说明')],
+      );
+      // Other attributes: lowercase names, double-quoted values; an
+      // unquoted value may hold the letter s.
+      expect(
+        ChatCodec.sanitizeBotReply("<bot_say WHO='n'>hi</bot_say>"),
+        '<bot_say who="n">hi</bot_say>',
+      );
+      expect(
+        ChatCodec.sanitizeBotReply('<bot_say attr=value_with_s>hi</bot_say>'),
+        '<bot_say attr="value_with_s">hi</bot_say>',
+      );
+      // Shells inside an unclosed say and a half tag at its end stay off.
+      expect(ChatCodec.sanitizeBotReply('hi<bot_say>还<bot_'), 'hi<bot_say>还');
+      expect(
+        ChatCodec.sanitizeBotReply('hi<bot_say>a</bot_narrate>b'),
+        'hi<bot_say>ab',
+      );
+      expect(ChatCodec.stripBotTags('<bot_say>a</bot_narrate>b'), 'ab');
+      // The final reply closes an unclosed say, keeping its attributes.
+      expect(
+        ChatCodec.sanitizeBotReply('<bot_say ref=2>还在', finalReply: true),
+        '<bot_say ref="2">还在</bot_say>',
+      );
+      expect(
+        ChatCodec.sanitizeBotReply('<bot_say>', finalReply: true),
+        isEmpty,
+      );
+      // A handoff first: the words after it are still wrapped.
+      expect(
+        ChatCodec.sanitizeBotReply(
+          '<bot_suggest>ok</bot_suggest>早',
+          finalReply: true,
+        ),
+        '<bot_say>早</bot_say><bot_suggest>ok</bot_suggest>',
+      );
       expect(ChatCodec.stripBotTags('hi<bot_say>还在'), 'hi还在');
       expect(
         ChatCodec.stripBotTags(
