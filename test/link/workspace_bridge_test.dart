@@ -951,6 +951,74 @@ void main() {
     expect(withBots.state().groups, isEmpty);
   });
 
+  test('a group\'s bot messages reach the phone with no bare or escaped bot '
+      'tag and no placeholder for keeping quiet', () async {
+    final workspace = Workspace();
+    addTearDown(workspace.dispose);
+    final bots = Bots(workspace: workspace, folders: MemoryBotFolders());
+    await bots.start();
+    addTearDown(bots.dispose);
+    bots.groups.tell = (_, _, _) {};
+    final mia = bots.save(name: 'Mia', identity: '', abilities: {});
+    final (_, desktop) = await peers();
+    final bridge = WorkspaceBridge(
+      workspace: workspace,
+      peer: desktop,
+      device: () => const DeviceInfo(name: 'Mac', kind: 'mac', system: 'macOS'),
+      bots: bots,
+    )..start();
+    addTearDown(bridge.dispose);
+    final made = LinkGroup.fromJson(
+      ((await bridge.handle(LinkMethods.saveGroup, {
+                'name': 'g',
+                'members': ['assistant', mia.id],
+              }))!
+              as Map)['group']
+          as Map<String, Object?>,
+    );
+    // Variant and escaped markup, an unclosed say, a plain reply; then
+    // nothing but a placeholder, twice over.
+    bots.groups.turnEnded(
+      made.id,
+      mia.id,
+      '<BOT_SAY ref=1>在</bot_say>&lt;bot_say&gt;好',
+    );
+    bots.groups.turnEnded(made.id, mia.id, '晚上好');
+    bots.groups.turnEnded(made.id, mia.id, '(silent)');
+    bots.groups.turnEnded(
+      made.id,
+      mia.id,
+      '<bot_say>[silent]</bot_say><bot_next>Leo</bot_next>',
+    );
+    expect(
+      bots.groups.say(made.id, mia.id, '<bot_say>私下</bot_say>').text,
+      '<bot_say>私下</bot_say>',
+    );
+    expect(
+      () => bots.groups.say(made.id, mia.id, '（silent）'),
+      throwsStateError,
+    );
+    const stored = [
+      '<bot_say ref="1">在</bot_say><bot_say>好</bot_say>',
+      '<bot_say>晚上好</bot_say>',
+      '<bot_say>私下</bot_say>',
+    ];
+    expect(bots.groups.messages(made.id).map((m) => m.text), stored);
+    // As the phone reads them, opened: the same, clean.
+    final opened =
+        (await bridge.handle(LinkMethods.openGroup, {'group': made.id}))!
+            as Map;
+    expect(
+      [
+        for (final m in opened['messages'] as List)
+          LinkGroupMessage.fromJson(m as Map<String, Object?>).text,
+      ],
+      stored,
+    );
+    // And in the group's line of the chat list.
+    expect(bridge.state().groups.single.last?.text, '<bot_say>私下</bot_say>');
+  });
+
   test('a bot\'s files open from its chat: by their full path', () async {
     final workspace = Workspace();
     addTearDown(workspace.dispose);
