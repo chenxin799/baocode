@@ -72,7 +72,8 @@ jobs:
           deb=$(ls out/*.deb | head -1)
           dpkg-deb --info "$deb" | head -20
           dpkg-deb --field "$deb" Version Depends
-          dpkg-deb --contents "$deb" | grep -q 'opt/baocode/baocode$' \
+          dpkg-deb --contents "$deb" > /tmp/contents.txt
+          grep -q 'opt/baocode/baocode$' /tmp/contents.txt \
             || { echo "::error::deb has no opt/baocode/baocode"; exit 1; }
           echo "deb looks whole"
 
