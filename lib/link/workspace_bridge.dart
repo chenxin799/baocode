@@ -403,14 +403,15 @@ class WorkspaceBridge {
   }
 
   LinkGroup _linkGroup(BotGroups groups, BotGroup group) {
-    final last = groups.messages(group.id).lastOrNull;
+    final messages = groups.messages(group.id);
+    final last = messages.lastOrNull;
     return LinkGroup(
       id: group.id,
       name: group.name,
       members: group.members,
       typing: groups.typing(group.id),
       unread: groups.unread(group.id),
-      last: last,
+      last: messages.reversed.map(_wired).nonNulls.firstOrNull,
       updatedAt: last?.at ?? group.created,
       holder: groups.relay(group.id).holder,
       passesLeft: groups.relay(group.id).left,
@@ -436,11 +437,18 @@ class WorkspaceBridge {
         // The cursor only moves once the phone got what follows it: what
         // is not sent is sent again on the next change, with no gap.
         final cursor = fresh.last.seq;
+        final wired = fresh.map(_wired).nonNulls.toList();
+        // Nothing of it to show (a placeholder for keeping quiet, say):
+        // past it, with nothing sent.
+        if (wired.isEmpty) {
+          _groupsOpen[id] = cursor;
+          continue;
+        }
         _groupsSending.add(id);
         unawaited(
           peer.emit(LinkEvents.group, {
             'group': id,
-            'messages': [for (final message in fresh) message.toJson()],
+            'messages': [for (final message in wired) message.toJson()],
           }).then((ok) {
             _groupsSending.remove(id);
             if (!ok || _disposed || !_groupsOpen.containsKey(id)) return;
@@ -477,9 +485,30 @@ class WorkspaceBridge {
     ];
     final from = all.length > count ? all.length - count : 0;
     return {
-      'messages': [for (final message in all.skip(from)) message.toJson()],
+      'messages': [
+        for (final message in all.skip(from)) ?_wired(message)?.toJson(),
+      ],
       'more': from > 0,
     };
+  }
+
+  /// [message] as the phone gets it: a bot's words in the one form its
+  /// parser reads, with no bare, nested or mismatched bot tag, and no
+  /// placeholder for keeping quiet, as an older reply may have left them
+  /// ([ChatCodec.sanitizeBotReply]). Null when nothing is left to show.
+  static LinkGroupMessage? _wired(LinkGroupMessage message) {
+    if (message.mine || message.notice || message.text.isEmpty) return message;
+    final text = ChatCodec.sanitizeBotReply(message.text, finalReply: true);
+    if (text.isEmpty && message.images.isEmpty) return null;
+    if (text == message.text) return message;
+    return LinkGroupMessage(
+      seq: message.seq,
+      at: message.at,
+      from: message.from,
+      text: text,
+      images: message.images,
+      ref: message.ref,
+    );
   }
 
   LinkBot _linkBot(Bots bots, Bot bot) {
@@ -2857,8 +2886,8 @@ void _collectUncachedImages(
 
 /// Encodes [item] identically to [ChatCodec.encode] (including map key order),
 /// substituting cached base64 strings for any [ImageAttachment]s so unchanged
-/// image bytes are never re-encoded. With [botFallback], a bot's finished
-/// plain-text reply goes wrapped, for digests and deltas alike.
+/// image bytes are never re-encoded. With [botFallback], a bot's text goes
+/// sanitized ([ChatCodec.sanitizeBotReply]), for digests and deltas alike.
 Map<String, Object?> _encodeItemWithCachedImages(
   ChatItem item,
   String Function(String id) session, {

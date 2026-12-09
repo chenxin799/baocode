@@ -1119,14 +1119,23 @@ class BotGroups extends ChangeNotifier {
         '<bot_say>, not with this tool.',
       );
     }
+    // Its words as plain words: no bot tag, nor a placeholder for keeping
+    // quiet, is a message.
+    final said = ChatCodec.stripBotTags(text);
+    if (said.isEmpty && images.isEmpty && text.trim().isNotEmpty) {
+      throw StateError(
+        'Nothing to send: write nothing instead of a placeholder for '
+        'keeping quiet.',
+      );
+    }
     final seq = _nextSeq(group);
     final message = LinkGroupMessage(
       seq: seq,
       at: bots.now,
       from: member,
-      text: text.trim().isEmpty
+      text: said.isEmpty
           ? ''
-          : '<${ChatCodec.botSayTag}>${text.trim()}</${ChatCodec.botSayTag}>',
+          : '<${ChatCodec.botSayTag}>$said</${ChatCodec.botSayTag}>',
       images: _keepImages(group, seq, images),
     );
     _add(found, message);
@@ -1161,6 +1170,7 @@ class BotGroups extends ChangeNotifier {
     _answering.remove((member, group));
     // With those it sent from files or the web meanwhile.
     images = [...images, ...?_webPictures.remove(member)];
+    reply = ChatCodec.sanitizeBotReply(reply, finalReply: true);
     if (reply.isNotEmpty || images.isNotEmpty) {
       final seq = _nextSeq(group);
       _add(

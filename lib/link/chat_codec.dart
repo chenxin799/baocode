@@ -29,8 +29,9 @@ abstract final class ChatCodec {
   static const botToUser = 'private';
 
   /// What [item] sent the user in private, if it is a bot's message so
-  /// ([botSendTool]), sent: its words; empty for pictures alone (in its
-  /// images).
+  /// ([botSendTool]), sent: its words, without any bot tag left in them
+  /// ([stripBotTags]); empty for pictures alone (in its images), also when
+  /// its words were only a placeholder for keeping quiet.
   static String? botSentToUser(ChatItem item) => switch (item) {
     ToolCallItem(
       tool: botSendTool,
@@ -40,7 +41,12 @@ abstract final class ChatCodec {
     )
         when input['to'] == botToUser =>
       switch (input['text']) {
-        final String text when text.trim().isNotEmpty => text.trim(),
+        final String text => switch (stripBotTags(text)) {
+          final stripped when stripped.isNotEmpty => stripped,
+          // Pictures alone.
+          _ when images.isNotEmpty => '',
+          _ => null,
+        },
         // Pictures alone.
         _ when images.isNotEmpty => '',
         _ => null,
@@ -155,8 +161,33 @@ abstract final class ChatCodec {
         .join()
         .trim();
     if (plain.isEmpty || plain.startsWith('API Error')) return null;
+    if (isSilentPlaceholder(plain)) return null;
     return plain;
   }
+
+  /// Whether [text] is only a placeholder for keeping quiet: `(silent)`,
+  /// `（silent）`, `[silent]` or `(silence)`, in any case, alone or beside
+  /// [voiceCue]s. Words that merely use the word ("The room went silent",
+  /// "silent mode") are not one.
+  static bool isSilentPlaceholder(String text) =>
+      _silentMark.hasMatch(text) &&
+      text
+          .replaceAll(_silentMark, '')
+          .replaceAll(_voiceCueAnyCase, '')
+          .trim()
+          .isEmpty;
+
+  static final _silentMark = RegExp(
+    r'\(\s*silen(?:t|ce)\s*\)|'
+    r'（\s*silen(?:t|ce)\s*）|'
+    r'\[\s*silen(?:t|ce)\s*\]',
+    caseSensitive: false,
+  );
+
+  static final _voiceCueAnyCase = RegExp(
+    voiceCue.pattern,
+    caseSensitive: false,
+  );
 
   static final _botTails = RegExp(
     '<($botSuggestTag|$botNextTag)>.*?</\\1>',
@@ -208,6 +239,7 @@ abstract final class ChatCodec {
     final words = StringBuffer();
     final kept = StringBuffer();
     var showable = false;
+    var silenced = false;
     for (final (:kind, :tag, :attrs, :body) in tokens) {
       final open = attrs.isEmpty ? '<$tag>' : '<$tag $attrs>';
       switch (kind) {
@@ -215,6 +247,11 @@ abstract final class ChatCodec {
           written.write(body);
           words.write(body);
         case 'tag':
+          // A placeholder for keeping quiet is no message.
+          if (_showable.contains(tag) && isSilentPlaceholder(body)) {
+            silenced = true;
+            continue;
+          }
           final whole = '$open$body</$tag>';
           written.write(whole);
           if (_showable.contains(tag)) {
@@ -225,6 +262,10 @@ abstract final class ChatCodec {
         case 'open':
           // An empty shell is stray markup, not a message.
           if (body.trim().isEmpty) continue;
+          if (isSilentPlaceholder(body)) {
+            silenced = true;
+            continue;
+          }
           showable = true;
           written.write(
             finalReply ? '$open${body.trim()}</$tag>' : '$open$body',
@@ -232,11 +273,17 @@ abstract final class ChatCodec {
         // 'partial': held back until the tag is whole.
       }
     }
+    final said = words.toString().trim();
+    // Nothing but a placeholder for keeping quiet: nothing to send, a
+    // handoff beside it included.
+    if (!showable &&
+        (isSilentPlaceholder(said) || (silenced && said.isEmpty))) {
+      return '';
+    }
     final clean = written.toString();
     if (!finalReply || clean.trim().isEmpty) return clean;
     if (clean.trimLeft().startsWith('API Error')) return clean.trim();
     if (showable) return clean.trim();
-    final said = words.toString().trim();
     return said.isEmpty
         ? kept.toString()
         : '<$botSayTag>$said</$botSayTag>$kept';
@@ -246,12 +293,14 @@ abstract final class ChatCodec {
   /// line, a notification, a tool's `sent` line): every known bot tag,
   /// opened or closed, whole or half-written, is taken off; other text
   /// such as `x < 5` is left alone.
-  static String stripBotTags(String text) =>
-      _botTokens(_normalizeBotTags(text))
-          .where((t) => t.kind != 'partial')
-          .map((t) => t.body)
-          .join()
-          .trim();
+  static String stripBotTags(String text) {
+    final plain = _botTokens(_normalizeBotTags(text))
+        .where((t) => t.kind != 'partial')
+        .map((t) => t.body)
+        .join()
+        .trim();
+    return isSilentPlaceholder(plain) ? '' : plain;
+  }
 
   /// What a bot's words sound, where it said: `[whispers]`, `[laughs]`, in
   /// its messages and narration. For them read aloud; not shown.
@@ -277,7 +326,8 @@ abstract final class ChatCodec {
     String text,
   ) => [
     for (final match in _botParts.allMatches(_normalizeBotTags(text)))
-      if (match[3]!.trim() case final part when part.isNotEmpty)
+      if (match[3]!.trim() case final part
+          when part.isNotEmpty && !isSilentPlaceholder(part))
         (
           tag: match[1]!,
           text: part,
@@ -361,12 +411,12 @@ abstract final class ChatCodec {
   );
 
   /// A known bot tag's shell still being written at the end of a streamed
-  /// chunk: `<`, optional space or `/`, then at least the first three
-  /// letters of a known name (`bot` or `bao`). A lone `<b` or `<5` is
-  /// ordinary text and is left alone. Held back from a frame, then sent
-  /// whole with the next chunk.
+  /// chunk: `<` (or its HTML escape), optional space or `/`, then at least
+  /// the first three letters of a known name (`bot` or `bao`). A lone `<b`
+  /// or `<5` is ordinary text and is left alone. Held back from a frame,
+  /// then sent whole with the next chunk.
   static final _botTagPrefix = RegExp(
-    '<\\s*/?\\s*(?:bot|bao)[\\w-]*$',
+    '(?:<|&lt;)\\s*/?\\s*(?:bot|bao)[\\w-]*$',
     caseSensitive: false,
   );
 
@@ -419,7 +469,9 @@ abstract final class ChatCodec {
             kind: 'tag',
             tag: name,
             attrs: attrs,
-            body: text.substring(end, close.start),
+            // No other known shell nests in it: an opening one with no
+            // close of its own before this tag's is a shell only.
+            body: text.substring(end, close.start).replaceAll(_botTagShell, ''),
           ),
         );
         at = close.end;
@@ -558,9 +610,9 @@ abstract final class ChatCodec {
 
   /// [item] for a phone; [session] gives a conversation's id as the phone
   /// knows it, for one that sent or was handed work ([SessionTools] ids).
-  /// With [botFallback], a bot's finished plain-text reply goes wrapped
-  /// ([wrapBotSayFallback]) so a phone from before reads it too; the item
-  /// itself is left alone.
+  /// With [botFallback], a bot's text goes through [sanitizeBotReply], as
+  /// streamed or as final, so a phone from before reads it too and no
+  /// frame shows a bare bot tag; the item itself is left alone.
   static Map<String, Object?> encode(
     ChatItem item, {
     String Function(String id) session = _same,
@@ -594,8 +646,8 @@ abstract final class ChatCodec {
     ) =>
       {
         't': 'text',
-        'text': botFallback && finalReply
-            ? wrapBotSayFallback(text)
+        'text': botFallback
+            ? sanitizeBotReply(text, finalReply: finalReply)
             : text,
         'at': ?at?.millisecondsSinceEpoch,
         if (suggestions.isNotEmpty) 'suggest': suggestions,
