@@ -305,6 +305,9 @@ void main() {
       expect(botChatStyle, contains('emoji'));
       expect(botChatStyle, isNot(contains('bot_send_sticker')));
       expect(botChatStyle, contains('bot_send_image'));
+      // Nothing to say means nothing written, no placeholder.
+      expect(botChatStyle, contains('(silent)'));
+      expect(botChatStyle, contains('never a placeholder'));
     });
 
     test('a chat from the bot_say tool\'s days is told it is gone', () {
@@ -659,6 +662,84 @@ void main() {
       expect(plain.unread(bot), 1);
       expect(plain.chattedAt(bot), isNotNull);
       expect(plain.timeline(bot).lines.last, contains('晚上好呀'));
+    });
+
+    test('a final reply of only a placeholder for keeping quiet is not '
+        'something said', () async {
+      late FakeCli cli;
+      late final KernelDescriptor fake;
+      fake = KernelDescriptor(
+        id: 'claude-code',
+        label: 'Claude Code',
+        icon: Icons.auto_awesome_rounded,
+        description: '',
+        create: (context) => ClaudeCodeKernel(
+          fake,
+          context,
+          start: (_) async => cli = FakeCli(),
+        ),
+      );
+      final local = Workspace(
+        kernels: [fake],
+        projects: [Project('app', app)],
+      );
+      addTearDown(local.dispose);
+      final quiet = Bots(
+        workspace: local,
+        folders: MemoryBotFolders(),
+        store: MemoryPreferenceStore(),
+        chinese: true,
+        clock: () => now,
+        computer: () async => 'Leo 的 MacBook',
+      );
+      addTearDown(quiet.dispose);
+      await quiet.start();
+      final bot = quiet.bots.single;
+      final session = quiet.threadFor(bot).session;
+      quiet.seen(bot);
+      session.send(const ComposerMessage(text: '晚安'));
+      await pumpEventQueue();
+      Future<void> stream(Map<String, Object?> event) async {
+        cli.push({'type': 'stream_event', 'event': event});
+        await pumpEventQueue();
+      }
+
+      await stream({
+        'type': 'message_start',
+        'message': {
+          'id': 'm1',
+          'usage': {'input_tokens': 1},
+        },
+      });
+      await stream({
+        'type': 'content_block_start',
+        'index': 0,
+        'content_block': {'type': 'text', 'text': ''},
+      });
+      await stream({
+        'type': 'content_block_delta',
+        'index': 0,
+        'delta': {'type': 'text_delta', 'text': '(silent)'},
+      });
+      await stream({'type': 'content_block_stop', 'index': 0});
+      await stream({
+        'type': 'message_delta',
+        'delta': {'stop_reason': 'end_turn'},
+        'usage': {'output_tokens': 2},
+      });
+      await stream({'type': 'message_stop'});
+      cli.push({'type': 'result', 'subtype': 'success'});
+      for (var i = 0; i < 200 && session.isStreaming; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+      await pumpEventQueue();
+      // Finished, and said nothing: no unread, no last line, no timeline.
+      expect(quiet.lastLine(bot), isNull);
+      expect(quiet.unread(bot), 0);
+      expect(
+        quiet.timeline(bot).lines.join('\n'),
+        isNot(contains('silent')),
+      );
     });
 
     test('a finished plain reply read from history counts', () async {
@@ -2074,6 +2155,9 @@ void main() {
       );
       // Woken by the app: a word, or nothing; no narration.
       expect(botEvents, contains('Woken by the app, never narrate'));
+      // Nothing to tell of means nothing written, no placeholder.
+      expect(botEvents, contains('(silent)'));
+      expect(botEvents, contains('never a placeholder'));
     });
 
     test('its rules: what fits one with notify, the phone tells of, it not '

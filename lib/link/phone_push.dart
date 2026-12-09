@@ -7,6 +7,7 @@ import 'package:flutter/foundation.dart' show VoidCallback;
 import '../bots/bots.dart';
 import '../chat/chat_session.dart';
 import '../workspace/workspace.dart';
+import 'chat_codec.dart';
 import 'workspace_bridge.dart';
 
 /// Where pushes go: baocode.dev's, which holds Apple's key and passes them
@@ -259,8 +260,10 @@ class PushWatcher {
         final wrote =
             seen.unread > before.unread ||
             (before.typing && !seen.typing && seen.last != before.last);
-        if (wrote && (seen.last?.isNotEmpty ?? false)) {
-          events.add(_BotWrote('bot:$desktop/${bot.id}', bot.name, seen.last!));
+        // Plain words once more, whatever the list's last line was.
+        final line = ChatCodec.stripBotTags(seen.last ?? '');
+        if (wrote && line.isNotEmpty) {
+          events.add(_BotWrote('bot:$desktop/${bot.id}', bot.name, line));
         }
         for (final notice in notices) {
           if (notice.id <= before.notice) continue;

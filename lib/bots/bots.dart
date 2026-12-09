@@ -778,8 +778,10 @@ class Bots extends ChangeNotifier implements ClaudeSdkGate, SessionToolsBots {
     if (thread == null || !thread.isOpen) return null;
     final session = thread.session;
     final places = _places(session);
+    // Plain words only: no bot tag or voice cue of its reply, nor a
+    // placeholder for keeping quiet, reaches a chat list or a notification.
     String? firstLine(String text) {
-      final line = text
+      final line = ChatCodec.withoutVoiceCues(ChatCodec.stripBotTags(text))
           .split('\n')
           .map((l) => l.trim())
           .firstWhere((l) => l.isNotEmpty, orElse: () => '');

@@ -38,6 +38,21 @@ void main() {
     );
   });
 
+  test('a placeholder for keeping quiet is no line of the timeline', () {
+    for (final text in ['(silent)', '（silent）', '[silent]', '(Silence)']) {
+      expect(BotLife.saysOf(text, fallback: true), isEmpty, reason: text);
+      expect(
+        BotLife.saysOf('<bot_say>$text</bot_say>', fallback: true),
+        isEmpty,
+        reason: text,
+      );
+    }
+    expect(
+      BotLife.saysOf('The room went silent', fallback: true),
+      'The room went silent',
+    );
+  });
+
   test("a person's notes under their name; how it is now, its first line", () {
     var people = BotLife.withPersonNote('', '板板', '老板，脾气急');
     people = BotLife.withPersonNote(people, '周予', '爱抠口径');
