@@ -16,6 +16,7 @@ import '../remote/remote_services.dart' show remoteGitService;
 import '../remote/ssh_host.dart' show SshHost;
 import 'agent_work_path.dart';
 import 'chat_branch_bar.dart' show ideNewWorktreePath;
+import 'delivery_ledger.dart';
 import 'workspace.dart';
 
 /// Whether a project's agents may see the user's other conversations and
@@ -104,9 +105,25 @@ abstract final class SessionTools {
 
   static SessionToolsBots? _bots;
 
-  static void register(Workspace workspace, {SessionToolsBots? bots}) {
+  /// The delivery ledger ([_Reports], and the bots' own): reports back
+  /// are queued on it before they are sent, and kept across runs, so a
+  /// restart delivers what was not delivered, once (AC4). Null in tests
+  /// that register none: reports then live only for the run, as before.
+  static DeliveryLedger? ledger;
+
+  /// A report sent to [to] for [from] at [state], its key.
+  @visibleForTesting
+  static String reportKey(String to, String from, String state) =>
+      'report:$to:$from:$state';
+
+  static void register(
+    Workspace workspace, {
+    SessionToolsBots? bots,
+    DeliveryLedger? ledger,
+  }) {
     _reports?.dispose();
-    _reports = _Reports(workspace);
+    _reports = _Reports(workspace, ledger ?? SessionTools.ledger);
+    if (ledger != null) SessionTools.ledger = ledger;
     _bots = bots;
     for (final tool in _tools(workspace)) {
       ClaudeSdkTools.register(tool);
@@ -126,6 +143,7 @@ abstract final class SessionTools {
     _reports = null;
     _bots = null;
     _sent.clear();
+    // The ledger is the caller's (kept in main): left as it is.
   }
 
   /// A project's agent's with the setting on; a bot's whatever it says
@@ -378,10 +396,36 @@ abstract final class SessionTools {
                 "the repository's folder: for work beside others in one "
                 'repository.',
           },
+          'requestId': {
+            'type': 'string',
+            'description':
+                'Your id for this assignment, kept on the delivery '
+                'ledger: retrying with the same one starts nothing new '
+                'and names the conversation already started (AC4).',
+          },
         },
         (input, call) async {
           final text = (input['text'] as String? ?? '').trim();
           if (text.isEmpty) throw ArgumentError('text is empty');
+          // A retried request (the same requestId, AC4): the conversation
+          // it started, nothing new made.
+          final requestId = switch (input['requestId']) {
+            final String id when id.trim().isNotEmpty => id.trim(),
+            _ => null,
+          };
+          final known = requestId == null
+              ? null
+              : ledger?.assignment(requestId);
+          if (known != null) {
+            final thread = threadOf(workspace, known.targetSessionId);
+            if (thread != null) {
+              return 'Started: ${idOf(thread)} in ${thread.project.name}'
+                  '${switch (_modelOf(thread)) {
+                    final model? => ', on $model',
+                    null => '',
+                  }}. ${_toldOf(call.cwd)} requestId: $requestId';
+            }
+          }
           final project = projectNamed(input['project'], call);
           final caller = _callerOf(workspace, call);
           // Checked before anything is made.
@@ -417,6 +461,20 @@ abstract final class SessionTools {
               when title.trim().isNotEmpty) {
             workspace.rename(thread, title.trim());
           }
+          // The assignment is on the ledger before the task goes out
+          // (AC4): a retry with this requestId finds it.
+          if (requestId != null) {
+            await ledger?.ensureSaved();
+            ledger?.putAssignment(
+              DeliveryAssignment(
+                requestId: requestId,
+                requester: call.sessionId ?? call.cwd,
+                targetSessionId: idOf(thread),
+                createdAt: DateTime.now(),
+              ),
+            );
+            await ledger?.ensureSaved();
+          }
           _hand(workspace, call, thread, switch (worktree) {
             (:final path, :final branch) =>
               'Work in $path (branch $branch, a worktree made for this '
@@ -433,6 +491,11 @@ abstract final class SessionTools {
             if (worktree case (:final path, :final branch))
               'It works in $path, on the new branch $branch.',
             _toldOf(call.cwd),
+            // The assignment on the ledger, by its request id (AC4): a
+            // retry of this request starts nothing new.
+            if (input['requestId'] case final String requestId
+                when requestId.trim().isNotEmpty)
+              'requestId: ${requestId.trim()}',
           ].join(' ');
         },
         required: ['text'],
@@ -464,11 +527,30 @@ abstract final class SessionTools {
                 'The model it goes on on, its id as session_models lists '
                 'them; the one it is on if none.',
           },
+          'requestId': {
+            'type': 'string',
+            'description':
+                'Your id for this assignment, kept on the delivery '
+                'ledger: retrying with the same one sends nothing new '
+                '(AC4).',
+          },
         },
         (input, call) async {
           final thread = chat(input['session'], call);
           final text = (input['text'] as String? ?? '').trim();
           if (text.isEmpty) throw ArgumentError('text is empty');
+          // A retried request (the same requestId, AC4): already sent.
+          final requestId = switch (input['requestId']) {
+            final String id when id.trim().isNotEmpty => id.trim(),
+            _ => null,
+          };
+          final known = requestId == null
+              ? null
+              : ledger?.assignment(requestId);
+          if (known != null && known.targetSessionId == idOf(thread)) {
+            return 'Already sent: it is on it. ${_toldOf(call.cwd)} '
+                'requestId: $requestId';
+          }
           final session = (await _opened(thread)).session;
           if (_waitsFor(session) case final asked?) {
             return 'Not delivered: it waits on the user. $asked Only they '
@@ -485,8 +567,7 @@ abstract final class SessionTools {
           );
           if (input['force'] != true) {
             if (_sent[key] case (final last, final at)
-                when last == text &&
-                    now.difference(at) < _resendAfter) {
+                when last == text && now.difference(at) < _resendAfter) {
               return 'Not delivered: the same message was sent to it '
                   '${BotTools.ago(at)}.';
             }
@@ -508,6 +589,19 @@ abstract final class SessionTools {
                   'ends (session_wait).';
             }
             _select(session.models, model.id);
+          }
+          // The assignment is on the ledger before the message goes out
+          // (AC4): a retry with this requestId sends nothing new.
+          if (requestId != null) {
+            ledger?.putAssignment(
+              DeliveryAssignment(
+                requestId: requestId,
+                requester: call.sessionId ?? call.cwd,
+                targetSessionId: target,
+                createdAt: now,
+              ),
+            );
+            await ledger?.ensureSaved();
           }
           _hand(workspace, call, thread, text);
           _sent[key] = (text, now);
@@ -586,17 +680,13 @@ abstract final class SessionTools {
           unawaited(call.cancelled?.then((_) => cancelled = true));
           // One snapshot, read again while waiting: who is done, and what
           // is told of each, is what it says after.
-          var states = {
-            for (final thread in threads) thread: _stateOf(thread),
-          };
+          var states = {for (final thread in threads) thread: _stateOf(thread)};
           Future<void> wait() async {
             while (!cancelled &&
                 states.values.every(_working) &&
                 DateTime.now().isBefore(until)) {
               await Future<void>.delayed(const Duration(milliseconds: 500));
-              states = {
-                for (final thread in threads) thread: _stateOf(thread),
-              };
+              states = {for (final thread in threads) thread: _stateOf(thread)};
             }
           }
 
@@ -648,7 +738,7 @@ abstract final class SessionTools {
               session.pendingInteraction == null) {
             return 'It is not working on anything.';
           }
-          // Stopped by the one who would be told of it.
+          // Stopped by the one who would be told of it: not told.
           if (call.sessionId case final by?) _reports?.unfollow(by, thread);
           thread.session.stop();
           return thread.session.queued.isEmpty
@@ -1092,13 +1182,29 @@ enum _State { sent, running, waiting, done, failed }
 /// The reports back: each conversation an agent started or wrote to tells
 /// it, in a message of its own, once it is done or fails (once, until
 /// written to again) or waits on the user; not while the agent waits on
-/// it (session_wait), which says so itself. Kept for this run.
+/// it (session_wait), which says so itself. Followed this run; what is
+/// due is on the [ledger] (AC4): queued and written before it is sent,
+/// held while the agent is busy, delivered on restart, and only a send
+/// that succeeded advances the ledger's last-reported watermark for the
+/// agent told — so the same report is never told twice by any path.
 class _Reports {
-  _Reports(this.workspace) {
+  _Reports(this.workspace, this._ledger) {
     workspace.addListener(_changed);
+    workspace.addListener(_watched);
+    // What was queued in an earlier run, told now (settled, then sent).
+    final ledger = _ledger;
+    if (ledger != null) {
+      unawaited(
+        ledger.load().then((_) {
+          if (_disposed) return;
+          _restore();
+        }),
+      );
+    }
   }
 
   final Workspace workspace;
+  final DeliveryLedger? _ledger;
 
   /// Those each agent started or wrote to, by its session's id.
   final Map<String, Set<AgentThread>> mine = {};
@@ -1111,10 +1217,39 @@ class _Reports {
   /// What agents wait on (session_wait): who, and on which.
   final List<(String, Set<AgentThread>)> _waits = [];
 
-  /// Reports not given yet (the agent to tell waits on the user, say):
-  /// who to, from which conversation, and what (see [SessionTools._report]).
+  /// Reports not given yet, with no ledger to keep them (tests): who to,
+  /// from which conversation, and what (see [SessionTools._report]).
   final List<(String, AgentThread, ({String text, String note}))> _undelivered =
       [];
+
+  bool _disposed = false;
+  bool _restored = false;
+
+  /// Undelivered reports kept from an earlier run: each followed again
+  /// (its agent, by how it stands now), the queue theirs to send.
+  void _restore() {
+    final ledger = _ledger;
+    if (ledger == null || _restored || _disposed) return;
+    _restored = true;
+    for (final record in ledger.pending(kind: 'report')) {
+      final to = record.targetSessionId;
+      final fromId = record.fromSessionId;
+      if (to == null || fromId == null) continue;
+      final from = SessionTools.threadOf(workspace, fromId);
+      if (from == null) continue;
+      (mine[to] ??= {}).add(from);
+      (_told[from] ??= {}).add(to);
+      _was[from] = _stateOfKept(record.state);
+    }
+    scheduleMicrotask(_deliver);
+  }
+
+  static _State _stateOfKept(String? state) => switch (state) {
+    'waiting' => _State.waiting,
+    'failed' => _State.failed,
+    'done' => _State.done,
+    _ => _State.sent,
+  };
 
   void follow(String by, AgentThread thread) {
     (mine[by] ??= {}).add(thread);
@@ -1127,6 +1262,14 @@ class _Reports {
     if (told == null) return;
     told.remove(by);
     if (told.isEmpty) _forget(thread);
+    // Its queued report (AC4), if any, is likewise not told.
+    final ledger = _ledger;
+    if (ledger != null) {
+      final from = SessionTools.idOf(thread);
+      for (final state in ['waiting', 'done', 'failed']) {
+        ledger.cancel(SessionTools.reportKey(by, from, state));
+      }
+    }
   }
 
   /// [wait] run with [by] waiting on [threads]: what it says is not told
@@ -1151,6 +1294,17 @@ class _Reports {
     _was.remove(thread);
   }
 
+  /// What is due goes out now: the watched conversations' changes drive
+  /// the turns, and a held report is retried when its agent settles.
+  Timer? _timer;
+
+  void _watched() {
+    if (_disposed || _ledger == null) return;
+    if (!_ledger.hasPending) return;
+    _timer?.cancel();
+    _timer = Timer(Duration.zero, _deliver);
+  }
+
   void _changed() {
     // Turned off: no conversation hears of another any more, those
     // followed forgotten (their tools are refused as well).
@@ -1165,6 +1319,7 @@ class _Reports {
     }
     if (_told.isNotEmpty) _look();
     if (_undelivered.isNotEmpty) scheduleMicrotask(_deliver);
+    if (_ledger?.hasPending ?? false) scheduleMicrotask(_deliver);
   }
 
   void _look() {
@@ -1193,10 +1348,48 @@ class _Reports {
         final waited = _waits.any(
           (wait) => wait.$1 == by && wait.$2.contains(thread),
         );
-        if (!waited) _undelivered.add((by, thread, report));
+        if (waited) continue;
+        _enqueue(by, thread, now.name, report);
       }
       if (told.isEmpty) _forget(thread);
     }
+  }
+
+  /// [by] told of [thread]'s [state]: on the ledger first (written
+  /// before it is sent, AC4), or in memory with no ledger. The same
+  /// report queued again is the one record.
+  void _enqueue(
+    String by,
+    AgentThread thread,
+    String state,
+    ({String text, String note}) report,
+  ) {
+    final ledger = _ledger;
+    if (ledger == null) {
+      _undelivered.add((by, thread, report));
+      return;
+    }
+    ledger.enqueue(
+      DeliveryRecord(
+        deliveryKey: SessionTools.reportKey(
+          by,
+          SessionTools.idOf(thread),
+          state,
+        ),
+        kind: 'report',
+        createdAt: DateTime.now(),
+        targetSessionId: by,
+        fromSessionId: SessionTools.idOf(thread),
+        state: state,
+        text: report.text,
+        note: report.note,
+      ),
+    );
+    unawaited(
+      ledger.ensureSaved().then((_) {
+        if (!_disposed) _deliver();
+      }),
+    );
   }
 
   /// Reports back to the agent each answers: each not going out its own,
@@ -1205,6 +1398,11 @@ class _Reports {
   /// merely news, not what needs its answer: waiting or failed, which only
   /// the user can answer, or it would stall for good.
   void _deliver() {
+    final ledger = _ledger;
+    if (ledger != null) {
+      unawaited(_deliverLedger(ledger));
+      return;
+    }
     for (final report in [..._undelivered]) {
       final (to, from, (:text, :note)) = report;
       final agent = SessionTools._threadWithId(workspace, to);
@@ -1251,5 +1449,79 @@ class _Reports {
     }
   }
 
-  void dispose() => workspace.removeListener(_changed);
+  /// What the ledger holds, sent: a report whose agent is busy is held
+  /// (tried again once it settles), a send that fails retries with
+  /// backoff, and only a send that succeeded marks it delivered and
+  /// advances its watermark. An agent gone has nowhere to deliver to:
+  /// dead, and said so.
+  Future<void> _deliverLedger(DeliveryLedger ledger) async {
+    if (_delivering) return;
+    _delivering = true;
+    try {
+      await ledger.deliverDue((record) async {
+        final to = record.targetSessionId!;
+        final fromId = record.fromSessionId!;
+        final agent = SessionTools._threadWithId(workspace, to);
+        final from = SessionTools.threadOf(workspace, fromId);
+        if (agent == null || agent.archived || from == null) {
+          debugPrint(
+            'delivery: report $fromId to $to undeliverable: conversation gone',
+          );
+          return DeliveryOutcome.failed;
+        }
+        final session = agent.session;
+        final now = SessionTools._stateOf(from);
+        if (session.loadingHistory ||
+            session.canStartPlan ||
+            !session.canSend ||
+            (session.pendingInteraction != null &&
+                now != _State.waiting &&
+                now != _State.failed)) {
+          return DeliveryOutcome.held;
+        }
+        final sent = session.send(
+          ComposerMessage(
+            text: SessionTools.agentMessage(
+              from.title,
+              record.text ?? '',
+              session: SessionTools.idOf(from),
+            ),
+          ),
+          notes: [
+            '<system-reminder>A report from a conversation you handed work '
+                'to (session_new or session_send), sent by the app, not by the '
+                'user: ${record.note ?? ''} Go on with the coordinating as '
+                'it needs, and tell the user what they should know. '
+                '(delivery ${record.deliveryKey})</system-reminder>',
+          ],
+        );
+        return sent == null
+            ? DeliveryOutcome.failed
+            : DeliveryOutcome.delivered;
+      }, kind: 'report');
+    } finally {
+      _delivering = false;
+    }
+    if (_ledger?.hasPending ?? false) _arm();
+  }
+
+  bool _delivering = false;
+
+  /// When the next held or failed report is due again.
+  void _arm() {
+    final ledger = _ledger;
+    if (ledger == null || _disposed) return;
+    final next = ledger.nextDueAt();
+    if (next == null) return;
+    _timer?.cancel();
+    final wait = next.difference(DateTime.now());
+    _timer = Timer(wait.isNegative ? Duration.zero : wait, _deliver);
+  }
+
+  void dispose() {
+    _disposed = true;
+    _timer?.cancel();
+    workspace.removeListener(_changed);
+    workspace.removeListener(_watched);
+  }
 }

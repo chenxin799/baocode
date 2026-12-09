@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:crypto/crypto.dart' as crypto;
 import 'package:path/path.dart' as p;
 
 import '../api/anthropic_client.dart';
@@ -23,6 +24,7 @@ import '../util/json.dart';
 import 'agent_loop.dart';
 import 'compaction.dart';
 import 'context.dart';
+import 'goal_verifier.dart';
 import 'session.dart';
 import 'session_store.dart';
 import 'tasks.dart';
@@ -208,7 +210,11 @@ class AgentEngine {
     this.options, {
     required void Function(Map<String, Object?> message) send,
     ModelClient Function(ApiConfig config)? clientFactory,
-  }) : _send = send {
+    GoalVerifierPort? goalVerifier,
+  }) : // Keep the public parameter name independent of the private field.
+       // ignore: prefer_initializing_formals
+       _goalVerifier = goalVerifier,
+       _send = send {
     session = AgentSession(
       options: options,
       emit: send,
@@ -224,6 +230,10 @@ class AgentEngine {
   }
 
   final EngineOptions options;
+
+  /// The read-only verifier that settles the goal, AC1/AC3's port; null
+  /// (no verifier injected) settles nothing.
+  final GoalVerifierPort? _goalVerifier;
   final void Function(Map<String, Object?>) _send;
   late final AgentSession session;
   late final Future<void> _ready;
@@ -438,6 +448,12 @@ class AgentEngine {
       case 'set_model':
         await _switchModel(asText(request['model']) ?? 'default');
         return const {};
+      case 'propose_goal_completion':
+        // AC1 -> AC2: the host (kernel gate's accepted proposal, as
+        // JSON) crosses here; conversion is field-for-field, then
+        // [proposeGoal] binds it or records it stale.
+        final proposal = GoalProposal.tryFromJson(asMap(request['proposal']));
+        return {'accepted': proposal != null && proposeGoal(proposal)};
       case 'apply_flag_settings':
         final settings = asMap(request['settings']);
         session.settings.applyFlag(settings);
@@ -1860,11 +1876,31 @@ class AgentEngine {
   /// Where the host's hooks are said to be from.
   static const _hostHook = 'sdkHook';
 
+  /// The goal instance's id (AC1/AC3), derived exactly as
+  /// `KernelGoal.goalIdOf` derives it so a proposal minted in the
+  /// kernel binds here: SHA-256 of "digest(trimmed condition):setAt".
+  static String? _goalIdOf(String condition, DateTime? setAt) {
+    if (setAt == null) return null;
+    return crypto.sha256
+        .convert(
+          utf8.encode(
+            '${objectiveDigestOf(condition)}:${setAt.toIso8601String()}',
+          ),
+        )
+        .toString();
+  }
+
   /// Sets [condition] as the session's goal: a Stop hook of the session's
   /// that checks it each time the agent would stop.
   void setGoal(String condition) {
+    // A changed objective, or a set after a terminal state, is a new
+    // lineage: AC3's epoch moves so bindings minted for the old goal go
+    // stale at the CAS. The first-ever set starts at epoch 0.
+    final hadGoal = session.goal != null;
     session.goal = condition;
     session.goalSetAt = DateTime.now();
+    if (hadGoal) session.goalEpoch++;
+    session.goalProposal = null;
     session.goalChecks = 0;
     session.goalTokensAtStart = _tokensSoFar;
     session.hooks.sessionHooks
@@ -1929,6 +1965,37 @@ class AgentEngine {
     session.goalSetAt = null;
   }
 
+  /// The verifier that settles the goal: the injected port (AC1/AC3's
+  /// settlement channel), or the evidence-only quickQuery verifier over
+  /// the transcript. Either way it is read-only, tool-less, and
+  /// fail-closed (`goal_verifier.dart`).
+  GoalVerifierPort get _verifier =>
+      _goalVerifier ??
+      QuickQueryGoalVerifier(
+        ({
+          required String system,
+          required String prompt,
+          CancelToken? cancel,
+          int maxTokens = 600,
+        }) => session.quickQuery(
+          system: system,
+          prompt: prompt,
+          cancel: cancel,
+          maxTokens: maxTokens,
+        ),
+        // Restricted evidence resolution (AC1->AC2): a proposal's refs
+        // resolve only against this session's own kept messages, never
+        // the worker's prose; an unknown ref resolves to nothing.
+        resolveEvidence: (ref) {
+          for (final message in session.store.apiMessages()) {
+            if (message['uuid'] == ref || message['id'] == ref) {
+              return transcriptText([message], maxChars: 4000);
+            }
+          }
+          return null;
+        },
+      );
+
   Future<HookResult> _checkGoal(
     Map<String, Object?> input,
     CancelToken cancel,
@@ -1936,37 +2003,107 @@ class AgentEngine {
     final condition = session.goal;
     if (condition == null) return const HookResult();
     session.goalChecks++;
-    final String answer;
+    // AC1 -> AC2 -> AC3 wiring: the verifier sees only the bound
+    // proposal's evidenceRefs, resolved against this session's kept
+    // messages by the resolver in [_verifier]; the whole transcript is
+    // no longer the default evidence, and the worker's prose never is.
+    // A proposal that does not bind (stale epoch/digest/turn) is
+    // inconclusive inside the verifier, never settled.
+    final proposal = session.goalProposal;
+    final VerifierVerdict verdict;
     try {
-      answer = await session.quickQuery(
-        system: goalCheckSystem,
-        prompt: goalCheckPrompt(
-          condition,
-          transcriptText(session.store.apiMessages(), maxChars: 40000),
+      verdict = await _verifier.verify(
+        GoalVerificationRequest(
+          condition: condition,
+          proposal: proposal,
+          goalId: _goalIdOf(condition, session.goalSetAt),
+          epoch: session.goalEpoch,
+          activeTurnId: proposal?.turnId,
         ),
         cancel: cancel,
-        maxTokens: 600,
       );
     } on Cancelled {
       rethrow;
     } on Object catch (error) {
+      // A verifier that throws settles nothing; the goal stands.
       return HookResult(error: 'The goal could not be checked: $error');
     }
-    final verdict = extractJson(answer);
-    final met = verdict['ok'] == true || verdict['met'] == true;
-    final reason =
-        asText(verdict['reason']) ??
-        (met ? 'The goal is met.' : 'The goal is not met yet.');
-    if (met) {
+    final reason = verdict.reason;
+    if (settlementAllowed(verdict)) {
       _endGoal(met: true, reason: reason);
       return const HookResult();
+    }
+    if (verdict.isInconclusive) {
+      // Nothing was proved either way: the goal is neither met nor
+      // given up on. It stands, and the agent is sent back with why
+      // the check settled nothing.
+      _goalRecord({
+        'condition': condition,
+        'met': false,
+        'reason': reason,
+        'verdict': verdict.kind.wire,
+      });
+      return HookResult(blocked: true, reason: reason);
     }
     if (session.goalChecks >= _maxGoalChecks) {
       _endGoal(met: false, failed: true, reason: reason);
       return const HookResult();
     }
-    _goalRecord({'condition': condition, 'met': false, 'reason': reason});
+    _goalRecord({
+      'condition': condition,
+      'met': false,
+      'reason': reason,
+      'verdict': verdict.kind.wire,
+      if (verdict.gaps.isNotEmpty) 'gaps': verdict.gaps,
+    });
     return HookResult(blocked: true, reason: reason);
+  }
+
+  /// A worker proposes the goal complete (AC1 -> AC2 -> AC3). The kernel
+  /// side's `GoalCompletionProposal` is the same shape in this package's
+  /// [GoalProposal]; fields are carried verbatim (goalId/turnId/epoch/
+  /// objectiveDigest/proposalType/evidenceRefs/note), then written to
+  /// [session.goalProposal] for [_checkGoal] and appended as a
+  /// `goal_proposal` record so a restart can restore it. Without a goal
+  /// the proposal is dropped; the verifier stays fail-closed either way,
+  /// and evidence is only ever the refs, never the note or transcript.
+  bool proposeGoal(GoalProposal proposal) {
+    if (session.goal == null) return false;
+    if (proposal.rejectReason(
+          goalId: _goalIdOf(session.goal!, session.goalSetAt),
+          condition: session.goal!,
+          epoch: session.goalEpoch,
+          activeTurnId: proposal.turnId,
+        ) !=
+        null) {
+      _goalRecord({
+        'condition': session.goal,
+        'met': false,
+        'reason': 'stale-proposal',
+        'proposal': proposal.toJson(),
+      });
+      return false;
+    }
+    session.goalProposal = proposal;
+    session.store.append({
+      'type': 'attachment',
+      'attachment': {'type': 'goal_proposal', ...proposal.toJson()},
+    });
+    return true;
+  }
+
+  /// Restores the latest kept proposal bound to the restored goal
+  /// (AC3 resume moved the epoch, so a pre-restart proposal binds only
+  /// if it was minted for the new epoch; stale ones stay inert).
+  void _restoreProposal() {
+    GoalProposal? latest;
+    for (final entry in session.store.chain) {
+      if (entry['type'] != 'attachment') continue;
+      final record = asMap(entry['attachment']);
+      if (record['type'] != 'goal_proposal') continue;
+      latest = GoalProposal.tryFromJson(record) ?? latest;
+    }
+    session.goalProposal = latest;
   }
 
   /// Takes up the goal the session had when it was left, as kept.
@@ -1987,6 +2124,10 @@ class AgentEngine {
     if (active == null) return;
     session.goal = active;
     session.goalSetAt = DateTime.now();
+    // Resume is a new execution generation (AC3): epoch moves, any
+    // proposal admitted by the previous generation goes stale.
+    session.goalEpoch++;
+    session.goalProposal = null;
     session.hooks.sessionHooks.add(
       Hook(
         event: HookEvent.stop,
@@ -1996,6 +2137,9 @@ class AgentEngine {
         evaluate: _checkGoal,
       ),
     );
+    // Kept proposals come back too; minted for the old epoch, they bind
+    // no more and the verifier treats them as inconclusive.
+    _restoreProposal();
   }
 
   // --- Rewinding --------------------------------------------------------------------

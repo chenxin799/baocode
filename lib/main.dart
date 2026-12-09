@@ -30,6 +30,7 @@ import 'chat/user_message_style.dart';
 import 'chat/widgets/chat_minimap.dart';
 import 'chat/widgets/pixel_loader.dart';
 import 'chat/resume_after_reset.dart';
+import 'workspace/delivery_ledger.dart';
 import 'chat/rewind_files_setting.dart';
 import 'chat/widgets/turn_footer.dart' show LiveTurnStatsSetting;
 import 'customize/customization_store.dart';
@@ -296,6 +297,23 @@ Future<void> main(List<String> arguments) async {
           store: PreferenceStore.file(
             p.join(DataDirectory.current.botsDir, 'bots.json'),
           ),
+          // The delivery ledger (AC4), beside state.json: assignments
+          // and what they produced, queued before sent and kept across
+          // runs, so a restart delivers what was not, once.
+          ledger: kIsWeb
+              ? null
+              : DeliveryLedger(
+                  PreferenceStore.file(
+                    p.join(
+                      DataDirectory.current.stateDir,
+                      DeliveryLedger.fileName,
+                    ),
+                  ),
+                  onUndeliverable: (record) => debugPrint(
+                    'delivery: ${record.deliveryKey} undeliverable '
+                    'after ${record.attempts} attempts: ${record.lastError}',
+                  ),
+                ),
           chinese:
               (locale.locale ?? AppLocale.systemLocale()).languageCode == 'zh',
         );
@@ -1216,7 +1234,9 @@ class _BaoCodeAppState extends State<BaoCodeApp>
               return SystemTextScale(
                 // A terminal at a size of its own: the zoom taken back off.
                 scaler: snapped(
-                  zoom == 1 ? system : TextScaler.linear(system.scale(1) / zoom),
+                  zoom == 1
+                      ? system
+                      : TextScaler.linear(system.scale(1) / zoom),
                 ),
                 child: MediaQuery(
                   data: media.copyWith(textScaler: snapped(system)),

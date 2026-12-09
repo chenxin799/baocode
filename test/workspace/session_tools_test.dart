@@ -8,6 +8,8 @@ import 'package:baocode/kernel/claude_code/claude_code_kernel.dart';
 import 'package:baocode/kernel/claude_code/claude_code_transport.dart';
 import 'package:baocode/kernel/claude_code/claude_sdk_tools.dart';
 import 'package:baocode/kernel/claude_code/mock_claude_code_transport.dart';
+import 'package:baocode/workspace/delivery_ledger.dart';
+import 'package:baocode/workspace/preference_store.dart';
 import 'package:baocode/workspace/session_tools.dart';
 import 'package:baocode/workspace/workspace.dart';
 import 'package:flutter/material.dart';
@@ -231,36 +233,38 @@ void main() {
     await settle(tests);
   });
 
-  test('session_send dedup tells callers with no session apart by folder',
-      () async {
-    final tests = workspace.startAgent(workspace.projectAt(app));
-    workspace.rename(tests, 'Tests');
-    tests.session.send(const ComposerMessage(text: 'run the tests'));
-    await settle(tests);
-    final testsId = SessionTools.idOf(tests);
-    Future<String> sendFrom(String cwd) async {
-      final answer = await ClaudeSdkTools.handle({
-        'jsonrpc': '2.0',
-        'id': 2,
-        'method': 'tools/call',
-        'params': {
-          'name': 'session_send',
-          'arguments': {'session': testsId, 'text': 'and lint'},
-        },
-      }, ClaudeSdkCall(cwd: cwd));
-      final result = answer['result'] as Map;
-      return ((result['content'] as List).single as Map)['text'] as String;
-    }
+  test(
+    'session_send dedup tells callers with no session apart by folder',
+    () async {
+      final tests = workspace.startAgent(workspace.projectAt(app));
+      workspace.rename(tests, 'Tests');
+      tests.session.send(const ComposerMessage(text: 'run the tests'));
+      await settle(tests);
+      final testsId = SessionTools.idOf(tests);
+      Future<String> sendFrom(String cwd) async {
+        final answer = await ClaudeSdkTools.handle({
+          'jsonrpc': '2.0',
+          'id': 2,
+          'method': 'tools/call',
+          'params': {
+            'name': 'session_send',
+            'arguments': {'session': testsId, 'text': 'and lint'},
+          },
+        }, ClaudeSdkCall(cwd: cwd));
+        final result = answer['result'] as Map;
+        return ((result['content'] as List).single as Map)['text'] as String;
+      }
 
-    // No session of their own: each folder its own caller, each delivered.
-    expect(await sendFrom(app), startsWith('Sent: it is on it'));
-    await settle(tests);
-    expect(
-      await sendFrom(p.join(app, 'elsewhere')),
-      startsWith('Sent: it is on it'),
-    );
-    await settle(tests);
-  });
+      // No session of their own: each folder its own caller, each delivered.
+      expect(await sendFrom(app), startsWith('Sent: it is on it'));
+      await settle(tests);
+      expect(
+        await sendFrom(p.join(app, 'elsewhere')),
+        startsWith('Sent: it is on it'),
+      );
+      await settle(tests);
+    },
+  );
 
   test('withinRoot goes by directory, not letters', () {
     expect(SessionTools.withinRoot('/work/app', '/work/app'), isTrue);
@@ -585,59 +589,151 @@ void main() {
     );
   });
 
-  test(
-    'session_new nests child under caller (same or cross-project, one level '
-    'deep) and persists once its id arrives',
-    () async {
-      final otherRoot = Directory.systemTemp
-          .createTempSync('session-tools-other')
-          .resolveSymbolicLinksSync();
-      addTearDown(() => Directory(otherRoot).deleteSync(recursive: true));
-      final otherDir = p.join(otherRoot, 'other');
-      Directory(otherDir).createSync();
-      await workspace.openFolder(otherDir);
-      final other = workspace.projectAt(otherDir);
+  test('session_new nests child under caller (same or cross-project, one level '
+      'deep) and persists once its id arrives', () async {
+    final otherRoot = Directory.systemTemp
+        .createTempSync('session-tools-other')
+        .resolveSymbolicLinksSync();
+    addTearDown(() => Directory(otherRoot).deleteSync(recursive: true));
+    final otherDir = p.join(otherRoot, 'other');
+    Directory(otherDir).createSync();
+    await workspace.openFolder(otherDir);
+    final other = workspace.projectAt(otherDir);
 
-      final boss = await lead();
-      final childAnswer = await call('session_new', {
-        'text': 'child task (quick)',
-        'title': 'Child',
-      }, from: boss.id);
-      final child = started(childAnswer);
-      // Nested immediately, even before its session id is assigned.
-      expect(workspace.parentOf(child), same(boss));
-      expect(workspace.asidesOf(boss), contains(same(child)));
-      expect(workspace.asidesAt(boss), isEmpty);
+    final boss = await lead();
+    final childAnswer = await call('session_new', {
+      'text': 'child task (quick)',
+      'title': 'Child',
+    }, from: boss.id);
+    final child = started(childAnswer);
+    // Nested immediately, even before its session id is assigned.
+    expect(workspace.parentOf(child), same(boss));
+    expect(workspace.asidesOf(boss), contains(same(child)));
+    expect(workspace.asidesAt(boss), isEmpty);
 
-      await until(() => child.id != null);
-      expect(workspace.parentOf(child), same(boss));
-      expect(workspace.asidesByParent[boss], contains(same(child)));
+    await until(() => child.id != null);
+    expect(workspace.parentOf(child), same(boss));
+    expect(workspace.asidesByParent[boss], contains(same(child)));
 
-      // Cross-project child also nests under the same parent.
-      final crossAnswer = await call('session_new', {
-        'text': 'cross project task (quick)',
-        'project': 'other',
-        'title': 'Cross',
-      }, from: boss.id);
-      final cross = started(crossAnswer);
-      expect(cross.project, other);
-      expect(workspace.parentOf(cross), same(boss));
+    // Cross-project child also nests under the same parent.
+    final crossAnswer = await call('session_new', {
+      'text': 'cross project task (quick)',
+      'project': 'other',
+      'title': 'Cross',
+    }, from: boss.id);
+    final cross = started(crossAnswer);
+    expect(cross.project, other);
+    expect(workspace.parentOf(cross), same(boss));
 
-      // Child started by a child stays one level deep under the root parent.
-      final grandAnswer = await call('session_new', {
-        'text': 'grandchild task (quick)',
-        'title': 'Grand',
-      }, from: child.id);
-      final grand = started(grandAnswer);
-      expect(workspace.parentOf(grand), same(boss));
-      expect(workspace.asidesOf(boss), [same(child), same(cross), same(grand)]);
+    // Child started by a child stays one level deep under the root parent.
+    final grandAnswer = await call('session_new', {
+      'text': 'grandchild task (quick)',
+      'title': 'Grand',
+    }, from: child.id);
+    final grand = started(grandAnswer);
+    expect(workspace.parentOf(grand), same(boss));
+    expect(workspace.asidesOf(boss), [same(child), same(cross), same(grand)]);
 
-      // Detaching promotes it back to a top-level conversation.
-      workspace.detach(cross);
-      expect(workspace.parentOf(cross), isNull);
-      expect(workspace.asidesOf(boss), [same(child), same(grand)]);
-    },
-  );
+    // Detaching promotes it back to a top-level conversation.
+    workspace.detach(cross);
+    expect(workspace.parentOf(cross), isNull);
+    expect(workspace.asidesOf(boss), [same(child), same(grand)]);
+  });
+
+  test('with the ledger (AC4): a report is delivered once, held while '
+      'the lead is busy, and a retried requestId starts nothing new', () async {
+    final store = MemoryPreferenceStore();
+    final ledger = DeliveryLedger(store);
+    await ledger.load();
+    SessionTools.ledger = ledger;
+    addTearDown(() => SessionTools.ledger = null);
+    final boss = await lead();
+    final launchesBefore = launches.length;
+    final answer = await call('session_new', {
+      'text': 'look at the tests (quick)',
+      'title': 'Tests',
+      'requestId': 'req-ledger-1',
+    }, from: boss.id);
+    expect(answer, contains('requestId: req-ledger-1'));
+    final tests = started(answer);
+    // The same request again: the conversation already started.
+    final again = await call('session_new', {
+      'text': 'look at the tests (quick)',
+      'title': 'Tests',
+      'requestId': 'req-ledger-1',
+    }, from: boss.id);
+    expect(again, answer);
+    expect(launches, hasLength(launchesBefore + 1));
+    expect(ledger.assignment('req-ledger-1')?.targetSessionId, tests.id);
+
+    // The lead busy: its report is held, not lost and not yet told.
+    boss.session.send(const ComposerMessage(text: 'and the docs'));
+    for (var i = 0; i < 500 && !boss.session.isStreaming; i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+    }
+    await until(() => fromAgents(tests).isNotEmpty);
+    await until(() => ledger.pending(kind: 'report').isNotEmpty);
+    await Future<void>.delayed(const Duration(milliseconds: 300));
+    expect(fromAgents(boss), isEmpty);
+    expect(ledger.lastReportedKey(boss.id!), isNull);
+
+    // Settled: told once, watermark advanced only now.
+    boss.session.stop();
+    for (var i = 0; i < 500 && boss.session.isStreaming; i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+    }
+    await until(() => fromAgents(boss).isNotEmpty);
+    expect(fromAgents(boss), hasLength(1));
+    expect(fromAgents(boss).single.$2, _quickReply);
+    await until(() => ledger.lastReportedKey(boss.id!) != null);
+    expect(ledger.pending(kind: 'report'), isEmpty);
+    await Future<void>.delayed(const Duration(milliseconds: 300));
+    expect(fromAgents(boss), hasLength(1));
+    await settle(boss);
+  });
+
+  test('with the ledger (AC4): a report queued before a restart is told '
+      'once after it', () async {
+    final store = MemoryPreferenceStore();
+    final first = DeliveryLedger(store);
+    await first.load();
+    SessionTools.ledger = first;
+    addTearDown(() => SessionTools.ledger = null);
+    final boss = await lead();
+    final tests = started(
+      await call('session_new', {
+        'text': 'look (quick)',
+        'title': 'Tests',
+      }, from: boss.id),
+    );
+    await until(() => fromAgents(tests).isNotEmpty);
+    // The lead busy at the end of its turn: the report is queued.
+    boss.session.send(const ComposerMessage(text: 'busy'));
+    for (var i = 0; i < 500 && !boss.session.isStreaming; i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+    }
+    await until(() => first.pending(kind: 'report').isNotEmpty);
+    final key = first.pending(kind: 'report').single.deliveryKey;
+    expect(first.lastReportedKey(boss.id!), isNull);
+    boss.session.stop();
+    for (var i = 0; i < 500 && boss.session.isStreaming; i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+    }
+    await first.ensureSaved();
+
+    // Restarted: rebuilt over the kept store, re-registered.
+    SessionTools.unregister();
+    final restarted = DeliveryLedger(store);
+    SessionTools.register(workspace, ledger: restarted);
+    await restarted.load();
+    await until(() => fromAgents(boss).isNotEmpty);
+    expect(fromAgents(boss), hasLength(1));
+    expect(restarted.lastReportedKey(boss.id!), key);
+    expect(restarted.pending(kind: 'report'), isEmpty);
+    await Future<void>.delayed(const Duration(milliseconds: 300));
+    expect(fromAgents(boss), hasLength(1));
+    await settle(boss);
+  });
 }
 
 /// The mock's, each launch under a session id of its own. A message with

@@ -27,6 +27,7 @@ import '../util/json.dart';
 import '../util/processes.dart';
 import 'agent_run.dart';
 import 'checkpoints.dart';
+import 'goal_verifier.dart' show GoalProposal;
 import 'context.dart';
 import 'session_store.dart';
 import 'tasks.dart';
@@ -376,6 +377,14 @@ class AgentSession {
   DateTime? goalSetAt;
   int goalChecks = 0;
   int goalTokensAtStart = 0;
+
+  /// The goal's settlement epoch (AC3): bumps on objective change,
+  /// reopen and resume; wait projections never touch it.
+  int goalEpoch = 0;
+
+  /// The latest bound worker proposal awaiting verification (AC1), as
+  /// consumed by the verifier (AC2); null when none was made.
+  GoalProposal? goalProposal;
 
   /// The session's cost so far, and each model's share of it.
   double totalCost = 0;

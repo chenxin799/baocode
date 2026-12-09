@@ -322,57 +322,43 @@ void main() {
   });
 
   group('goal', () {
-    test('set, checked when the agent stops, worked on until met', () async {
-      var checks = 0;
-      h = await Harness.start(
-        errands: (request) {
-          if (!jsonEncode(request.body['system']).contains('met the goal')) {
+    test(
+      'without a completion proposal, goal verification fails closed',
+      () async {
+        var checks = 0;
+        h = await Harness.start(
+          errands: (request) {
+            if (jsonEncode(request.body['system']).contains('met the goal')) {
+              checks++;
+            }
             return null;
-          }
-          checks++;
-          return checks == 1
-              ? Reply.text('{"ok": false, "reason": "tests still fail"}')
-              : Reply.text('{"ok": true, "reason": "tests pass"}');
-        },
-      );
-      h.model.script.addAll([
-        Reply.text('working'),
-        Reply.text('fixed the tests'),
-      ]);
-      await h.turn('/goal all tests pass');
-      expect(said(), contains('Goal set: all tests pass'));
-      expect(checks, 2);
-      final [first, second] = h.model.turns.map(sentIn).toList();
-      expect(first, contains('all tests pass'));
-      expect(
-        second,
-        contains('Stop hook feedback:\\n[all tests pass]: tests still fail'),
-      );
-      final records = [
-        for (final l in kept())
-          if (l['type'] == 'attachment' &&
-              (l['attachment'] as Map)['type'] != 'total_tokens_reminder')
-            l['attachment'] as Map,
-      ];
-      expect(records.first, containsPair('sentinel', true));
-      expect(
-        records[1],
-        allOf(
-          containsPair('met', false),
-          containsPair('reason', 'tests still fail'),
-        ),
-      );
-      expect(
-        records.last,
-        allOf(
-          containsPair('met', true),
-          contains('iterations'),
-          contains('durationMs'),
-        ),
-      );
-      await h.turn('/goal');
-      expect(said().last, 'No goal set');
-    });
+          },
+        );
+        h.model.script.add(Reply.text('working'));
+        await h.turn('/goal all tests pass');
+        expect(said(), contains('Goal set: all tests pass'));
+        expect(checks, 0);
+
+        final records = [
+          for (final l in kept())
+            if (l['type'] == 'attachment' &&
+                (l['attachment'] as Map)['type'] != 'total_tokens_reminder')
+              l['attachment'] as Map,
+        ];
+        expect(records.first, containsPair('sentinel', true));
+        expect(
+          records.last,
+          allOf(
+            containsPair('met', false),
+            containsPair('verdict', 'inconclusive'),
+          ),
+        );
+        await h.turn('/goal');
+        expect(said().last, 'Goal active: all tests pass');
+        await h.turn('/goal clear');
+        expect(said().last, 'Goal cleared: all tests pass');
+      },
+    );
 
     test('status, listing and clearing; kept across a resume', () async {
       h = await Harness.start(

@@ -264,7 +264,9 @@ class PushWatcher {
         }
         for (final notice in notices) {
           if (notice.id <= before.notice) continue;
-          events.add(_BotNoticed('$desktop/${notice.chat}', bot.name, notice));
+          events.add(
+            _BotNoticed('$desktop/${notice.chat}', bot.name, notice, bot.id),
+          );
         }
       }
     }
@@ -277,7 +279,18 @@ class PushWatcher {
         final body = event.bodyFor(phone, device);
         if (body == null) continue;
         unawaited(
-          send(phone, (key: event.key, title: event.title, body: body)),
+          send(phone, (key: event.key, title: event.title, body: body)).then((
+            ok,
+          ) {
+            // AC4: a notice's push actually went out -- its delivery
+            // ledger record is delivered now (watermark advances here,
+            // in production, not only in tests). A gone token (false)
+            // delivered nothing; the notice stays pending for a phone
+            // that still exists.
+            if (ok && event is _BotNoticed) {
+              bots?.markNoticeDelivered(event.botId, event.notice.id);
+            }
+          }),
         );
       }
     }
@@ -320,9 +333,12 @@ class _BotWrote extends _Event {
 
 /// A bot's [notice] of an agent it watches.
 class _BotNoticed extends _Event {
-  const _BotNoticed(super.key, super.title, this.notice);
+  const _BotNoticed(super.key, super.title, this.notice, this.botId);
 
   final LinkBotNotice notice;
+
+  /// The bot the notice is for, for the delivered write-back (AC4).
+  final String botId;
 
   @override
   String? bodyFor(PhonePush phone, String device) {
