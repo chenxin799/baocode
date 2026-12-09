@@ -2215,6 +2215,182 @@ void main() {
       contains('<bot_say>嗨</bot_say>'),
     );
   });
+
+  test('a delivered wake moves the bot entry before its first word, and '
+      'opens clean', () async {
+    final setup = await botBridge();
+    final bots = setup.bots;
+    final bot = bots.bots.single;
+    final thread = setup.thread;
+    expect(bots.chattedAt(bot), isNull);
+    bots.later(bot, const Duration(seconds: -60), 'Ask how it went');
+    bots.deliver();
+    for (var i = 0; i < 100 && !thread.session.isStreaming; i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+    }
+    // Typing, on a session, its chat moved to the wake: no word yet.
+    final entry = setup.bridge.state().bots.singleWhere(
+      (listed) => listed.id == bot.id,
+    );
+    expect(entry.status, BotStatus.typing);
+    expect(entry.session, setup.session);
+    expect(entry.updatedAt, isNotNull);
+    await waitSessionWire(setup.wire);
+    final first = setup.wire.first;
+    expect(first['session'], setup.session);
+    expect(first['start'], 0);
+    final mirror = LinkSessionMirror();
+    expect(mirror.apply(first), isNotNull);
+    // Cold open, nothing in hand: the whole stream still mirrors.
+    final opened =
+        jsonDecode(
+              jsonEncode(
+                await setup.bridge.handle(LinkMethods.open, {
+                  'session': setup.session,
+                  'window': 50,
+                }),
+              ),
+            )
+            as Map<String, Object?>;
+    expect(mirror.opened(opened), isNotNull);
+    for (var i = 0; i < 100 && !thread.session.isStreaming; i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+    }
+    pushSay(setup, 'm-hi', '<bot_say>嗨</bot_say>');
+    setup.cli().push({'type': 'result', 'is_error': false});
+    await settle();
+    final applied = [
+      for (final update in setup.wire.skip(1)) mirror.apply(update),
+    ];
+    expect(applied, everyElement(isNotNull));
+    expect(
+      jsonEncode([for (final update in applied) update!['items']]),
+      contains('嗨'),
+    );
+    expect(setup.wire.last['live'], isFalse);
+  });
+
+  test('closing mid-round does not silence the next round', () async {
+    final setup = await botBridge();
+    final bots = setup.bots;
+    final bot = bots.bots.single;
+    final thread = setup.thread;
+    bots.later(bot, const Duration(seconds: -60), 'Ask how it went');
+    bots.deliver();
+    for (var i = 0; i < 100 && !thread.session.isStreaming; i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+    }
+    await waitSessionWire(setup.wire);
+    expect(
+      setup.wire.where((update) => update['start'] == 0),
+      hasLength(1),
+    );
+    // Looked away mid-round: the same round stays unfollowed.
+    await setup.bridge.handle(LinkMethods.close, {
+      'session': setup.session,
+    });
+    setup.cli().push({
+      'type': 'stream_event',
+      'event': {
+        'type': 'message_start',
+        'message': {
+          'id': 'm-r1',
+          'usage': {'input_tokens': 1},
+        },
+      },
+    });
+    await settle();
+    expect(
+      setup.wire.where((update) => update['start'] == 0),
+      hasLength(1),
+    );
+    // The round over, a new wake is another round: followed again.
+    thread.session.stop();
+    for (var i = 0; i < 200 && thread.session.isStreaming; i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+    }
+    await settle();
+    bots.later(bot, const Duration(seconds: -60), 'Ask how it went');
+    bots.deliver();
+    for (var i = 0; i < 100 && !thread.session.isStreaming; i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+    }
+    for (var i = 0; i < 100; i++) {
+      if (setup.wire.where((update) => update['start'] == 0).length >= 2) {
+        break;
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+    }
+    final frames = [
+      for (final update in setup.wire)
+        if (update['start'] == 0) update,
+    ];
+    expect(frames, hasLength(2));
+    expect(frames.last['session'], setup.session);
+    final mirror = LinkSessionMirror();
+    expect(mirror.apply(frames.last), isNotNull);
+    final entry = setup.bridge.state().bots.singleWhere(
+      (listed) => listed.id == bot.id,
+    );
+    expect(entry.status, BotStatus.typing);
+    expect(entry.updatedAt, isNotNull);
+  });
+
+  test('open and close take the session id as well as the phone id', () async {
+    final setup = await botBridge();
+    final bots = setup.bots;
+    final thread = setup.thread;
+    bots.later(
+      bots.bots.single,
+      const Duration(seconds: -60),
+      'Ask how it went',
+    );
+    bots.deliver();
+    for (var i = 0; i < 100 && !thread.session.isStreaming; i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+    }
+    // Its session's own id, as a bot's card names it: the same agent, and
+    // the phone's id for it does not change under it.
+    setup.cli().push({
+      'type': 'system',
+      'subtype': 'init',
+      'session_id': 'k-wake',
+    });
+    await pumpEventQueue();
+    expect(thread.id, 'k-wake');
+    expect(WorkspaceBridge.idOf(thread), setup.session);
+    // Open by it, with what the auto-follow brought: taken over all the
+    // same, mirrored from there.
+    await waitSessionWire(setup.wire);
+    final mirror = LinkSessionMirror();
+    expect(mirror.apply(setup.wire.first), isNotNull);
+    final opened =
+        jsonDecode(
+              jsonEncode(
+                await setup.bridge.handle(LinkMethods.open, {
+                  'session': 'k-wake',
+                  'window': 50,
+                  'have': ?mirror.have(setup.session),
+                }),
+              ),
+            )
+            as Map<String, Object?>;
+    expect(mirror.opened(opened), isNotNull);
+    pushSay(setup, 'm-hi', '<bot_say>嗨</bot_say>');
+    setup.cli().push({'type': 'result', 'is_error': false});
+    await settle();
+    final applied = [
+      for (final update in setup.wire.skip(1)) mirror.apply(update),
+    ];
+    expect(applied, everyElement(isNotNull));
+    expect(setup.wire.last['live'], isFalse);
+    // Closed by it: the phone's follow is gone, by either name.
+    await setup.bridge.handle(LinkMethods.close, {'session': 'k-wake'});
+    expect(
+      setup.bridge.handle(LinkMethods.earlier, {'session': 'k-wake'}),
+      throwsA(isA<LinkRemoteException>()),
+    );
+  });
 }
 
 /// A workspace whose agents run on a fake CLI, its bots, and a bridge
@@ -2299,6 +2475,66 @@ Future<void> waitSessionWire(List<Map<String, Object?>> wire) async {
     await Future<void>.delayed(const Duration(milliseconds: 20));
   }
   expect(wire, isNotEmpty);
+}
+
+/// Streams one closed bot reply [text] from the fake CLI of [setup].
+void pushSay(
+  ({
+    Workspace workspace,
+    FakeCli Function() cli,
+    Bots bots,
+    WorkspaceBridge bridge,
+    LinkPeer phone,
+    AgentThread thread,
+    String session,
+    List<Map<String, Object?>> wire,
+  })
+  setup,
+  String id,
+  String text,
+) {
+  setup.cli().push({
+    'type': 'stream_event',
+    'event': {
+      'type': 'message_start',
+      'message': {
+        'id': id,
+        'usage': {'input_tokens': 1},
+      },
+    },
+  });
+  setup.cli().push({
+    'type': 'stream_event',
+    'event': {
+      'type': 'content_block_start',
+      'index': 0,
+      'content_block': {'type': 'text', 'text': ''},
+    },
+  });
+  setup.cli().push({
+    'type': 'stream_event',
+    'event': {
+      'type': 'content_block_delta',
+      'index': 0,
+      'delta': {'type': 'text_delta', 'text': text},
+    },
+  });
+  setup.cli().push({
+    'type': 'stream_event',
+    'event': {'type': 'content_block_stop', 'index': 0},
+  });
+  setup.cli().push({
+    'type': 'stream_event',
+    'event': {
+      'type': 'message_delta',
+      'delta': {'stop_reason': 'end_turn'},
+      'usage': {'output_tokens': 2},
+    },
+  });
+  setup.cli().push({
+    'type': 'stream_event',
+    'event': {'type': 'message_stop'},
+  });
 }
 
 class _GateLinkConnection implements LinkConnection {
