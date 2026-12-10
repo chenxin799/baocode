@@ -180,7 +180,10 @@ class Bots extends ChangeNotifier implements ClaudeSdkGate, SessionToolsBots {
     if (ledger != null) {
       await ledger.load();
       if (_disposed) return;
-      SessionTools.ledger ??= ledger;
+      // This instance's ledger is the one in force: a re-started Bots
+      // over a new ledger must not keep reading the previous one's
+      // (the `??=` a register() now also does itself, first thing).
+      SessionTools.ledger = ledger;
     }
     _me = _readMe();
     _bots = _readBots();
@@ -193,7 +196,7 @@ class Bots extends ChangeNotifier implements ClaudeSdkGate, SessionToolsBots {
     workspace.agentSetup = _setup;
     ClaudeSdkTools.gate = this;
     BotTools.register(this);
-    SessionTools.register(workspace, bots: this, ledger: _ledger);
+    SessionTools.register(workspace, bots: this, ledger: ledger);
     // The conversations kept from the last run listed first: else each
     // bot, finding none yet, would start another and go on in that.
     if (workspace.loading) await workspace.loaded;
@@ -2127,7 +2130,11 @@ class Bots extends ChangeNotifier implements ClaudeSdkGate, SessionToolsBots {
       for (final bot in _bots) {
         if (_disposed) return;
         // Notes of the app's to this bot, each on its own.
-        for (final record in ledger.due(kind: 'note', botId: bot.id)) {
+        for (final record in ledger.due(
+          kind: 'note',
+          botId: bot.id,
+          includeHeld: true,
+        )) {
           final thread = threadFor(bot);
           if (thread.isOpen && thread.session.isStreaming) {
             ledger.applyOutcome(record.deliveryKey, DeliveryOutcome.held);

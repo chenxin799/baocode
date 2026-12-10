@@ -277,10 +277,20 @@ class DeliveryLedger {
         record,
   ];
 
-  /// Pending records whose retry time has come.
-  List<DeliveryRecord> due({String? kind, String? botId}) => [
+  /// Pending records whose retry time has come. With [includeHeld] a
+  /// held record is due at once whatever its retry time: an event (its
+  /// receiver settled) asks for it now, rather than the timed fallback
+  /// at [heldRetry]. A failed (pending) record keeps its backoff either
+  /// way.
+  List<DeliveryRecord> due({
+    String? kind,
+    String? botId,
+    bool includeHeld = false,
+  }) => [
     for (final record in pending(kind: kind, botId: botId))
-      if (!record.nextRetryAt.isAfter(_clock())) record,
+      if (!record.nextRetryAt.isAfter(_clock()) ||
+          (includeHeld && record.status == DeliveryStatus.held))
+        record,
   ];
 
   bool get hasPending => _records.values.any((r) => r.isPending);
@@ -417,12 +427,15 @@ class DeliveryLedger {
 
   /// Delivers what is due, of [kind], by [send] one at a time in queued
   /// order: each outcome applied (and kept) before the next is tried.
+  /// [includeHeld] tries held records now (see [due]); event-driven
+  /// callers pass it, the timed fallback does not.
   Future<void> deliverDue(
     Future<DeliveryOutcome> Function(DeliveryRecord record) send, {
     String? kind,
+    bool includeHeld = false,
   }) async {
     await ensureSaved();
-    for (final record in due(kind: kind)) {
+    for (final record in due(kind: kind, includeHeld: includeHeld)) {
       if (!record.isPending) continue;
       DeliveryOutcome outcome;
       String? error;

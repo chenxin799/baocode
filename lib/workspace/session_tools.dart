@@ -122,8 +122,12 @@ abstract final class SessionTools {
     DeliveryLedger? ledger,
   }) {
     _reports?.dispose();
-    _reports = _Reports(workspace, ledger ?? SessionTools.ledger);
+    // The ledger in force is set before _Reports is made: its
+    // construction reads it (to restore what an earlier run queued),
+    // and a re-registration must not let it restore from the ledger it
+    // replaces.
     if (ledger != null) SessionTools.ledger = ledger;
+    _reports = _Reports(workspace, ledger ?? SessionTools.ledger);
     _bots = bots;
     for (final tool in _tools(workspace)) {
       ClaudeSdkTools.register(tool);
@@ -1197,12 +1201,16 @@ class _Reports {
     workspace.addListener(_changed);
     workspace.addListener(_watched);
     // What was queued in an earlier run, told now (settled, then sent).
+    // Bound to the ledger in force at construction: a later
+    // re-registration swaps in a new one (and disposes this), and this
+    // must restore from its own, once it has actually loaded — never
+    // from whatever is in force when the load finishes.
     final active = _active;
     if (active != null) {
       unawaited(
         active.load().then((_) {
           if (_disposed) return;
-          _restore();
+          _restore(active);
         }),
       );
     }
@@ -1234,11 +1242,23 @@ class _Reports {
   bool _disposed = false;
   bool _restored = false;
 
-  /// Undelivered reports kept from an earlier run: each followed again
-  /// (its agent, by how it stands now), the queue theirs to send.
-  void _restore() {
-    final ledger = _active;
-    if (ledger == null || _restored || _disposed) return;
+  /// Undelivered reports kept from an earlier run on [ledger]: each
+  /// followed again (its agent, by how it stands now), the queue theirs
+  /// to send. Only once that ledger has loaded: before it, its queue is
+  /// still empty, and restoring then would mark it restored with
+  /// nothing found. A ledger swapped in since construction is not this
+  /// one's to restore — its own _Reports does that.
+  void _restore(DeliveryLedger ledger) {
+    if (_restored || _disposed) return;
+    if (!identical(_active, ledger)) return;
+    if (!ledger.loaded) {
+      unawaited(
+        ledger.load().then((_) {
+          if (!_disposed) _restore(ledger);
+        }),
+      );
+      return;
+    }
     _restored = true;
     for (final record in ledger.pending(kind: 'report')) {
       final to = record.targetSessionId;
@@ -1476,7 +1496,10 @@ class _Reports {
   /// (tried again once it settles), a send that fails retries with
   /// backoff, and only a send that succeeded marks it delivered and
   /// advances its watermark. An agent gone has nowhere to deliver to:
-  /// dead, and said so.
+  /// dead, and said so. Event-driven (a settled agent, a changed
+  /// workspace): held reports are tried at once, their timed fallback
+  /// being only what still applies when nothing changes; failed ones
+  /// keep their backoff (see [DeliveryLedger.due]).
   Future<void> _deliverLedger(DeliveryLedger ledger) async {
     if (_delivering) return;
     _delivering = true;
@@ -1521,7 +1544,7 @@ class _Reports {
         return sent == null
             ? DeliveryOutcome.failed
             : DeliveryOutcome.delivered;
-      }, kind: 'report');
+      }, kind: 'report', includeHeld: true);
     } finally {
       _delivering = false;
     }
