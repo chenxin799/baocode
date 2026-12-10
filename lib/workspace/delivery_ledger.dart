@@ -312,6 +312,9 @@ class DeliveryLedger {
           continue;
         }
         if (record.revision > _revision) _revision = record.revision;
+        // A restart is a fresh chance to deliver: anything still pending
+        // is due now, however far its last retry was scheduled.
+        if (record.isPending) record.nextRetryAt = _clock();
         _records[record.deliveryKey] = record;
       }
     }

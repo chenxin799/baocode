@@ -664,7 +664,11 @@ void main() {
     }, from: boss.id);
     expect(again, answer);
     expect(launches, hasLength(launchesAfterFirst));
-    expect(ledger.assignment('req-ledger-1')?.targetSessionId, tests.id);
+    await until(() => ledger.assignment('req-ledger-1') != null);
+    expect(
+      ledger.assignment('req-ledger-1')?.targetSessionId,
+      SessionTools.idOf(tests),
+    );
 
     // The lead busy: its report is held, not lost and not yet told.
     boss.session.send(const ComposerMessage(text: 'and the docs'));
