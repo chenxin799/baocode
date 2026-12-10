@@ -415,7 +415,7 @@ abstract final class SessionTools {
           };
           final known = requestId == null
               ? null
-              : ledger?.assignment(requestId);
+              : SessionTools.ledger?.assignment(requestId);
           if (known != null) {
             final thread = threadOf(workspace, known.targetSessionId);
             if (thread != null) {
@@ -464,8 +464,8 @@ abstract final class SessionTools {
           // The assignment is on the ledger before the task goes out
           // (AC4): a retry with this requestId finds it.
           if (requestId != null) {
-            await ledger?.ensureSaved();
-            ledger?.putAssignment(
+            await SessionTools.ledger?.ensureSaved();
+            SessionTools.ledger?.putAssignment(
               DeliveryAssignment(
                 requestId: requestId,
                 requester: call.sessionId ?? call.cwd,
@@ -473,7 +473,7 @@ abstract final class SessionTools {
                 createdAt: DateTime.now(),
               ),
             );
-            await ledger?.ensureSaved();
+            await SessionTools.ledger?.ensureSaved();
           }
           _hand(workspace, call, thread, switch (worktree) {
             (:final path, :final branch) =>
@@ -546,7 +546,7 @@ abstract final class SessionTools {
           };
           final known = requestId == null
               ? null
-              : ledger?.assignment(requestId);
+              : SessionTools.ledger?.assignment(requestId);
           if (known != null && known.targetSessionId == idOf(thread)) {
             return 'Already sent: it is on it. ${_toldOf(call.cwd)} '
                 'requestId: $requestId';
@@ -593,7 +593,7 @@ abstract final class SessionTools {
           // The assignment is on the ledger before the message goes out
           // (AC4): a retry with this requestId sends nothing new.
           if (requestId != null) {
-            ledger?.putAssignment(
+            SessionTools.ledger?.putAssignment(
               DeliveryAssignment(
                 requestId: requestId,
                 requester: call.sessionId ?? call.cwd,
@@ -601,7 +601,7 @@ abstract final class SessionTools {
                 createdAt: now,
               ),
             );
-            await ledger?.ensureSaved();
+            await SessionTools.ledger?.ensureSaved();
           }
           _hand(workspace, call, thread, text);
           _sent[key] = (text, now);
