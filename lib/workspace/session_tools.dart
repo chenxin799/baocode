@@ -1501,10 +1501,13 @@ class _Reports {
   /// being only what still applies when nothing changes; failed ones
   /// keep their backoff (see [DeliveryLedger.due]).
   Future<void> _deliverLedger(DeliveryLedger ledger) async {
-    if (_delivering) return;
+    if (_disposed || _delivering) return;
     _delivering = true;
     try {
       await ledger.deliverDue((record) async {
+        // Disposed mid-delivery (re-registered): this _Reports no
+        // longer owns the ledger, so nothing of it goes out from here.
+        if (_disposed) return DeliveryOutcome.held;
         final to = record.targetSessionId!;
         final fromId = record.fromSessionId!;
         final agent = SessionTools._threadWithId(workspace, to);
@@ -1517,7 +1520,12 @@ class _Reports {
         }
         final session = agent.session;
         final now = SessionTools._stateOf(from);
-        if (session.loadingHistory ||
+        // Busy is isStreaming, not canSend: canSend stays true while
+        // streaming on a kernel that queues (ClaudeCode), and a report
+        // sent then is queued behind its turn rather than told once
+        // it settles — held here, delivered when it stops.
+        if (session.isStreaming ||
+            session.loadingHistory ||
             session.canStartPlan ||
             !session.canSend ||
             (session.pendingInteraction != null &&
