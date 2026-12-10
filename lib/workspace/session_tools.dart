@@ -1319,7 +1319,10 @@ class _Reports {
     }
     if (_told.isNotEmpty) _look();
     if (_undelivered.isNotEmpty) scheduleMicrotask(_deliver);
-    if (_ledger?.hasPending ?? false) scheduleMicrotask(_deliver);
+    if (_ledger?.hasPending ?? false) {
+      _timer?.cancel();
+      scheduleMicrotask(_deliver);
+    }
   }
 
   void _look() {

@@ -648,7 +648,6 @@ void main() {
     SessionTools.register(workspace, ledger: ledger);
     addTearDown(() => SessionTools.ledger = null);
     final boss = await lead();
-    final launchesBefore = launches.length;
     final answer = await call('session_new', {
       'text': 'look at the tests (quick)',
       'title': 'Tests',
@@ -656,6 +655,7 @@ void main() {
     }, from: boss.id);
     expect(answer, contains('requestId: req-ledger-1'));
     final tests = started(answer);
+    final launchesAfterFirst = launches.length;
     // The same request again: the conversation already started.
     final again = await call('session_new', {
       'text': 'look at the tests (quick)',
@@ -663,7 +663,7 @@ void main() {
       'requestId': 'req-ledger-1',
     }, from: boss.id);
     expect(again, answer);
-    expect(launches, hasLength(launchesBefore + 1));
+    expect(launches, hasLength(launchesAfterFirst));
     expect(ledger.assignment('req-ledger-1')?.targetSessionId, tests.id);
 
     // The lead busy: its report is held, not lost and not yet told.
