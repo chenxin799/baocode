@@ -1188,14 +1188,19 @@ enum _State { sent, running, waiting, done, failed }
 /// that succeeded advances the ledger's last-reported watermark for the
 /// agent told — so the same report is never told twice by any path.
 class _Reports {
-  _Reports(this.workspace, this._ledger) {
+  _Reports(this.workspace, DeliveryLedger? ledger) : _ledger = ledger {
+    // The ledger is also SessionTools.ledger (static registration): read
+    // it through there, so a ledger registered after this _Reports was
+    // made (register() again in a test, or Bots registering its own) is
+    // the one reports queue on and deliver from. Falling back to the
+    // constructor's ledger keeps a directly-built _Reports working.
     workspace.addListener(_changed);
     workspace.addListener(_watched);
     // What was queued in an earlier run, told now (settled, then sent).
-    final ledger = _ledger;
-    if (ledger != null) {
+    final active = _active;
+    if (active != null) {
       unawaited(
-        ledger.load().then((_) {
+        active.load().then((_) {
           if (_disposed) return;
           _restore();
         }),
@@ -1205,6 +1210,10 @@ class _Reports {
 
   final Workspace workspace;
   final DeliveryLedger? _ledger;
+
+  /// The ledger in force now: the statically registered one when set,
+  /// else the one this was built with.
+  DeliveryLedger? get _active => SessionTools.ledger ?? _ledger;
 
   /// Those each agent started or wrote to, by its session's id.
   final Map<String, Set<AgentThread>> mine = {};
@@ -1228,7 +1237,7 @@ class _Reports {
   /// Undelivered reports kept from an earlier run: each followed again
   /// (its agent, by how it stands now), the queue theirs to send.
   void _restore() {
-    final ledger = _ledger;
+    final ledger = _active;
     if (ledger == null || _restored || _disposed) return;
     _restored = true;
     for (final record in ledger.pending(kind: 'report')) {
@@ -1267,7 +1276,7 @@ class _Reports {
     told.remove(by);
     if (told.isEmpty) _forget(thread);
     // Its queued report (AC4), if any, is likewise not told.
-    final ledger = _ledger;
+    final ledger = _active;
     if (ledger != null) {
       final from = SessionTools.idOf(thread);
       for (final state in ['waiting', 'done', 'failed']) {
@@ -1303,8 +1312,9 @@ class _Reports {
   Timer? _timer;
 
   void _watched() {
-    if (_disposed || _ledger == null) return;
-    if (!_ledger.hasPending) return;
+    final ledger = _active;
+    if (_disposed || ledger == null) return;
+    if (!ledger.hasPending) return;
     _timer?.cancel();
     _timer = Timer(Duration.zero, _deliver);
   }
@@ -1323,7 +1333,7 @@ class _Reports {
     }
     if (_told.isNotEmpty) _look();
     if (_undelivered.isNotEmpty) scheduleMicrotask(_deliver);
-    if (_ledger?.hasPending ?? false) {
+    if (_active?.hasPending ?? false) {
       _timer?.cancel();
       scheduleMicrotask(_deliver);
     }
@@ -1371,7 +1381,7 @@ class _Reports {
     String state,
     ({String text, String note}) report,
   ) {
-    final ledger = _ledger;
+    final ledger = _active;
     if (ledger == null) {
       _undelivered.add((by, thread, report));
       return;
@@ -1405,7 +1415,7 @@ class _Reports {
   /// merely news, not what needs its answer: waiting or failed, which only
   /// the user can answer, or it would stall for good.
   void _deliver() {
-    final ledger = _ledger;
+    final ledger = _active;
     if (ledger != null) {
       unawaited(_deliverLedger(ledger));
       return;
@@ -1509,14 +1519,14 @@ class _Reports {
     } finally {
       _delivering = false;
     }
-    if (_ledger?.hasPending ?? false) _arm();
+    if (_active?.hasPending ?? false) _arm();
   }
 
   bool _delivering = false;
 
   /// When the next held or failed report is due again.
   void _arm() {
-    final ledger = _ledger;
+    final ledger = _active;
     if (ledger == null || _disposed) return;
     final next = ledger.nextDueAt();
     if (next == null) return;
