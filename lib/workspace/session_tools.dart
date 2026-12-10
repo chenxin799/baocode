@@ -1254,10 +1254,11 @@ class _Reports {
   void follow(String by, AgentThread thread) {
     (mine[by] ??= {}).add(thread);
     (_told[thread] ??= {}).add(by);
-    // The hand just made the thread work, however fast its turn may end:
-    // seed the state from its actual state now (usually running), so the
-    // running -> done edge is still seen when it finishes at once.
-    _was[thread] = SessionTools._stateOf(thread);
+    // The hand just made the thread work: seed it as running, however
+    // fast its turn may already have ended, so the running -> done edge
+    // is still seen when the finish is noticed (its state now may
+    // already read done for a quick turn).
+    _was[thread] = _State.running;
   }
 
   void unfollow(String by, AgentThread thread) {
