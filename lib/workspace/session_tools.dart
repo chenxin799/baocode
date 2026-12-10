@@ -1248,7 +1248,13 @@ class _Reports {
       if (from == null) continue;
       (mine[to] ??= {}).add(from);
       (_told[from] ??= {}).add(to);
-      _was[from] = _stateOfKept(record.state);
+      // The kept report is already in the ledger (that is why we are
+      // restoring): seed _was so _look does not tell it again. A thread
+      // still working keeps running so its finish still tells; one
+      // already settled stays at its kept state, so done == done skips.
+      _was[from] = SessionTools._stateOf(from) == _State.running
+          ? _State.running
+          : _stateOfKept(record.state);
     }
     scheduleMicrotask(_deliver);
   }
