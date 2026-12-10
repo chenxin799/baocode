@@ -7775,7 +7775,9 @@ void main() {
           );
           expect(proposal.validate(), isNull);
           expect(proposal.rejectReason(goal: goal, activeTurnId: 'u1'), isNull);
-          transcript.apply(GoalCompletionProposed(1, proposal));
+          transcript.apply(
+            GoalCompletionProposed(transcript.lastSeq + 1, proposal),
+          );
           await pumpEventQueue();
           expect(transcript.goalProposals, hasLength(1));
           expect(cli.requests('propose_goal_completion'), isEmpty);

@@ -290,7 +290,8 @@ class GoalSettlement {
     final g = _goal;
     if (g == null) return 'no-goal';
     if (b.epoch != g.epoch) return 'stale-epoch';
-    if (b.goalId != g.goalId && !(b.goalId?.isEmpty ?? false) &&
+    final bindingGoalId = b.goalId?.isEmpty ?? true ? null : b.goalId;
+    if (bindingGoalId != g.goalId && bindingGoalId != null &&
         g.goalId != null) {
       return 'goal-mismatch';
     }
@@ -341,7 +342,16 @@ class GoalSettlement {
     if (proposal == null || proposal.turnId != verdict.turnId) {
       return stale('unknown-proposal');
     }
-    if (verdict.binding != bindingOfProposal(proposal)) {
+    final proposalBinding = bindingOfProposal(proposal);
+    bool bindingsMatch(GoalBinding a, GoalBinding b) =>
+        a.epoch == b.epoch &&
+        a.objectiveDigest == b.objectiveDigest &&
+        (a.goalId == b.goalId ||
+            a.goalId == null ||
+            a.goalId.isEmpty ||
+            b.goalId == null ||
+            b.goalId.isEmpty);
+    if (!bindingsMatch(verdict.binding, proposalBinding)) {
       return stale('binding-mismatch');
     }
     final mismatch = _mismatch(verdict.binding);

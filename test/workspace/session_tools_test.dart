@@ -645,7 +645,7 @@ void main() {
     final store = MemoryPreferenceStore();
     final ledger = DeliveryLedger(store);
     await ledger.load();
-    SessionTools.ledger = ledger;
+    SessionTools.register(workspace, ledger: ledger);
     addTearDown(() => SessionTools.ledger = null);
     final boss = await lead();
     final launchesBefore = launches.length;
@@ -697,7 +697,7 @@ void main() {
     final store = MemoryPreferenceStore();
     final first = DeliveryLedger(store);
     await first.load();
-    SessionTools.ledger = first;
+    SessionTools.register(workspace, ledger: first);
     addTearDown(() => SessionTools.ledger = null);
     final boss = await lead();
     final tests = started(
