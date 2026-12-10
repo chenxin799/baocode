@@ -636,8 +636,8 @@ class KernelGoal {
     this.duration,
     this.tokens,
     this.epoch = 0,
-    String? goalIdOverride,
-  }) : _goalIdOverride = goalIdOverride;
+    this._goalIdOverride,
+  });
 
   final String condition;
   final String? _goalIdOverride;
