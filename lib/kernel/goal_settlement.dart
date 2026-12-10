@@ -347,10 +347,8 @@ class GoalSettlement {
         a.epoch == b.epoch &&
         a.objectiveDigest == b.objectiveDigest &&
         (a.goalId == b.goalId ||
-            a.goalId == null ||
-            a.goalId.isEmpty ||
-            b.goalId == null ||
-            b.goalId.isEmpty);
+            (a.goalId?.isEmpty ?? true) ||
+            (b.goalId?.isEmpty ?? true));
     if (!bindingsMatch(verdict.binding, proposalBinding)) {
       return stale('binding-mismatch');
     }
