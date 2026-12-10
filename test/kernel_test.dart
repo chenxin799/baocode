@@ -36,6 +36,7 @@ import 'package:baocode/kernel/codex/codex_kernel.dart';
 import 'package:baocode/kernel/codex/codex_transport.dart';
 import 'package:baocode/kernel/commit_attribution.dart';
 import 'package:baocode/kernel/extension_switches.dart';
+import 'package:baocode/kernel/goal_completion_gate.dart';
 import 'package:baocode/kernel/kernel_event.dart';
 import 'package:baocode/kernel/kernel_types.dart';
 import 'package:baocode/kernel/mock/mock_kernels.dart';
@@ -5729,10 +5730,10 @@ void main() {
         final kernel = open((session, {required turns, before}) async {
           pages++;
           // Pages without end, without the prompt: history never runs out.
-          return ClaudeHistoryPage(
-            [prompt('u$pages'), answer('u$pages', 0)],
-            earlier: 'cursor-$pages',
-          );
+          return ClaudeHistoryPage([
+            prompt('u$pages'),
+            answer('u$pages', 0),
+          ], earlier: 'cursor-$pages');
         });
         await pumpEventQueue();
         expect(kernel.hasEarlierHistory, isTrue);
@@ -6286,72 +6287,69 @@ void main() {
         },
       );
 
-      test(
-        'on Antigravity ACP, no Claude quota is fetched and Claude limits are hidden',
-        () async {
-          final previousAgy = AgyRuntime.local;
-          final agyDir = Directory.systemTemp.createTempSync('agy-usage-test');
-          AgyRuntime.local = LocalAgyRuntime(
-            root: agyDir.path,
-            environment: () async => const {},
-            runQuota: ({
-              required executable,
-              required environment,
-              timeout = const Duration(seconds: 60),
-            }) async => throw const AgyUnavailable('missing'),
-          );
-          addTearDown(() {
-            AgyRuntime.local = previousAgy;
-            ClaudeCodeKernel.forgetAccount();
-            if (agyDir.existsSync()) agyDir.deleteSync(recursive: true);
-          });
+      test('on Antigravity ACP, no Claude quota is fetched and Claude limits are hidden', () async {
+        final previousAgy = AgyRuntime.local;
+        final agyDir = Directory.systemTemp.createTempSync('agy-usage-test');
+        AgyRuntime.local = LocalAgyRuntime(
+          root: agyDir.path,
+          environment: () async => const {},
+          runQuota: ({
+            required executable,
+            required environment,
+            timeout = const Duration(seconds: 60),
+          }) async => throw const AgyUnavailable('missing'),
+        );
+        addTearDown(() {
+          AgyRuntime.local = previousAgy;
+          ClaudeCodeKernel.forgetAccount();
+          if (agyDir.existsSync()) agyDir.deleteSync(recursive: true);
+        });
 
-          final cli = FakeCli(answers: {'get_usage': usage});
-          final claudeSession = claude(cli);
-          await claudeSession.kernel.refreshUsage();
-          await pumpEventQueue();
-          expect(claudeSession.kernel.accountLimits, isNotEmpty);
+        final cli = FakeCli(answers: {'get_usage': usage});
+        final claudeSession = claude(cli);
+        await claudeSession.kernel.refreshUsage();
+        await pumpEventQueue();
+        expect(claudeSession.kernel.accountLimits, isNotEmpty);
 
-          final providers = ModelProviders.memory(
-            providers: [
-              ModelProvider.fromJson({
-                'id': 'agy',
-                'name': 'Antigravity',
-                'protocol': 'antigravity-cli',
-                'models': [
-                  {'id': 'gemini-3-pro'},
-                ],
-              })!,
-            ],
-          );
-          final launches = <ClaudeLaunch>[];
-          final agyKernel = ClaudeCodeKernel(
-            MockKernels.claudeCode,
-            const KernelContext(
-              cwd: '/p',
-              settings: {'model': '@agy/gemini-3-pro'},
-            ),
-            providers: providers,
-            start: (launch) async {
-              launches.add(launch);
-              return FakeCli();
-            },
-          );
-          final transcript = Transcript();
-          agyKernel.events.listen(transcript.apply);
+        final providers = ModelProviders.memory(
+          providers: [
+            ModelProvider.fromJson({
+              'id': 'agy',
+              'name': 'Antigravity',
+              'protocol': 'antigravity-cli',
+              'models': [
+                {'id': 'gemini-3-pro'},
+              ],
+            })!,
+          ],
+        );
+        final launches = <ClaudeLaunch>[];
+        final agyKernel = ClaudeCodeKernel(
+          MockKernels.claudeCode,
+          const KernelContext(
+            cwd: '/p',
+            settings: {'model': '@agy/gemini-3-pro'},
+          ),
+          providers: providers,
+          start: (launch) async {
+            launches.add(launch);
+            return FakeCli();
+          },
+        );
+        final transcript = Transcript();
+        agyKernel.events.listen(transcript.apply);
 
-          expect(agyKernel.accountLimits, isEmpty);
-          await agyKernel.refreshUsage();
-          await pumpEventQueue();
-          expect(launches, isEmpty);
-          expect(agyKernel.accountLimits, isEmpty);
-          expect(transcript.stats!.limits, isEmpty);
-          expect(transcript.stats!.limitsState, LimitsState.unavailable);
+        expect(agyKernel.accountLimits, isEmpty);
+        await agyKernel.refreshUsage();
+        await pumpEventQueue();
+        expect(launches, isEmpty);
+        expect(agyKernel.accountLimits, isEmpty);
+        expect(transcript.stats!.limits, isEmpty);
+        expect(transcript.stats!.limitsState, LimitsState.unavailable);
 
-          agyKernel.dispose();
-          claudeSession.kernel.dispose();
-        },
-      );
+        agyKernel.dispose();
+        claudeSession.kernel.dispose();
+      });
 
       test('on Antigravity ACP, live context_usage updates during a turn and supersedes stale totals', () async {
         final providers = ModelProviders.memory(
@@ -7747,6 +7745,65 @@ void main() {
             transcript.goal?.setAt,
             DateTime.utc(2026, 10, 5, 10).toLocal(),
           );
+        });
+
+        test('an accepted proposal is forwarded to the built-in engine '
+            'only', () async {
+          final hooks = <String, Object?>{'hooks': []};
+          var records = <Map<String, Object?>>[];
+          final (:kernel, :transcript, :cli) = start(hooks, () => records);
+          kernel.send(const KernelTurn(id: 'u1', text: 'go'));
+          await pumpEventQueue();
+          cli.push({'type': 'system', 'subtype': 'init', 'session_id': 's1'});
+
+          hooks['hooks'] = [hook('tests pass')];
+          records = [set('tests pass')];
+          cli.push(done);
+          cli.push(idle);
+          await pumpEventQueue();
+          final goal = transcript.goal!;
+          expect(goal.state, GoalState.active);
+
+          // A bound proposal (this turn, this goal): the gate accepts
+          // it and the transcript records it; nothing was proposed
+          // through this kernel, so its transport saw no control
+          // request (forwarding itself is asserted below).
+          final proposal = goal.proposalFor(
+            turnId: 'u1',
+            proposalType: GoalProposalType.claimMet,
+            evidenceRefs: const ['runs/42'],
+          );
+          expect(proposal.validate(), isNull);
+          expect(proposal.rejectReason(goal: goal, activeTurnId: 'u1'), isNull);
+          transcript.apply(GoalCompletionProposed(1, proposal));
+          await pumpEventQueue();
+          expect(transcript.goalProposals, hasLength(1));
+          expect(cli.requests('propose_goal_completion'), isEmpty);
+
+          // The translator seam the kernel forwards from:
+          // proposedGoal (its callback) fires once per accepted
+          // proposal, never for a rejected one.
+          final forwarded = <GoalCompletionProposal>[];
+          var seq = 0;
+          final t = ClaudeTranslator(
+            emit: (_) {},
+            nextSeq: () => ++seq,
+            goalProposed: forwarded.add,
+          )..reportGoal(goal);
+          t.turnId = 'u1';
+          expect(
+            t.proposeGoalCompletion(proposal),
+            isA<GoalProposalAccepted>(),
+          );
+          expect(forwarded, [proposal]);
+          final stale = goal
+              .copyWith(epoch: goal.epoch + 9)
+              .proposalFor(
+                turnId: 'u1',
+                proposalType: GoalProposalType.claimMet,
+              );
+          expect(t.proposeGoalCompletion(stale), isA<GoalProposalRejected>());
+          expect(forwarded, hasLength(1));
         });
       });
     });
@@ -9160,22 +9217,24 @@ exec /usr/bin/env "\$@"
       expect((ended as TurnEnded).interrupted, isTrue);
     });
 
-    test('a request the server never answers fails instead of hanging',
-        () async {
-      final timeout = CodexKernel.requestTimeout;
-      CodexKernel.requestTimeout = const Duration(milliseconds: 50);
-      try {
-        server.silent = true;
-        kernel.send(const KernelTurn(id: 't1', text: 'hi'));
-        await Future<void>.delayed(const Duration(milliseconds: 300));
-        await pumpEventQueue();
-        final ended = events.last;
-        expect(ended, isA<TurnEnded>());
-        expect((ended as TurnEnded).interrupted, isTrue);
-      } finally {
-        CodexKernel.requestTimeout = timeout;
-      }
-    });
+    test(
+      'a request the server never answers fails instead of hanging',
+      () async {
+        final timeout = CodexKernel.requestTimeout;
+        CodexKernel.requestTimeout = const Duration(milliseconds: 50);
+        try {
+          server.silent = true;
+          kernel.send(const KernelTurn(id: 't1', text: 'hi'));
+          await Future<void>.delayed(const Duration(milliseconds: 300));
+          await pumpEventQueue();
+          final ended = events.last;
+          expect(ended, isA<TurnEnded>());
+          expect((ended as TurnEnded).interrupted, isTrue);
+        } finally {
+          CodexKernel.requestTimeout = timeout;
+        }
+      },
+    );
 
     test('cancel with no local turn still stops the server turn', () async {
       kernel.send(const KernelTurn(id: 't1', text: 'hi'));

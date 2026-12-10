@@ -100,6 +100,10 @@ jobs:
             test/bots/bot_life_test.dart \
             test/bots/bots_test.dart \
             test/workspace/session_tools_test.dart \
+            test/workspace/delivery_ledger_test.dart \
+            test/kernel/goal_settlement_test.dart \
+            packages/bao_agent/test/units/goal_verifier_test.dart \
+            packages/bao_agent/test/units/goal_proposal_wiring_test.dart \
             test/claude_process_test.dart \
             test/kernel/core_ripgrep_test.dart \
             test/kernel_test.dart \

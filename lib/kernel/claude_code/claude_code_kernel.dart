@@ -180,6 +180,7 @@ class ClaudeCodeKernel
             emit: emit,
             nextSeq: () => nextSeq,
             goalSaid: _syncGoal,
+            goalProposed: _forwardGoalProposal,
             ownModel: _ownModel,
           )
           ..onForkedCommand = _followForked
@@ -2704,6 +2705,23 @@ class ClaudeCodeKernel
   /// moment later, once.
   Timer? _goalRetry;
   bool _goalRetried = false;
+
+  /// An accepted completion proposal (AC1 gate), to the engine behind
+  /// this session (AC2). Fire-and-forget (`_tell` swallows refusals):
+  /// where the transport is the real CLI, the unknown subtype is
+  /// refused and nothing happens; where it is the built-in core, the
+  /// engine binds it or records it stale. The transcript keeps the
+  /// proposal either way. (`_launched.builtinCore` is Antigravity-only
+  /// narrowing, not "is the built-in core" — most built-in sessions
+  /// have it false, so it must not gate this.)
+  void _forwardGoalProposal(GoalCompletionProposal proposal) {
+    // Gated only on this kernel being alive and its control channel up
+    // (`_running` is exactly that); never on `_launched.builtinCore`,
+    // which narrows Antigravity providers only. `_tell` re-checks and
+    // swallows refusal, so a real-CLI transport simply ignores this.
+    if (_disposed || !_running || _control == null) return;
+    _tell('propose_goal_completion', {'proposal': proposal.toJson()});
+  }
 
   /// Has the goal as Claude Code now has it (see claude_goal.dart): one
   /// reading at a time, the last asked for done after it.

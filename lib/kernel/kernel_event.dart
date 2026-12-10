@@ -207,6 +207,15 @@ final class GoalReported extends KernelEvent {
   final KernelGoal? goal;
 }
 
+/// A worker proposed the goal complete (AC1). Applying it records the
+/// proposal and leaves the goal `active`; it never sets met/failed.
+/// Only AC2's verifier may do that (via a later GoalReported).
+final class GoalCompletionProposed extends KernelEvent {
+  const GoalCompletionProposed(super.seq, this.proposal);
+
+  final GoalCompletionProposal proposal;
+}
+
 /// The session's Antigravity native swarm snapshot; null with none.
 final class SwarmReported extends KernelEvent {
   const SwarmReported(super.seq, this.swarm);

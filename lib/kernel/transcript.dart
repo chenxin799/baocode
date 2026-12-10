@@ -102,6 +102,14 @@ class Transcript {
   /// The session's goal, if it has one (or just met one).
   KernelGoal? goal;
 
+  /// Accepted completion proposals (AC1), in order. Applying one never
+  /// changes [goal] — that stays AC2's verifier's job. Replay-safe:
+  /// re-applying the same seq is a no-op (see [apply]), and a proposal
+  /// whose binding no longer matches the current goal/turn is recorded
+  /// but inert (it binds to nothing now). AC3 consumes this list for
+  /// delivery; AC1 does not deliver.
+  final List<GoalCompletionProposal> goalProposals = [];
+
   /// The session's Antigravity native swarm, if one is active or kept.
   SwarmSnapshot? swarm;
 
@@ -262,6 +270,13 @@ class Transcript {
         tasks = reported;
       case GoalReported(goal: final reported):
         goal = reported;
+      case GoalCompletionProposed(proposal: final proposal):
+        // AC1 isolation: record only. Never touches goal state — a
+        // worker proposal is not met/failed; AC2's verifier decides.
+        // A stale binding (goal replaced since) stays recorded but
+        // inert: rejectReason will fail against the current goal.
+        if (proposal.validate() != null) return false;
+        goalProposals.add(proposal);
       case SwarmReported(swarm: final reported):
         if (swarm == null && reported != null) swarmSeq = event.seq;
         swarm = reported;

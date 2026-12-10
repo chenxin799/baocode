@@ -7,6 +7,7 @@ import '../../l10n/l10n.dart';
 import '../../swarm/swarm_model.dart';
 import '../kernel_event.dart';
 import '../kernel_types.dart';
+import '../goal_completion_gate.dart';
 import '../output_meter.dart';
 import 'claude_goal.dart';
 import 'claude_numbers.dart';
@@ -26,11 +27,19 @@ class ClaudeTranslator {
     required this.emit,
     required this.nextSeq,
     this.goalSaid,
+    this.goalProposed,
     this.ownModel,
   });
 
   final void Function(KernelEvent event) emit;
   final int Function() nextSeq;
+
+  /// A worker's bound completion proposal was accepted (AC1): the
+  /// kernel forwards it to the engine (`propose_goal_completion`) so
+  /// the verifier can judge it (AC2). Replay never calls this: kept
+  /// proposals are history only. Null when no engine is behind this
+  /// translator (real CLI, history gathering).
+  final void Function(GoalCompletionProposal proposal)? goalProposed;
 
   /// A subagent's model, as its upstream answered it (a bare id), as the
   /// session's upstream's [modelRef] where that upstream has it: another
@@ -630,9 +639,11 @@ class ClaudeTranslator {
         _replayedAt(message);
       case 'system':
         _system(message);
-      // Kept beside a session's messages: how its goal stood.
+      // Kept beside a session's messages: how its goal stood, and any
+      // completion proposals (AC1) kept beside it.
       case 'attachment' when replaying:
-        if (_map(message['attachment'])['type'] == 'goal_status') {
+        final type = _map(message['attachment'])['type'];
+        if (type == 'goal_status' || type == 'goal_completion_proposal') {
           _goalRecords.add(message);
         }
     }
@@ -704,9 +715,14 @@ class ClaudeTranslator {
 
   /// The kept session is all replayed: times its last turn, and has its
   /// goal as it stood (one met or given up on, nothing to show any more).
+  /// Kept completion proposals (AC1) are replayed inertly after it:
+  /// recorded on the transcript, goal state unchanged.
   void endReplay() {
     endPage();
     reportGoal(keptGoal(_goalRecords, seen: _goalRecords.length));
+    for (final proposal in completionProposals(_goalRecords)) {
+      emit(GoalCompletionProposed(nextSeq(), proposal));
+    }
     _goalRecords.clear();
   }
 
@@ -3767,6 +3783,24 @@ class ClaudeTranslator {
     if (goal == _goal) return;
     _goal = goal;
     emit(GoalReported(nextSeq(), goal));
+  }
+
+  /// AC1: a worker proposes the goal complete. Routed through the gate
+  /// so a cross-goal/turn/digest proposal is dropped here and never
+  /// emitted — Transcript only ever records bound proposals. The
+  /// accepted proposal is emitted as [GoalCompletionProposed]; it does
+  /// not touch [reportGoal]'s goal (that is AC2's verifier).
+  GoalProposalOutcome proposeGoalCompletion(GoalCompletionProposal proposal) {
+    final gate = GoalCompletionGate(
+      goal: () => _goal,
+      activeTurnId: () => turnId,
+      emit: (accepted) => emit(GoalCompletionProposed(nextSeq(), accepted)),
+      onAccepted: (accepted) {
+        // Live only: replay emits kept proposals without the gate.
+        if (!replaying) goalProposed?.call(accepted);
+      },
+    );
+    return gate.propose(proposal);
   }
 
   /// The note a check of the goal that finds it not met gives the model
