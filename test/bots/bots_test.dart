@@ -22,6 +22,7 @@ import 'package:baocode/kernel/claude_code/claude_code_kernel.dart';
 import 'package:baocode/kernel/claude_code/claude_code_transport.dart';
 import 'package:baocode/kernel/claude_code/claude_sdk_tools.dart';
 import 'package:baocode/kernel/claude_code/mock_claude_code_transport.dart';
+import 'package:baocode/workspace/delivery_ledger.dart';
 import 'package:baocode/workspace/preference_store.dart';
 import 'package:baocode/images/image_tools.dart';
 import 'package:baocode/workspace/workspace.dart';
@@ -2183,6 +2184,160 @@ void main() {
       expect(bots.typing(bot), isFalse);
       expect(bots.atWork(bot)!.group, 'g1');
       session.stop();
+    });
+
+    test('with the ledger (AC4): told once, kept across a restart', () async {
+      final ledgerStore = MemoryPreferenceStore();
+      final ledger = DeliveryLedger(ledgerStore, clock: () => now);
+      final own = Bots(
+        workspace: workspace,
+        folders: folders,
+        store: store,
+        ledger: ledger,
+        clock: () => now,
+        computer: () async => 'Test computer',
+      );
+      addTearDown(own.dispose);
+      await own.start();
+      final bot = own.bots.single;
+      own.save(
+        id: bot.id,
+        name: bot.name,
+        identity: bot.identity,
+        abilities: {...bot.abilities, BotAbility.proactive},
+      );
+      final watched = own.byId(bot.id)!;
+
+      final agent = workspace.startAgent(workspace.projectAt(app));
+      own.watch(watched, agent);
+      agent.session.send(const ComposerMessage(text: 'build it'));
+      for (var i = 0; i < 300 && !agent.session.isStreaming; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+      agent.session.stop();
+      for (var i = 0; i < 300 && agent.session.isStreaming; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+      workspace.notifyListeners();
+      await pumpEventQueue();
+      // Queued on the ledger before it is told; its pacer has it too.
+      final queued = ledger.pending(kind: 'botEvent', botId: bot.id);
+      expect(queued, hasLength(1));
+
+      // Held while the bot answers: delivering sends nothing.
+      final thread = own.threadFor(watched);
+      thread.session.send(const ComposerMessage(text: 'hi'));
+      for (var i = 0; i < 300 && !thread.session.isStreaming; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+      now = now.add(const Duration(minutes: 2));
+      own.deliver();
+      await pumpEventQueue();
+      expect(
+        thread.session.itemCount,
+        greaterThan(0),
+      );
+      thread.session.stop();
+      for (var i = 0; i < 300 && thread.session.isStreaming; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+
+      // Settled: told once, delivered twice over tells it once.
+      own.deliver();
+      await pumpEventQueue();
+      own.deliver();
+      await pumpEventQueue();
+      final told = [
+        for (var i = 0; i < thread.session.itemCount; i++)
+          if (thread.session.itemAt(i) case final UserMessageItem item)
+            ?ChatCodec.botEvent(item),
+      ].where((t) => t.contains('done:')).toList();
+      expect(told, hasLength(1));
+      expect(ledger.lastReportedKey(bot.id), queued.single.deliveryKey);
+      expect(ledger.pending(kind: 'botEvent', botId: bot.id), isEmpty);
+
+      // A restart over the same folders and ledger store: not told again.
+      final restarted = DeliveryLedger(ledgerStore, clock: () => now);
+      final again = Bots(
+        workspace: workspace,
+        folders: folders,
+        store: store,
+        ledger: restarted,
+        clock: () => now,
+        computer: () async => 'Test computer',
+      );
+      addTearDown(again.dispose);
+      await again.start();
+      await pumpEventQueue();
+      expect(restarted.pending(kind: 'botEvent', botId: bot.id), isEmpty);
+      expect(restarted.lastReportedKey(bot.id), queued.single.deliveryKey);
+    });
+
+    test('with the ledger (AC4): a notice is kept across a restart with '
+        'the same id, and delivered once', () async {
+      final ledgerStore = MemoryPreferenceStore();
+      final ledger = DeliveryLedger(ledgerStore, clock: () => now);
+      final own = Bots(
+        workspace: workspace,
+        folders: folders,
+        store: store,
+        ledger: ledger,
+        clock: () => now,
+        computer: () async => 'Test computer',
+      );
+      addTearDown(own.dispose);
+      await own.start();
+      final bot = own.bots.single;
+      own.save(
+        id: bot.id,
+        name: bot.name,
+        identity: bot.identity,
+        abilities: {...bot.abilities, BotAbility.proactive},
+      );
+      final watched = own.byId(bot.id)!;
+      own.setWatchRules(watched, const [
+        BotWatchRule(kinds: {BotEventKind.done}, action: BotWatchAction.notify),
+      ]);
+
+      final agent = workspace.startAgent(workspace.projectAt(app));
+      agent.session.send(const ComposerMessage(text: 'build it'));
+      for (var i = 0; i < 300 && !agent.session.isStreaming; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+      agent.session.stop();
+      for (var i = 0; i < 300 && agent.session.isStreaming; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+      workspace.notifyListeners();
+      await pumpEventQueue();
+      own.deliver();
+      await pumpEventQueue();
+      final first = own.notices(watched);
+      expect(first, hasLength(1));
+      expect(ledger.pending(kind: 'notice', botId: bot.id), hasLength(1));
+
+      // A new Bots over the same folders and ledger: the notice kept,
+      // its id the same; delivered once, its watermark advances.
+      final restarted = DeliveryLedger(ledgerStore, clock: () => now);
+      final again = Bots(
+        workspace: workspace,
+        folders: folders,
+        store: store,
+        ledger: restarted,
+        clock: () => now,
+        computer: () async => 'Test computer',
+      );
+      addTearDown(again.dispose);
+      await again.start();
+      await pumpEventQueue();
+      final againBot = again.byId(bot.id)!;
+      expect(again.notices(againBot).single.id, first.single.id);
+      again.markNoticeDelivered(againBot, first.single.id);
+      expect(restarted.pending(kind: 'notice', botId: bot.id), isEmpty);
+      expect(
+        restarted.lastReportedKey(bot.id),
+        startsWith('notice:${bot.id}:'),
+      );
     });
   });
 

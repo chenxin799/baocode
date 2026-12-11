@@ -18,6 +18,7 @@ import '../kernel/kernel_types.dart' show KernelOption;
 import '../kernel/queued_messages.dart';
 import '../link/chat_codec.dart';
 import '../link/link_platform.dart';
+import '../workspace/delivery_ledger.dart';
 import '../workspace/preference_store.dart';
 import '../workspace/workspace.dart';
 import 'bot.dart';
@@ -49,9 +50,11 @@ class Bots extends ChangeNotifier implements ClaudeSdkGate, SessionToolsBots {
     this.chinese = false,
     this.longRun = const Duration(minutes: 30),
     Future<String?> Function()? computer,
+    DeliveryLedger? ledger,
   }) : folders = folders ?? BotFolders.data(),
        _clock = clock ?? DateTime.now,
-       _computerName = computer ?? _thisComputer;
+       _computerName = computer ?? _thisComputer,
+       _ledger = ledger;
 
   final Workspace workspace;
   final BotFolders folders;
@@ -64,6 +67,17 @@ class Bots extends ChangeNotifier implements ClaudeSdkGate, SessionToolsBots {
   /// each is told of.
   final PreferenceStore? store;
   final DateTime Function() _clock;
+
+  /// The delivery ledger (AC4): what a bot is told of, notified of and
+  /// noted, queued on it before it is sent and kept across runs, so a
+  /// restart delivers what was not, once. Null with [store] in tests:
+  /// then as before, only for the run. Shared with the session tools'
+  /// reports ([SessionTools.ledger]) in the app.
+  final DeliveryLedger? _ledger;
+
+  /// The ledger, for tests.
+  @visibleForTesting
+  DeliveryLedger? get ledgerStore => _ledger;
 
   /// Whether the assistant made at first is named and told in Chinese.
   final bool chinese;
@@ -160,6 +174,12 @@ class Bots extends ChangeNotifier implements ClaudeSdkGate, SessionToolsBots {
         ];
       }
     }
+    final ledger = _ledger;
+    if (ledger != null) {
+      await ledger.load();
+      if (_disposed) return;
+      SessionTools.ledger ??= ledger;
+    }
     _me = _readMe();
     _bots = _readBots();
     if (!_bots.any((bot) => bot.assistant)) {
@@ -171,7 +191,7 @@ class Bots extends ChangeNotifier implements ClaudeSdkGate, SessionToolsBots {
     workspace.agentSetup = _setup;
     ClaudeSdkTools.gate = this;
     BotTools.register(this);
-    SessionTools.register(workspace, bots: this);
+    SessionTools.register(workspace, bots: this, ledger: _ledger);
     // The conversations kept from the last run listed first: else each
     // bot, finding none yet, would start another and go on in that.
     if (workspace.loading) await workspace.loaded;
@@ -179,6 +199,9 @@ class Bots extends ChangeNotifier implements ClaudeSdkGate, SessionToolsBots {
     // Each with its conversation, for the phones to open from the first.
     _bots.forEach(threadFor);
     groups.start();
+    // What was queued for the bots in an earlier run, theirs to send
+    // once their conversations are open (AC4).
+    _restoreDeliveries();
     _dropWorld(root);
     workspace.addListener(_watch);
     _watch();
@@ -443,13 +466,112 @@ class Bots extends ChangeNotifier implements ClaudeSdkGate, SessionToolsBots {
     }
   }
 
-  /// A note of the app's to [bot], in its conversation.
+  /// A note of the app's to [bot], in its conversation: on the ledger
+  /// first (AC4), or sent at once with no ledger. Its picture, if any,
+  /// goes with the first sending; a held or failed note is retried
+  /// without it.
   void _note(Bot bot, String text, {List<ImageAttachment> images = const []}) {
+    final ledger = _ledger;
+    if (ledger != null) {
+      final at = _clock();
+      ledger.enqueue(
+        DeliveryRecord(
+          deliveryKey: _noteKey(bot.id, text, at),
+          kind: 'note',
+          createdAt: at,
+          botId: bot.id,
+          text: text,
+        ),
+      );
+      unawaited(ledger.ensureSaved().then((_) {
+        if (!_disposed) deliver();
+      }));
+      // With the note, now: its picture is not kept on the ledger.
+      final thread = threadOf(bot);
+      if (thread != null &&
+          thread.isOpen &&
+          images.isNotEmpty &&
+          !thread.session.isStreaming) {
+        thread.session.send(
+          ComposerMessage(text: botEventMessage(text), images: images),
+        );
+        ledger.applyOutcome(
+          _noteKey(bot.id, text, at),
+          DeliveryOutcome.delivered,
+        );
+      }
+      return;
+    }
     final thread = threadOf(bot);
     if (thread == null || !thread.isOpen) return;
     thread.session.send(
       ComposerMessage(text: botEventMessage(text), images: images),
     );
+  }
+
+  /// A note's key: its bot, its text, and when it was queued.
+  static String _noteKey(String botId, String text, DateTime at) =>
+      'note:$botId:${at.microsecondsSinceEpoch}:${text.hashCode}';
+
+  /// What the ledger kept for the bots, back in hand (AC4): each bot's
+  /// undelivered events in its pacer again (to be told together, as
+  /// before), its notices kept, each undelivered note queued for
+  /// [deliver]. Delivered and dead are not told again.
+  void _restoreDeliveries() {
+    final ledger = _ledger;
+    if (ledger == null) return;
+    for (final bot in _bots) {
+      final mine = ledger.pending(botId: bot.id);
+      for (final record in mine) {
+        switch (record.kind) {
+          case 'botEvent':
+            if (record.chat case final chat?) {
+              (_pacers[bot.id] ??= BotPacer()).add(
+                BotEvent(
+                  chat: chat,
+                  title: record.title ?? '',
+                  project: record.project ?? '',
+                  projectPath: record.projectPath,
+                  kind: BotEventKind.values.firstWhere(
+                    (k) => k.name == record.state,
+                    orElse: () => BotEventKind.done,
+                  ),
+                  at: record.createdAt,
+                  detail: record.detail,
+                ),
+              );
+            }
+          case 'notice':
+            _keptNotice(bot, record);
+          case 'note':
+          // Sent by [deliver], below.
+        }
+      }
+    }
+    unawaited(
+      ledger.ensureSaved().then((_) {
+        if (!_disposed) deliver();
+      }),
+    );
+  }
+
+  /// [record] as one of [bot]'s notices kept.
+  void _keptNotice(Bot bot, DeliveryRecord record) {
+    final notices = _notices[bot.id] ??= [];
+    if (notices.any((n) => n.id == record.noticeId)) return;
+    notices.add(
+      LinkBotNotice(
+        id: record.noticeId ?? record.revision,
+        kind: record.state ?? 'done',
+        chat: record.chat ?? '',
+        title: record.title ?? '',
+        project: record.project ?? '',
+        detail: record.detail,
+      ),
+    );
+    if (notices.length > maxNotices) {
+      notices.removeRange(0, notices.length - maxNotices);
+    }
   }
 
   /// The assistant as the app starts it, in [root]: its files written.
@@ -1181,6 +1303,7 @@ class Bots extends ChangeNotifier implements ClaudeSdkGate, SessionToolsBots {
     _pacers.remove(bot.id);
     _restartWhenIdle.remove(bot.id);
     _seen.remove(bot.id);
+    _ledger?.purgeBot(bot.id);
     _writeLaters(bot, const []);
     threadFor(bot);
     _save();
@@ -1216,6 +1339,7 @@ class Bots extends ChangeNotifier implements ClaudeSdkGate, SessionToolsBots {
     _pacers.remove(bot.id);
     _watching.remove(bot.id);
     _seen.remove(bot.id);
+    _ledger?.purgeBot(bot.id);
     _restartWhenIdle.remove(bot.id);
     _followed.removeWhere((session, _) => !_sessionOf(session));
     _save();
@@ -1630,6 +1754,7 @@ class Bots extends ChangeNotifier implements ClaudeSdkGate, SessionToolsBots {
         switch (action) {
           case BotWatchAction.tell:
             (_pacers[bot.id] ??= BotPacer()).add(event);
+            _queueEvent(bot, event);
           case BotWatchAction.notify:
             _notice(bot, event);
             notified = true;
@@ -1675,8 +1800,59 @@ class Bots extends ChangeNotifier implements ClaudeSdkGate, SessionToolsBots {
   List<LinkBotNotice> notices(Bot bot) =>
       List.unmodifiable(_notices[bot.id] ?? const <LinkBotNotice>[]);
 
+  /// [event] told to [bot]: queued on the ledger first (AC4), so what
+  /// was not told survives a restart and is told once. Its key, from its
+  /// agent and kind and when it came.
+  void _queueEvent(Bot bot, BotEvent event) {
+    final ledger = _ledger;
+    if (ledger == null) return;
+    ledger.enqueue(
+      DeliveryRecord(
+        deliveryKey: _eventKey(bot.id, event),
+        kind: 'botEvent',
+        createdAt: event.at,
+        botId: bot.id,
+        chat: event.chat,
+        title: event.title,
+        project: event.project,
+        projectPath: event.projectPath,
+        state: event.kind.name,
+        detail: event.detail,
+      ),
+    );
+  }
+
+  /// An event's key, for [bot]: its agent, its kind, and when it came.
+  static String _eventKey(String botId, BotEvent event) =>
+      'botEvent:$botId:${event.chat}:${event.kind.name}'
+      ':${event.at.millisecondsSinceEpoch}';
+
   /// [event], for the phone to notify of in [bot]'s name: [bot] not woken.
+  /// Queued on the ledger first (AC4): same event again is the same
+  /// notice, and a restart keeps it.
   void _notice(Bot bot, BotEvent event) {
+    final ledger = _ledger;
+    if (ledger != null) {
+      final key = 'notice:${bot.id}:${event.chat}:${event.kind.name}'
+          ':${event.at.millisecondsSinceEpoch}';
+      final record = ledger.enqueue(
+        DeliveryRecord(
+          deliveryKey: key,
+          kind: 'notice',
+          createdAt: event.at,
+          botId: bot.id,
+          chat: event.chat,
+          title: event.title,
+          project: event.project,
+          projectPath: event.projectPath,
+          state: event.kind.name,
+          detail: event.detail,
+        ),
+      );
+      unawaited(ledger.ensureSaved());
+      _keptNotice(bot, record);
+      return;
+    }
     // Rising across runs: by the time, past the last if that is not.
     _lastNotice = math.max(_lastNotice + 1, _clock().microsecondsSinceEpoch);
     final notices = _notices[bot.id] ??= [];
@@ -1692,6 +1868,19 @@ class Bots extends ChangeNotifier implements ClaudeSdkGate, SessionToolsBots {
     );
     if (notices.length > maxNotices) {
       notices.removeRange(0, notices.length - maxNotices);
+    }
+  }
+
+  /// [bot]'s notice of [event] delivered (its phone push went out; see
+  /// PushWatcher): its watermark advances only now.
+  @visibleForTesting
+  void markNoticeDelivered(Bot bot, int noticeId) {
+    final ledger = _ledger;
+    if (ledger == null) return;
+    for (final record in ledger.pending(kind: 'notice', botId: bot.id)) {
+      if (record.noticeId == noticeId) {
+        ledger.applyOutcome(record.deliveryKey, DeliveryOutcome.delivered);
+      }
     }
   }
 
@@ -1846,6 +2035,10 @@ class Bots extends ChangeNotifier implements ClaudeSdkGate, SessionToolsBots {
       }
       if (due != null && (next == null || due.isBefore(next))) next = due;
     }
+    if (_ledger case final ledger? when ledger.hasPending) {
+      final due = ledger.nextDueAt();
+      if (due != null && (next == null || due.isBefore(next))) next = due;
+    }
     if (next == null) return;
     _timer = Timer(next.difference(now), deliver);
   }
@@ -1853,9 +2046,19 @@ class Bots extends ChangeNotifier implements ClaudeSdkGate, SessionToolsBots {
   /// Tells each bot what is due: a message of the app's in its
   /// conversation, which it answers as it writes first. One failing does
   /// not starve the rest; what is due it stays due, for the next round.
+  /// With the ledger (AC4), what is told is on it first and marked
+  /// delivered only once its send succeeded; a bot busy answering holds
+  /// it. [deliver] stays synchronous for callers (tests, timers): the
+  /// ledger's writes are awaited through it only where the ledger itself
+  /// is awaited (its queued writes settle in order).
   @visibleForTesting
   void deliver() {
     if (!_hasPhone) return;
+    final ledger = _ledger;
+    if (ledger != null) {
+      unawaited(_deliverLedger(ledger));
+      return;
+    }
     final now = _clock();
     var busy = false;
     for (final bot in _bots) {
@@ -1913,6 +2116,109 @@ class Bots extends ChangeNotifier implements ClaudeSdkGate, SessionToolsBots {
       _timer = Timer(const Duration(seconds: 30), _schedule);
     } else {
       _schedule();
+    }
+  }
+
+  bool _delivering = false;
+
+  /// What is due, on the ledger: each bot's due events (its pacer, as
+  /// before) and laters, told together in one message when its send
+  /// succeeds — that message's event records then delivered, its laters
+  /// taken out. A note of the app's is sent on its own. A bot busy
+  /// answering holds what is its. Laters have no ledger record of their
+  /// own: their file is their record, removed only after a send.
+  Future<void> _deliverLedger(DeliveryLedger ledger) async {
+    if (_delivering || _disposed) return;
+    _delivering = true;
+    try {
+      await ledger.ensureSaved();
+      final now = _clock();
+      var busy = false;
+      for (final bot in _bots) {
+        if (_disposed) return;
+        // Notes of the app's to this bot, each on its own.
+        for (final record in ledger.due(kind: 'note', botId: bot.id)) {
+          final thread = threadFor(bot);
+          if (thread.isOpen && thread.session.isStreaming) {
+            ledger.applyOutcome(record.deliveryKey, DeliveryOutcome.held);
+            busy = true;
+            continue;
+          }
+          try {
+            final sent = thread.session.send(
+              ComposerMessage(text: botEventMessage(record.text ?? '')),
+            );
+            ledger.applyOutcome(
+              record.deliveryKey,
+              sent == null ? DeliveryOutcome.failed : DeliveryOutcome.delivered,
+              error: sent == null ? 'not taken' : null,
+            );
+          } on Object catch (e) {
+            ledger.applyOutcome(
+              record.deliveryKey,
+              DeliveryOutcome.failed,
+              error: '$e',
+            );
+          }
+          await ledger.ensureSaved();
+        }
+        final pacer = _pacers[bot.id];
+        final waiting = laters(bot);
+        final due = [
+          for (final later in waiting)
+            if (!later.at.isAfter(now)) later,
+        ];
+        if ((pacer?.hasPending ?? false) == false && due.isEmpty) continue;
+        final thread = threadFor(bot);
+        if (thread.isOpen && thread.session.isStreaming) {
+          busy = true;
+          continue;
+        }
+        final events = pacer?.take(now) ?? const <BotEvent>[];
+        if (events.isEmpty && due.isEmpty) continue;
+        String? sent;
+        try {
+          sent = thread.session.send(
+            ComposerMessage(
+              text: botEventMessage(
+                botWakeText(now, events: events, laters: due),
+              ),
+            ),
+          );
+        } on Object catch (e) {
+          debugPrint('bots: telling ${bot.name} failed: $e');
+          sent = null;
+        }
+        if (sent == null) {
+          if (pacer != null) {
+            for (final event in events) {
+              pacer.add(event);
+            }
+          }
+          busy = true;
+          continue;
+        }
+        for (final event in events) {
+          ledger.applyOutcome(
+            _eventKey(bot.id, event),
+            DeliveryOutcome.delivered,
+          );
+        }
+        if (due.isNotEmpty) {
+          // Sent, then taken out: what else it wrote there stays.
+          final path = p.join(bot.folder, BotFiles.later);
+          _writeText(path, BotFiles.withoutLaters(_readText(path), due));
+        }
+        await ledger.ensureSaved();
+      }
+      if (busy || _pacers.values.any((p) => p.hasPending)) {
+        _timer?.cancel();
+        _timer = Timer(const Duration(seconds: 30), _schedule);
+      } else {
+        _schedule();
+      }
+    } finally {
+      _delivering = false;
     }
   }
 }
