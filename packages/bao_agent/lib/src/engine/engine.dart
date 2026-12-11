@@ -23,6 +23,7 @@ import '../util/json.dart';
 import 'agent_loop.dart';
 import 'compaction.dart';
 import 'context.dart';
+import 'goal_verifier.dart';
 import 'session.dart';
 import 'session_store.dart';
 import 'tasks.dart';
@@ -208,7 +209,9 @@ class AgentEngine {
     this.options, {
     required void Function(Map<String, Object?> message) send,
     ModelClient Function(ApiConfig config)? clientFactory,
-  }) : _send = send {
+    GoalVerifierPort? goalVerifier,
+  }) : _goalVerifier = goalVerifier,
+       _send = send {
     session = AgentSession(
       options: options,
       emit: send,
@@ -224,6 +227,10 @@ class AgentEngine {
   }
 
   final EngineOptions options;
+
+  /// The read-only verifier that settles the goal, AC1/AC3's port; null
+  /// (no verifier injected) settles nothing.
+  final GoalVerifierPort? _goalVerifier;
   final void Function(Map<String, Object?>) _send;
   late final AgentSession session;
   late final Future<void> _ready;
@@ -1929,6 +1936,26 @@ class AgentEngine {
     session.goalSetAt = null;
   }
 
+  /// The verifier that settles the goal: the injected port (AC1/AC3's
+  /// settlement channel), or the evidence-only quickQuery verifier over
+  /// the transcript. Either way it is read-only, tool-less, and
+  /// fail-closed (`goal_verifier.dart`).
+  GoalVerifierPort get _verifier =>
+      _goalVerifier ??
+      QuickQueryGoalVerifier(
+        ({
+          required String system,
+          required String prompt,
+          CancelToken? cancel,
+          int maxTokens = 600,
+        }) => session.quickQuery(
+          system: system,
+          prompt: prompt,
+          cancel: cancel,
+          maxTokens: maxTokens,
+        ),
+      );
+
   Future<HookResult> _checkGoal(
     Map<String, Object?> input,
     CancelToken cancel,
@@ -1936,36 +1963,51 @@ class AgentEngine {
     final condition = session.goal;
     if (condition == null) return const HookResult();
     session.goalChecks++;
-    final String answer;
+    final VerifierVerdict verdict;
     try {
-      answer = await session.quickQuery(
-        system: goalCheckSystem,
-        prompt: goalCheckPrompt(
-          condition,
-          transcriptText(session.store.apiMessages(), maxChars: 40000),
+      verdict = await _verifier.verify(
+        GoalVerificationRequest(
+          condition: condition,
+          evidence: [
+            transcriptText(session.store.apiMessages(), maxChars: 40000),
+          ],
         ),
         cancel: cancel,
-        maxTokens: 600,
       );
     } on Cancelled {
       rethrow;
     } on Object catch (error) {
+      // A verifier that throws settles nothing; the goal stands.
       return HookResult(error: 'The goal could not be checked: $error');
     }
-    final verdict = extractJson(answer);
-    final met = verdict['ok'] == true || verdict['met'] == true;
-    final reason =
-        asText(verdict['reason']) ??
-        (met ? 'The goal is met.' : 'The goal is not met yet.');
-    if (met) {
+    final reason = verdict.reason;
+    if (settlementAllowed(verdict)) {
       _endGoal(met: true, reason: reason);
       return const HookResult();
+    }
+    if (verdict.isInconclusive) {
+      // Nothing was proved either way: the goal is neither met nor
+      // given up on. It stands, and the agent is sent back with why
+      // the check settled nothing.
+      _goalRecord({
+        'condition': condition,
+        'met': false,
+        'reason': reason,
+        'verdict': verdict.kind.wire,
+      });
+      return HookResult(blocked: true, reason: reason);
     }
     if (session.goalChecks >= _maxGoalChecks) {
       _endGoal(met: false, failed: true, reason: reason);
       return const HookResult();
     }
-    _goalRecord({'condition': condition, 'met': false, 'reason': reason});
+    _goalRecord({
+      'condition': condition,
+      'met': false,
+      'reason': reason,
+      'verdict': verdict.kind.wire,
+      if (verdict.gaps.isNotEmpty) 'gaps': verdict.gaps,
+    });
     return HookResult(blocked: true, reason: reason);
   }
 
