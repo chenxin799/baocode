@@ -10,6 +10,19 @@
 //
 // Its output says next to nothing of it: a check that finds the goal met
 // or not to be met, or an error that ends it, leaves no line there.
+//
+// AC1 compatibility policy for old sessions:
+// - Old `goal_status` lines (no proposal kind) are read exactly as
+//   before by [keptGoal]: met/failed still surface as they did, and an
+//   old session simply has no proposals. Nothing is migrated or
+//   rewritten.
+// - Worker completion goes through goal_completion_proposal records
+//   (see [completionProposals]), a separate attachment type. keptGoal
+//   ignores them, so replaying a session with proposals yields the
+//   same goal semantics as without them; proposals are recorded
+//   inertly until AC2's verifier acts.
+// - A proposal never creates a met/failed goal_state line. Only the
+//   verifier (AC2) may write those, via the evaluator path above.
 
 import '../kernel_types.dart';
 import 'claude_numbers.dart';
@@ -97,6 +110,29 @@ KernelGoal? goalInEffect(KernelGoal? kept, String? hooked) {
   if (hooked == null) return active ? null : kept;
   if (active && kept!.condition == hooked) return kept;
   return KernelGoal(hooked);
+}
+
+/// Accepted worker proposals kept in [records] (AC1 replay), in order.
+/// Each record is an attachment of type `goal_completion_proposal`
+/// carrying the proposal JSON (see GoalCompletionProposal.toJson).
+/// Malformed or legacy entries are skipped, never fatal — and they
+/// never change the goal keptGoal derives: proposals are inert until
+/// AC2's verifier binds one.
+List<GoalCompletionProposal> completionProposals(
+  List<Map<String, Object?>> records,
+) {
+  final proposals = <GoalCompletionProposal>[];
+  for (final entry in records) {
+    if (entry['attachment'] case final Map<Object?, Object?> record
+        when record['type'] == 'goal_completion_proposal') {
+      final proposal = GoalCompletionProposal.tryFromJson({
+        'kind': 'goal_completion_proposal',
+        for (final e in record.entries) e.key.toString(): e.value,
+      });
+      if (proposal != null) proposals.add(proposal);
+    }
+  }
+  return proposals;
 }
 
 DateTime? _timeOf(Map<String, Object?> entry) => switch (entry['timestamp']) {

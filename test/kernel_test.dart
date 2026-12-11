@@ -36,6 +36,7 @@ import 'package:baocode/kernel/codex/codex_kernel.dart';
 import 'package:baocode/kernel/codex/codex_transport.dart';
 import 'package:baocode/kernel/commit_attribution.dart';
 import 'package:baocode/kernel/extension_switches.dart';
+import 'package:baocode/kernel/goal_completion_gate.dart';
 import 'package:baocode/kernel/kernel_event.dart';
 import 'package:baocode/kernel/kernel_types.dart';
 import 'package:baocode/kernel/mock/mock_kernels.dart';
@@ -7577,6 +7578,218 @@ void main() {
         expect(goalInEffect(kept, 'ship it'), KernelGoal('ship it'));
         final met = KernelGoal('tests pass', state: GoalState.met);
         expect(goalInEffect(met, null), same(met));
+      });
+
+      group('completion proposals (AC1)', () {
+        KernelGoal activeGoal() => KernelGoal(
+          'tests pass',
+          setAt: DateTime.utc(2026, 10, 5, 10),
+        );
+        GoalCompletionProposal proposalFor(
+          KernelGoal goal, {
+          String? turnId = 't1',
+          String? goalId,
+          int? epoch,
+          String? digest,
+        }) {
+          final bound = goal.proposalFor(
+            turnId: turnId!,
+            proposalType: GoalProposalType.claimMet,
+            evidenceRefs: const ['test-run:1'],
+          );
+          // Cross-binding cases are built by overriding one bound field.
+          if (goalId == null && epoch == null && digest == null) return bound;
+          return GoalCompletionProposal(
+            goalId: goalId ?? bound.goalId,
+            turnId: bound.turnId,
+            epoch: epoch ?? bound.epoch,
+            objectiveDigest: digest ?? bound.objectiveDigest,
+            proposalType: bound.proposalType,
+            evidenceRefs: bound.evidenceRefs,
+          );
+        }
+        GoalCompletionGate gate(Transcript t, {String? turn = 't1'}) =>
+            GoalCompletionGate(
+              goal: () => t.goal,
+              activeTurnId: () => turn,
+              emit: (p) {},
+            );
+        Transcript transcriptWith(KernelGoal goal) {
+          final t = Transcript();
+          t.apply(GoalReported(1, goal));
+          return t;
+        }
+
+        test('fields are required and validated', () {
+          final goal = activeGoal();
+          expect(() => GoalCompletionProposal(
+            goalId: '',
+            turnId: 't1',
+            epoch: 0,
+            objectiveDigest: KernelGoal.objectiveDigestOf(goal.condition),
+            proposalType: GoalProposalType.claimMet,
+            evidenceRefs: const [],
+          ), throwsArgumentError);
+          expect(() => GoalCompletionProposal(
+            goalId: 'g',
+            turnId: 't1',
+            epoch: 0,
+            objectiveDigest: 'not-hex',
+            proposalType: GoalProposalType.claimMet,
+            evidenceRefs: const [],
+          ), throwsArgumentError);
+          expect(() => GoalCompletionProposal(
+            goalId: 'g',
+            turnId: 't1',
+            epoch: 0,
+            objectiveDigest: KernelGoal.objectiveDigestOf(goal.condition),
+            proposalType: GoalProposalType.claimMet,
+            evidenceRefs: const ['  '],
+          ), throwsArgumentError);
+          // Round-trip through JSON keeps every binding field.
+          final p = proposalFor(goal);
+          expect(GoalCompletionProposal.tryFromJson(p.toJson()), p);
+        });
+
+        test('cross goal/turn/digest/epoch proposals are rejected', () {
+          final goal = activeGoal();
+          expect(
+            proposalFor(goal, goalId: 'other').rejectReason(
+              goal: goal,
+              activeTurnId: 't1',
+            ),
+            contains('goalId'),
+          );
+          expect(
+            proposalFor(goal, turnId: 't2').rejectReason(
+              goal: goal,
+              activeTurnId: 't1',
+            ),
+            contains('turnId'),
+          );
+          expect(
+            proposalFor(
+              goal,
+              digest: KernelGoal.objectiveDigestOf('other condition'),
+            ).rejectReason(goal: goal, activeTurnId: 't1'),
+            contains('digest'),
+          );
+          expect(
+            proposalFor(goal, epoch: 9).rejectReason(
+              goal: goal,
+              activeTurnId: 't1',
+            ),
+            contains('epoch'),
+          );
+          expect(proposalFor(goal).bindsTo(goal: goal, activeTurnId: 't1'), isTrue);
+        });
+
+        test('a worker proposal never writes met', () {
+          final goal = activeGoal();
+          final t = transcriptWith(goal);
+          final accepted = <GoalCompletionProposal>[];
+          final g = GoalCompletionGate(
+            goal: () => t.goal,
+            activeTurnId: () => 't1',
+            emit: (p) {
+              accepted.add(p);
+              // Mirror the kernel wiring: seq-stamped event to transcript.
+              t.apply(GoalCompletionProposed(t.lastSeq + 1, p));
+            },
+          );
+          final outcome = g.propose(proposalFor(goal));
+          expect(outcome, isA<GoalProposalAccepted>());
+          expect(accepted, hasLength(1));
+          expect(t.goalProposals, hasLength(1));
+          // The whole point of AC1: still active, untouched.
+          expect(t.goal?.state, GoalState.active);
+          expect(t.goal, goal);
+          // claimFailed is likewise only a proposal.
+          final failed = GoalCompletionProposal(
+            goalId: goal.goalId!,
+            turnId: 't1',
+            epoch: goal.epoch,
+            objectiveDigest: KernelGoal.objectiveDigestOf(goal.condition),
+            proposalType: GoalProposalType.claimFailed,
+            evidenceRefs: const [],
+          );
+          expect(g.propose(failed), isA<GoalProposalAccepted>());
+          expect(t.goal?.state, GoalState.active);
+        });
+
+        test('legacy goal_status records read back unchanged, no proposals', () {
+          final records = <Map<String, Object?>>[
+            {
+              'type': 'attachment',
+              'attachment': {
+                'type': 'goal_status',
+                'condition': 'lint clean',
+                'met': true,
+                'reason': 'clean',
+              },
+            },
+          ];
+          // Old semantics preserved exactly as before this change: a
+          // lone met line with no sentinel yields no active goal.
+          expect(keptGoal(records), isNull);
+          expect(completionProposals(records), isEmpty);
+          expect(
+            GoalCompletionProposal.tryFromJson(records.single['attachment']! as Map<String, Object?>),
+            isNull,
+          );
+          // ...and a legacy goal (no setAt -> no goalId) accepts no proposal.
+          final legacy = KernelGoal('lint clean');
+          expect(legacy.goalId, isNull);
+          expect(gate(transcriptWith(legacy)).propose(
+            GoalCompletionProposal(
+              goalId: 'anything',
+              turnId: 't1',
+              epoch: 0,
+              objectiveDigest: KernelGoal.objectiveDigestOf('lint clean'),
+              proposalType: GoalProposalType.claimMet,
+              evidenceRefs: const [],
+            ),
+          ), isA<GoalProposalRejected>());
+        });
+
+        test('replay does not change semantics', () {
+          final goal = activeGoal();
+          final p = proposalFor(goal);
+          Map<String, Object?> proposalRecord() => {
+            'type': 'attachment',
+            'attachment': {'type': 'goal_completion_proposal', ...p.toJson()},
+          };
+          final records = <Map<String, Object?>>[
+            {
+              'type': 'attachment',
+              'attachment': {
+                'type': 'goal_status',
+                'condition': 'tests pass',
+                'met': false,
+                'sentinel': true,
+              },
+            },
+            proposalRecord(),
+          ];
+          // keptGoal ignores proposal records entirely.
+          expect(keptGoal(records)?.state, GoalState.active);
+          expect(completionProposals(records), [p]);
+          // End-to-end replay: proposals recorded, goal still active.
+          final t = Transcript();
+          var seq = 0;
+          final translator = ClaudeTranslator(
+            emit: t.apply,
+            nextSeq: () => ++seq,
+          )..replaying = true;
+          records.forEach(translator.translate);
+          translator.endReplay();
+          expect(t.goal?.state, GoalState.active);
+          expect(t.goalProposals, [p]);
+          // Re-applying the same seq is a no-op (Transcript contract).
+          final before = t.goalProposals.length;
+          t.apply(GoalCompletionProposed(seq, p));
+          expect(t.goalProposals, hasLength(before));
+        });
       });
 
       group('as Claude Code has it', () {

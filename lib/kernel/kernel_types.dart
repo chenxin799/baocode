@@ -1,3 +1,6 @@
+import 'dart:convert';
+
+import 'package:crypto/crypto.dart' as crypto;
 import 'package:flutter/widgets.dart';
 
 import '../chat/chat_models.dart';
@@ -632,9 +635,22 @@ class KernelGoal {
     this.setAt,
     this.duration,
     this.tokens,
+    this.epoch = 0,
   });
 
   final String condition;
+
+  /// Monotonic counter for this goal instance, bumped when its condition
+  /// is replaced. AC1 only carries it; CAS enforcement is AC2.
+  final int epoch;
+
+  /// Stable identity of the goal instance: condition + setAt. A new goal
+  /// (same text, new set time) is a new instance. Null on legacy goals
+  /// read from records written before completion proposals existed
+  /// (no setAt known); such goals predate AC1 and are read back as-is,
+  /// never as proposals. Derived, so it stays const-constructible.
+  String? get goalId => setAt == null ? null : goalIdOf(condition, setAt);
+
   final GoalState state;
 
   /// How many times it was checked and found not met yet.
@@ -658,6 +674,7 @@ class KernelGoal {
     String? lastReason,
     Duration? duration,
     int? tokens,
+    int? epoch,
   }) => KernelGoal(
     condition,
     state: state ?? this.state,
@@ -666,6 +683,51 @@ class KernelGoal {
     setAt: setAt,
     duration: duration ?? this.duration,
     tokens: tokens ?? this.tokens,
+    epoch: epoch ?? this.epoch,
+  );
+
+  /// SHA-256 of the condition (hex). A proposal must carry the digest of
+  /// the goal it claims to complete (AC1), so a proposal bound to a
+  /// different condition is rejected before any verifier logic (AC2).
+  static String objectiveDigestOf(String condition) =>
+      crypto.sha256.convert(utf8.encode(condition)).toString();
+
+  /// Identity of a goal instance: digest of condition + set time.
+  static String goalIdOf(String condition, DateTime? setAt) =>
+      crypto.sha256
+          .convert(
+            utf8.encode(
+              '${objectiveDigestOf(condition)}:${setAt?.toIso8601String() ?? ""}',
+            ),
+          )
+          .toString();
+
+  /// Binding a new proposal must match: goalId, epoch, digest.
+  /// Workers build proposals from this via the gate seam — see
+  /// `GoalCompletionGate.propose` and translator `proposeGoalCompletion`.
+  ({String? goalId, int epoch, String objectiveDigest}) get binding => (
+    goalId: goalId,
+    epoch: epoch,
+    objectiveDigest: objectiveDigestOf(condition),
+  );
+
+  /// Build a proposal bound to this goal (test/seam helper; turn and
+  /// evidence are the worker's to supply, the binding fields are not).
+  GoalCompletionProposal proposalFor({
+    required String turnId,
+    required GoalProposalType proposalType,
+    List<String> evidenceRefs = const [],
+    DateTime? proposedAt,
+    String? note,
+  }) => GoalCompletionProposal(
+    goalId: goalId ?? '',
+    turnId: turnId,
+    epoch: epoch,
+    objectiveDigest: objectiveDigestOf(condition),
+    proposalType: proposalType,
+    evidenceRefs: evidenceRefs,
+    proposedAt: proposedAt,
+    note: note,
   );
 
   @override
@@ -677,7 +739,8 @@ class KernelGoal {
       other.lastReason == lastReason &&
       other.setAt == setAt &&
       other.duration == duration &&
-      other.tokens == tokens;
+      other.tokens == tokens &&
+      other.epoch == epoch;
 
   @override
   int get hashCode => Object.hash(
@@ -688,6 +751,170 @@ class KernelGoal {
     setAt,
     duration,
     tokens,
+    epoch,
+  );
+}
+
+// --- Completion proposals (AC1) ------------------------------------------------
+
+/// What a worker may propose about a goal. Deliberately separate from
+/// [GoalState]: a proposal never *is* met/failed. Only the AC2 verifier
+/// may turn an accepted proposal into [GoalState.met]/[GoalState.failed].
+enum GoalProposalType {
+  /// Worker believes the condition is satisfied.
+  claimMet,
+
+  /// Worker believes the condition cannot be satisfied.
+  claimFailed,
+}
+
+/// A worker's completion proposal (AC1): a constrained record, not a
+/// state. Carries the binding ([goalId], [turnId], [epoch],
+/// [objectiveDigest]) so AC2 can reject cross-goal/turn/digest proposals
+/// without trusting the worker's prose, plus [evidenceRefs] the verifier
+/// (AC2) will inspect — AC1 does not judge evidence.
+///
+/// This class is the *only* worker-visible way to speak about completion.
+/// It has no path to [GoalState.met]: see `GoalCompletionGate` and
+/// `Transcript` — applying a proposal records it and leaves the goal
+/// `active` until AC2's verifier accepts it.
+class GoalCompletionProposal {
+  GoalCompletionProposal({
+    required this.goalId,
+    required this.turnId,
+    required this.epoch,
+    required this.objectiveDigest,
+    required this.proposalType,
+    required this.evidenceRefs,
+    this.proposedAt,
+    this.note,
+  }) {
+    final error = validate();
+    if (error != null) throw ArgumentError(error);
+  }
+
+  final String goalId;
+  final String turnId;
+  final int epoch;
+  final String objectiveDigest;
+  final GoalProposalType proposalType;
+  final List<String> evidenceRefs;
+  final DateTime? proposedAt;
+  final String? note;
+
+  static const _digestLen = 64; // hex sha256
+
+  /// Field-level validation; null when valid. Cross-goal/turn/digest
+  /// binding is [rejectReason] (it needs the live goal/turn).
+  String? validate() {
+    if (goalId.trim().isEmpty) return 'goalId must be non-empty';
+    if (turnId.trim().isEmpty) return 'turnId must be non-empty';
+    if (epoch < 0) return 'epoch must be >= 0';
+    if (objectiveDigest.length != _digestLen ||
+        !RegExp(r'^[0-9a-f]+$').hasMatch(objectiveDigest)) {
+      return 'objectiveDigest must be 64 hex chars';
+    }
+    if (evidenceRefs.any((r) => r.trim().isEmpty)) {
+      return 'evidenceRefs must not contain blank refs';
+    }
+    return null;
+  }
+
+  /// Why this proposal does not bind to [goal]/[activeTurnId]; null when
+  /// it binds. This is the AC1 isolation check: a proposal for another
+  /// goal, another turn, or another condition (digest) is rejected here,
+  /// before AC2 ever sees it.
+  String? rejectReason({required KernelGoal? goal, required String? activeTurnId}) {
+    if (goal == null) return 'no active goal';
+    if (goal.state != GoalState.active) return 'goal is not active';
+    if (goal.goalId == null || goal.goalId != goalId) {
+      return 'goalId does not match the active goal';
+    }
+    if (epoch != goal.epoch) return 'epoch does not match the active goal';
+    if (objectiveDigest != KernelGoal.objectiveDigestOf(goal.condition)) {
+      return 'objectiveDigest does not match the active goal';
+    }
+    if (activeTurnId == null || turnId != activeTurnId) {
+      return 'turnId does not match the active turn';
+    }
+    return null;
+  }
+
+  bool bindsTo({required KernelGoal? goal, required String? activeTurnId}) =>
+      rejectReason(goal: goal, activeTurnId: activeTurnId) == null;
+
+  Map<String, Object?> toJson() => {
+    'kind': 'goal_completion_proposal',
+    'version': 1,
+    'goalId': goalId,
+    'turnId': turnId,
+    'epoch': epoch,
+    'objectiveDigest': objectiveDigest,
+    'proposalType': proposalType.name,
+    'evidenceRefs': evidenceRefs,
+    if (proposedAt != null) 'proposedAt': proposedAt!.toIso8601String(),
+    if (note != null) 'note': note,
+  };
+
+  /// Parses a kept proposal record. Returns null (never throws) for a
+  /// malformed or legacy record: old sessions simply have no proposals,
+  /// and replay must not fail on them. Legacy `goal_status` lines (no
+  /// `kind: goal_completion_proposal`) are handled by `keptGoal`, not here.
+  static GoalCompletionProposal? tryFromJson(Map<String, Object?> json) {
+    try {
+      if (json['kind'] != 'goal_completion_proposal') return null;
+      final type = GoalProposalType.values.asNameMap()[json['proposalType']];
+      if (type == null) return null;
+      final refs = json['evidenceRefs'];
+      return GoalCompletionProposal(
+        goalId: json['goalId'] as String? ?? '',
+        turnId: json['turnId'] as String? ?? '',
+        epoch: (json['epoch'] as num?)?.toInt() ?? -1,
+        objectiveDigest: json['objectiveDigest'] as String? ?? '',
+        proposalType: type,
+        evidenceRefs: refs is List
+            ? [for (final r in refs) r.toString()]
+            : const [],
+        proposedAt: json['proposedAt'] is String
+            ? DateTime.tryParse(json['proposedAt'] as String)
+            : null,
+        note: json['note'] as String?,
+      );
+    } on Object {
+      return null;
+    }
+  }
+
+  @override
+  bool operator ==(Object other) =>
+      other is GoalCompletionProposal &&
+      other.goalId == goalId &&
+      other.turnId == turnId &&
+      other.epoch == epoch &&
+      other.objectiveDigest == objectiveDigest &&
+      other.proposalType == proposalType &&
+      other.evidenceRefs.length == evidenceRefs.length &&
+      _sameRefs(other.evidenceRefs, evidenceRefs) &&
+      other.proposedAt == proposedAt &&
+      other.note == note;
+
+  static bool _sameRefs(List<String> a, List<String> b) {
+    for (var i = 0; i < a.length; i++) {
+      if (a[i] != b[i]) return false;
+    }
+    return true;
+  }
+
+  @override
+  int get hashCode => Object.hash(
+    goalId,
+    turnId,
+    epoch,
+    objectiveDigest,
+    proposalType,
+    Object.hashAll(evidenceRefs),
+    proposedAt,
+    note,
   );
 }
 
