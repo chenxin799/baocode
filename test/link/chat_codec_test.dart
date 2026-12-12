@@ -500,6 +500,365 @@ void main() {
       expect(ChatCodec.botSays(text), ['就一个在跑', '好了叫你']);
     });
 
+    test('tag names are read without regard to case or extra space', () {
+      expect(
+        ChatCodec.botPartsOf('<BOT_SAY>hi</BOT_SAY>'),
+        [(tag: ChatCodec.botSayTag, text: 'hi', ref: null)],
+      );
+      expect(
+        ChatCodec.botParts('<Bot_Narrate>softly</Bot_Narrate>'),
+        [(ChatCodec.botNarrateTag, 'softly')],
+      );
+      expect(
+        ChatCodec.botParts('< bot_show_chat > s-1 </ bot_show_chat >'),
+        [(ChatCodec.botCardTag, 's-1')],
+      );
+      expect(ChatCodec.botSuggestions('<BOT_SUGGEST>ok</BOT_SUGGEST>'), ['ok']);
+      expect(ChatCodec.botNext('<Bot_Next>mia</Bot_Next>'), 'mia');
+      // A comparison is not a bot tag.
+      expect(ChatCodec.botParts('x < 5 and y > 2'), isEmpty);
+      expect(ChatCodec.stripBotTags('x < 5'), 'x < 5');
+    });
+
+    test('attribute variants are read, including single quotes and ref', () {
+      for (final open in [
+        "<bot_say ref='2'>",
+        '<bot_say ref = "2">',
+        '<BOT_SAY REF="2">',
+        '<bot_say ref=2>',
+        '<bot_say class="x" ref="#2" other=y>',
+      ]) {
+        expect(
+          ChatCodec.botPartsOf('$open hi </bot_say>'),
+          [(tag: ChatCodec.botSayTag, text: 'hi', ref: 2)],
+          reason: open,
+        );
+      }
+      expect(
+        ChatCodec.botPartsOf('<bot_say ref="bad">hi</bot_say>').single.ref,
+        isNull,
+      );
+    });
+
+    test('a plain fallback sheds leftover tag shells and escapes', () {
+      // An unclosed `bot_say` keeps only its body, never nests twice.
+      expect(ChatCodec.botFallbackSay('<bot_say>还在'), '还在');
+      expect(
+        ChatCodec.wrapBotSayFallback('<bot_say>还在'),
+        '<bot_say>还在</bot_say>',
+      );
+      expect(ChatCodec.botFallbackSay('<bot_say>'), isNull);
+      // Tails, half prefixes, self-closes and escapes are all shells.
+      expect(ChatCodec.botFallbackSay('睡了<bot_suggest'), '睡了');
+      expect(ChatCodec.botFallbackSay('睡了<bot_next'), '睡了');
+      expect(ChatCodec.botFallbackSay('睡了<bao-event'), '睡了');
+      expect(ChatCodec.botFallbackSay('睡了<bot_'), '睡了');
+      expect(ChatCodec.botFallbackSay('睡了<bot_say/>'), '睡了');
+      expect(ChatCodec.botFallbackSay('睡了&lt;bot_say&gt;'), '睡了');
+      // A stray or a mismatched close is a shell, not a message.
+      expect(ChatCodec.botFallbackSay('睡了</bot_say>'), '睡了');
+      expect(
+        ChatCodec.botFallbackSay('<bot_narrate>笑</bot_say>'),
+        isNull,
+      );
+      // Unclosed narration and cards go with their content.
+      expect(ChatCodec.botFallbackSay('<bot_narrate>她笑了'), isNull);
+      expect(ChatCodec.botFallbackSay('<bot_show_chat>s-1'), isNull);
+      expect(ChatCodec.botSaysOf('<bot_say>还在', fallback: true), ['还在']);
+    });
+
+    test('a send boundary normalizes tags and keeps streams appendable', () {
+      // A parseable variant is written the way the phone's app reads it.
+      expect(
+        ChatCodec.sanitizeBotReply('<BOT_SAY ref=2>hi</BOT_SAY>'),
+        '<bot_say ref="2">hi</bot_say>',
+      );
+      expect(
+        ChatCodec.sanitizeBotReply('<bot_narrate>softly</bot_narrate>'),
+        '<bot_narrate>softly</bot_narrate>',
+      );
+      // Stray markup is gone, including escapes and half-written tags.
+      expect(ChatCodec.sanitizeBotReply('hi</bot_say>'), 'hi');
+      expect(ChatCodec.sanitizeBotReply('hi&lt;bot_say&gt;'), 'hi');
+      expect(
+        ChatCodec.sanitizeBotReply('hi<bot_say/>'),
+        'hi',
+      );
+      expect(
+        ChatCodec.sanitizeBotReply('hi<bot_s', finalReply: true),
+        '<bot_say>hi</bot_say>',
+      );
+      // While streaming a bare `<bot_` never goes over the wire; a
+      // finished chunk ends with the whole tag as the next chunk's start.
+      expect(ChatCodec.sanitizeBotReply('hi<bot_s'), 'hi');
+      // A lone `<b` is plain text, not the start of a bot tag.
+      expect(ChatCodec.sanitizeBotReply('x < b'), 'x < b');
+      expect(
+        ChatCodec.sanitizeBotReply('hi<bot_say>还在'),
+        'hi<bot_say>还在',
+      );
+      // An unclosed say becomes its body on the final reply; plain
+      // replies get a standard wrapper and a trailing handoff.
+      expect(
+        ChatCodec.sanitizeBotReply('<bot_say>还在', finalReply: true),
+        '<bot_say>还在</bot_say>',
+      );
+      expect(
+        ChatCodec.sanitizeBotReply('早<bot_suggest>晚安</bot_suggest>',
+            finalReply: true),
+        '<bot_say>早</bot_say><bot_suggest>晚安</bot_suggest>',
+      );
+      // Comparisons are not tags, at the boundary or in display text.
+      expect(ChatCodec.sanitizeBotReply('x < 5'), 'x < 5');
+      expect(
+        ChatCodec.sanitizeBotReply('x < 5', finalReply: true),
+        '<bot_say>x < 5</bot_say>',
+      );
+      // A tag's name in its words is not a mismatched close.
+      expect(
+        ChatCodec.botParts('<bot_say>请用 bot_narrate 说明</bot_say>'),
+        [(ChatCodec.botSayTag, '请用 bot_narrate 说明')],
+      );
+      // Other attributes: lowercase names, double-quoted values; an
+      // unquoted value may hold the letter s.
+      expect(
+        ChatCodec.sanitizeBotReply("<bot_say WHO='n'>hi</bot_say>"),
+        '<bot_say who="n">hi</bot_say>',
+      );
+      expect(
+        ChatCodec.sanitizeBotReply('<bot_say attr=value_with_s>hi</bot_say>'),
+        '<bot_say attr="value_with_s">hi</bot_say>',
+      );
+      // Shells inside an unclosed say and a half tag at its end stay off.
+      expect(ChatCodec.sanitizeBotReply('hi<bot_say>还<bot_'), 'hi<bot_say>还');
+      expect(
+        ChatCodec.sanitizeBotReply('hi<bot_say>a</bot_narrate>b'),
+        'hi<bot_say>ab',
+      );
+      expect(ChatCodec.stripBotTags('<bot_say>a</bot_narrate>b'), 'ab');
+      // The final reply closes an unclosed say, keeping its attributes.
+      expect(
+        ChatCodec.sanitizeBotReply('<bot_say ref=2>还在', finalReply: true),
+        '<bot_say ref="2">还在</bot_say>',
+      );
+      expect(
+        ChatCodec.sanitizeBotReply('<bot_say>', finalReply: true),
+        isEmpty,
+      );
+      // A handoff first: the words after it are still wrapped.
+      expect(
+        ChatCodec.sanitizeBotReply(
+          '<bot_suggest>ok</bot_suggest>早',
+          finalReply: true,
+        ),
+        '<bot_say>早</bot_say><bot_suggest>ok</bot_suggest>',
+      );
+      expect(ChatCodec.stripBotTags('hi<bot_say>还在'), 'hi还在');
+      expect(
+        ChatCodec.stripBotTags(
+          '<bot_say>hi</bot_say><bot_suggest>ok</bot_suggest>',
+        ),
+        'hiok',
+      );
+    });
+
+    test('a placeholder for keeping quiet is no message', () {
+      Map<String, Object?> sent(String text, {bool finalReply = true}) =>
+          ChatCodec.encode(
+            AssistantTextItem(text, finalReply: finalReply),
+            botFallback: true,
+          );
+      const quiet = [
+        '(silent)',
+        '（silent）',
+        '[silent]',
+        '[silence]',
+        '(silence)',
+        '  (Silent)\n',
+        '(SILENCE)',
+        '( silent )',
+        '[laughs] (silent)',
+        '(silent) [sighs]',
+        '<bot_say>(silent)</bot_say>',
+        '<bot_say>（silent）</bot_say>',
+        '<bot_say>[silent]</bot_say>',
+        '<bot_narrate>(silent)</bot_narrate>',
+        '<bot_say>(silent)',
+      ];
+      // A handoff beside it goes with it.
+      const handoff = [
+        '(silent)<bot_suggest>好</bot_suggest>',
+        '<bot_say>(silent)</bot_say><bot_suggest>好</bot_suggest>',
+        '<bot_say>(silent)</bot_say><bot_next>Leo</bot_next>',
+      ];
+      for (final text in [...quiet, ...handoff]) {
+        // Said by nobody: not a message, not a fallback, nothing to show.
+        expect(ChatCodec.botParts(text), isEmpty, reason: text);
+        expect(ChatCodec.botSays(text), isEmpty, reason: text);
+        expect(ChatCodec.botFallbackSay(text), isNull, reason: text);
+        expect(
+          ChatCodec.botSaysOf(text, fallback: true),
+          isEmpty,
+          reason: text,
+        );
+        // Nothing goes over the wire, whole or still streaming.
+        expect(ChatCodec.sanitizeBotReply(text), isEmpty, reason: text);
+        expect(
+          ChatCodec.sanitizeBotReply(text, finalReply: true),
+          isEmpty,
+          reason: text,
+        );
+        expect(sent(text)['text'], isEmpty, reason: text);
+        expect(sent(text, finalReply: false)['text'], isEmpty, reason: text);
+      }
+      for (final text in quiet) {
+        expect(ChatCodec.stripBotTags(text), isEmpty, reason: text);
+      }
+      for (final text in quiet.take(10)) {
+        expect(ChatCodec.isSilentPlaceholder(text), isTrue, reason: text);
+      }
+      // Words that merely use the word are words.
+      const spoken = [
+        'The room went silent',
+        'silent mode',
+        '(silent) mode',
+        '(silent mode)',
+        'Be silent (really)',
+        '(silence is golden)',
+      ];
+      for (final text in spoken) {
+        expect(ChatCodec.isSilentPlaceholder(text), isFalse, reason: text);
+        expect(ChatCodec.botFallbackSay(text), text, reason: text);
+        expect(
+          ChatCodec.botSaysOf(text, fallback: true),
+          [text],
+          reason: text,
+        );
+        expect(ChatCodec.stripBotTags(text), text, reason: text);
+        expect(ChatCodec.sanitizeBotReply(text), text, reason: text);
+        expect(
+          ChatCodec.sanitizeBotReply(text, finalReply: true),
+          '<bot_say>$text</bot_say>',
+          reason: text,
+        );
+        expect(
+          ChatCodec.botSays('<bot_say>$text</bot_say>'),
+          [text],
+          reason: text,
+        );
+      }
+      // Beside a real message, the placeholder alone goes.
+      const mixed = '<bot_say>(silent)</bot_say><bot_say>在呢</bot_say>';
+      expect(ChatCodec.botSays(mixed), ['在呢']);
+      expect(
+        ChatCodec.sanitizeBotReply(mixed, finalReply: true),
+        '<bot_say>在呢</bot_say>',
+      );
+      // A conversation that is no bot's is sent as it is.
+      final plain = ChatCodec.encode(
+        const AssistantTextItem('(silent)', finalReply: true),
+      );
+      expect(plain['text'], '(silent)');
+    });
+
+    test('a bot fallback sanitizes streamed text, not only the final one', () {
+      String streamed(String text, {bool finalReply = false}) =>
+          ChatCodec.encode(
+                AssistantTextItem(text, finalReply: finalReply),
+                botFallback: true,
+              )['text']
+              as String;
+      // Plain words stream as they are.
+      expect(streamed('晚上好'), '晚上好');
+      expect(streamed('x < 5'), 'x < 5');
+      // A lone `<` is plain text: sanitizeBotReply leaves it alone (a
+      // trailing `<` through AssistantTextItem is ReplySuggestions'
+      // streaming prefix handling, before encode is reached).
+      expect(ChatCodec.sanitizeBotReply('在呢<'), '在呢<');
+      expect(streamed('在呢<5'), '在呢<5');
+      // A half-written tag never goes bare; its next chunk completes it.
+      expect(streamed('在呢<bot_s'), '在呢');
+      expect(streamed('在呢</bot_'), '在呢');
+      expect(streamed('在呢&lt;bot_s'), '在呢');
+      expect(streamed('&lt;bot_sa'), isEmpty);
+      expect(streamed('<bot_say>在呢</bot_'), '<bot_say>在呢');
+      // Variants are written the way the phone reads them.
+      expect(streamed('<BOT_SAY ref=2>在呢'), '<bot_say ref="2">在呢');
+      expect(streamed('< bot_say >在呢'), '<bot_say>在呢');
+      expect(streamed('&lt;bot_say&gt;在呢'), '<bot_say>在呢');
+      expect(streamed('<bot_say>在呢</bot_say>'), '<bot_say>在呢</bot_say>');
+      // Stray, mismatched and self-closed shells are gone.
+      expect(streamed('在呢</bot_say>'), '在呢');
+      expect(streamed('在呢<bot_say/>'), '在呢');
+      expect(
+        streamed('<bot_narrate>笑</bot_say>', finalReply: true),
+        isEmpty,
+      );
+      // No tag nests in another on the way out.
+      expect(
+        streamed('<bot_say>在<bot_narrate>笑</bot_say>呢'),
+        '<bot_say>在笑</bot_say>呢',
+      );
+      expect(
+        streamed('<bot_say>在<bot_say>呢</bot_say>', finalReply: true),
+        '<bot_say>在呢</bot_say>',
+      );
+      // The same text, finished: wrapped, with the handoff kept.
+      expect(
+        streamed('早点睡<bot_suggest>晚安</bot_suggest>', finalReply: true),
+        '<bot_say>早点睡</bot_say><bot_suggest>晚安</bot_suggest>',
+      );
+      // A conversation that is no bot's is sent as it is.
+      final plain = ChatCodec.encode(const AssistantTextItem('在呢<bot_s'));
+      expect(plain['text'], '在呢<bot_s');
+    });
+
+    test('what a bot sends the user in private has no bot tags left', () {
+      ToolCallItem sends(
+        Object? text, {
+        List<ImageAttachment> images = const [],
+      }) => ToolCallItem(
+        kind: ToolKind.other,
+        target: '',
+        tool: ChatCodec.botSendTool,
+        input: {'to': ChatCodec.botToUser, 'text': text},
+        images: images,
+      );
+      expect(ChatCodec.botSentToUser(sends(' 私下说 ')), '私下说');
+      expect(ChatCodec.botSentToUser(sends('x < 5')), 'x < 5');
+      expect(
+        ChatCodec.botSentToUser(sends('<bot_say>私下说</bot_say>')),
+        '私下说',
+      );
+      expect(ChatCodec.botSentToUser(sends('私下说</bot_say>')), '私下说');
+      expect(ChatCodec.botSentToUser(sends('私下说<bot_')), '私下说');
+      expect(
+        ChatCodec.botSentToUser(sends('&lt;bot_say&gt;私下说')),
+        '私下说',
+      );
+      // Nothing but a placeholder: nothing, unless a picture goes along.
+      expect(ChatCodec.botSentToUser(sends('(silent)')), isNull);
+      expect(
+        ChatCodec.botSentToUser(sends('<bot_say>[silent]</bot_say>')),
+        isNull,
+      );
+      expect(ChatCodec.botSentToUser(sends('</bot_say>')), isNull);
+      expect(ChatCodec.botSentToUser(sends('  ')), isNull);
+      expect(ChatCodec.botSentToUser(sends(null)), isNull);
+      expect(ChatCodec.botSent(sends('(silent)')), isFalse);
+      expect(
+        ChatCodec.botSentToUser(sends('(silent)', images: [picture])),
+        '',
+      );
+      expect(ChatCodec.botSentToUser(sends('', images: [picture])), '');
+      // As the phone is told it.
+      expect(
+        ChatCodec.encode(sends('<bot_say>私下说</bot_say>'))['sent'],
+        '私下说',
+      );
+      expect(ChatCodec.encode(sends('(silent)')).containsKey('sent'), isFalse);
+    });
+
     test('the user\'s sticker is told by its text', () {
       expect(ChatCodec.sticker(ChatCodec.stickerText('love')), 'love');
       expect(ChatCodec.sticker('[Sticker: love]\n[Image #3]'), 'love');

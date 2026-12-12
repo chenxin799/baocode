@@ -174,9 +174,10 @@ class WorkspaceBridge {
   /// not yet closed: only those read as they come ([_linkBot]).
   final Set<String> _opened = {};
 
-  /// Active bot conversations the phone closed mid-round: not followed
-  /// anew ([_syncAutoFollows]) while the round runs.
-  final Set<String> _closedByPhone = {};
+  /// Active bot conversations the phone closed mid-round, each with the
+  /// turns it had ended then ([_turnsEnded]): not followed anew
+  /// ([_syncAutoFollows]) while that round runs; a later round is another.
+  final Map<String, int> _closedByPhone = {};
 
   /// The groups the phone has open, each the last of its messages sent.
   final Map<String, int> _groupsOpen = {};
@@ -305,14 +306,23 @@ class WorkspaceBridge {
     return index;
   }
 
-  AgentThread _thread(Object? id) {
-    if (id is String) {
-      for (final thread in workspace.threads) {
-        if (idOf(thread) == id) return thread;
-      }
+  /// The agent the phone names [id] by: the id given here ([idOf]), else
+  /// its session's own ([_aliasOf]), as a bot's card names it; none if
+  /// there is none.
+  AgentThread? _threadOrNull(Object? id) {
+    if (id is! String) return null;
+    for (final thread in workspace.threads) {
+      if (idOf(thread) == id) return thread;
     }
-    throw LinkRemoteException(LinkErrors.notFound, 'No agent $id');
+    for (final thread in workspace.threads) {
+      if (thread.id == id) return thread;
+    }
+    return null;
   }
+
+  AgentThread _thread(Object? id) =>
+      _threadOrNull(id) ??
+      (throw LinkRemoteException(LinkErrors.notFound, 'No agent $id'));
 
   /// The project [id] (its path), one of those the phone is told of: no
   /// other folder of the machine is.
@@ -403,14 +413,15 @@ class WorkspaceBridge {
   }
 
   LinkGroup _linkGroup(BotGroups groups, BotGroup group) {
-    final last = groups.messages(group.id).lastOrNull;
+    final messages = groups.messages(group.id);
+    final last = messages.lastOrNull;
     return LinkGroup(
       id: group.id,
       name: group.name,
       members: group.members,
       typing: groups.typing(group.id),
       unread: groups.unread(group.id),
-      last: last,
+      last: messages.reversed.map(_wired).nonNulls.firstOrNull,
       updatedAt: last?.at ?? group.created,
       holder: groups.relay(group.id).holder,
       passesLeft: groups.relay(group.id).left,
@@ -436,11 +447,18 @@ class WorkspaceBridge {
         // The cursor only moves once the phone got what follows it: what
         // is not sent is sent again on the next change, with no gap.
         final cursor = fresh.last.seq;
+        final wired = fresh.map(_wired).nonNulls.toList();
+        // Nothing of it to show (a placeholder for keeping quiet, say):
+        // past it, with nothing sent.
+        if (wired.isEmpty) {
+          _groupsOpen[id] = cursor;
+          continue;
+        }
         _groupsSending.add(id);
         unawaited(
           peer.emit(LinkEvents.group, {
             'group': id,
-            'messages': [for (final message in fresh) message.toJson()],
+            'messages': [for (final message in wired) message.toJson()],
           }).then((ok) {
             _groupsSending.remove(id);
             if (!ok || _disposed || !_groupsOpen.containsKey(id)) return;
@@ -477,9 +495,30 @@ class WorkspaceBridge {
     ];
     final from = all.length > count ? all.length - count : 0;
     return {
-      'messages': [for (final message in all.skip(from)) message.toJson()],
+      'messages': [
+        for (final message in all.skip(from)) ?_wired(message)?.toJson(),
+      ],
       'more': from > 0,
     };
+  }
+
+  /// [message] as the phone gets it: a bot's words in the one form its
+  /// parser reads, with no bare, nested or mismatched bot tag, and no
+  /// placeholder for keeping quiet, as an older reply may have left them
+  /// ([ChatCodec.sanitizeBotReply]). Null when nothing is left to show.
+  static LinkGroupMessage? _wired(LinkGroupMessage message) {
+    if (message.mine || message.notice || message.text.isEmpty) return message;
+    final text = ChatCodec.sanitizeBotReply(message.text, finalReply: true);
+    if (text.isEmpty && message.images.isEmpty) return null;
+    if (text == message.text) return message;
+    return LinkGroupMessage(
+      seq: message.seq,
+      at: message.at,
+      from: message.from,
+      text: text,
+      images: message.images,
+      ref: message.ref,
+    );
   }
 
   LinkBot _linkBot(Bots bots, Bot bot) {
@@ -596,9 +635,10 @@ class WorkspaceBridge {
       if (thread == null || !_threadActive(thread)) continue;
       final id = idOf(thread);
       active.add(id);
-      if (_follows.containsKey(id) || _closedByPhone.contains(id)) {
-        continue;
-      }
+      if (_follows.containsKey(id)) continue;
+      if (_closedByPhone[id] == _turnsEnded(thread)) continue;
+      // A round after the one the phone closed: followed again.
+      _closedByPhone.remove(id);
       final follow = _follows[id] = _newFollow(
         thread,
         id,
@@ -616,8 +656,13 @@ class WorkspaceBridge {
       );
     }
     // Over, or taken over by an `open`: not the closed round.
-    _closedByPhone.retainWhere(active.contains);
+    _closedByPhone.removeWhere((id, _) => !active.contains(id));
   }
+
+  /// How many turns [thread]'s conversation has ended: tells one round
+  /// from the next.
+  static int _turnsEnded(AgentThread thread) =>
+      thread.isOpen ? thread.session.lastTurnEndSeq : 0;
 
   _Follow _newFollow(
     AgentThread thread,
@@ -647,19 +692,14 @@ class WorkspaceBridge {
           (thread.session.isStreaming ||
               thread.session.pendingInteraction != null));
 
-  /// Whether [id] names a bot's conversation that is active now (see
+  /// Whether [thread] is a bot's conversation that is active now (see
   /// [_syncAutoFollows]): one the phone closed mid-round, not followed
   /// anew while it runs.
-  bool _botActive(String id) {
+  bool _botActive(AgentThread thread) {
     final all = bots;
     if (all == null) return false;
-    for (final bot in all.bots) {
-      final thread = all.threadOf(bot);
-      if (thread != null && idOf(thread) == id) {
-        return _threadActive(thread);
-      }
-    }
-    return false;
+    return all.bots.any((bot) => identical(all.threadOf(bot), thread)) &&
+        _threadActive(thread);
   }
 
   // --- Requests -------------------------------------------------------------
@@ -774,7 +814,9 @@ class WorkspaceBridge {
           ],
         );
       case LinkMethods.earlier:
-        final follow = _follows[params['session']];
+        final named = params['session'];
+        final thread = _threadOrNull(named);
+        final follow = _follows[thread == null ? named : idOf(thread)];
         if (follow == null) {
           throw LinkRemoteException(
             LinkErrors.notFound,
@@ -787,12 +829,15 @@ class WorkspaceBridge {
         await quota?.refresh(thread.session);
         return null;
       case LinkMethods.close:
-        if (params['session'] case final String id) {
+        if (params['session'] case final String named) {
+          // By the id given here or the session's own: the same agent.
+          final thread = _threadOrNull(named);
+          final id = thread == null ? named : idOf(thread);
           _follows.remove(id)?.dispose();
           _opened.remove(id);
           // Looked away mid-round: not followed anew while it runs.
-          if (_botActive(id)) {
-            _closedByPhone.add(id);
+          if (thread != null && _botActive(thread)) {
+            _closedByPhone[id] = _turnsEnded(thread);
           } else {
             _closedByPhone.remove(id);
           }
@@ -2857,8 +2902,8 @@ void _collectUncachedImages(
 
 /// Encodes [item] identically to [ChatCodec.encode] (including map key order),
 /// substituting cached base64 strings for any [ImageAttachment]s so unchanged
-/// image bytes are never re-encoded. With [botFallback], a bot's finished
-/// plain-text reply goes wrapped, for digests and deltas alike.
+/// image bytes are never re-encoded. With [botFallback], a bot's text goes
+/// sanitized ([ChatCodec.sanitizeBotReply]), for digests and deltas alike.
 Map<String, Object?> _encodeItemWithCachedImages(
   ChatItem item,
   String Function(String id) session, {

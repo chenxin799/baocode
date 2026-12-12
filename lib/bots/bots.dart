@@ -819,8 +819,10 @@ class Bots extends ChangeNotifier implements ClaudeSdkGate, SessionToolsBots {
     if (thread == null || !thread.isOpen) return null;
     final session = thread.session;
     final places = _places(session);
+    // Plain words only: no bot tag or voice cue of its reply, nor a
+    // placeholder for keeping quiet, reaches a chat list or a notification.
     String? firstLine(String text) {
-      final line = text
+      final line = ChatCodec.withoutVoiceCues(ChatCodec.stripBotTags(text))
           .split('\n')
           .map((l) => l.trim())
           .firstWhere((l) => l.isNotEmpty, orElse: () => '');
@@ -865,11 +867,16 @@ class Bots extends ChangeNotifier implements ClaudeSdkGate, SessionToolsBots {
   /// When [bot]'s chat with the user last went on: what either said there
   /// (or the bot sent there from a group), as its turn was sent; none if
   /// nothing was. Not its groups': the phone's chat list has its chat by it.
+  /// A wake note of the app's (`<bao-event>`) is no chat, so while the bot
+  /// is at work in its own chat on that wake, the wake itself counts: the
+  /// chat moves to now before its first `<bot_say>`. A silent round leaves
+  /// nothing said, and falls back to what was said before.
   DateTime? chattedAt(Bot bot) {
     final thread = threadOf(bot);
     if (thread == null || !thread.isOpen) return null;
     final session = thread.session;
     final places = _places(session);
+    DateTime? at;
     for (var i = session.itemCount - 1; i >= 0; i--) {
       if (places[i] != null) continue;
       final said = switch (session.itemAt(i)) {
@@ -892,12 +899,23 @@ class Bots extends ChangeNotifier implements ClaudeSdkGate, SessionToolsBots {
       if (!said) continue;
       for (var j = i; j >= 0; j--) {
         if (session.itemAt(j) case UserMessageItem(:final sentAt?)) {
-          return sentAt;
+          at = sentAt;
+          break;
         }
       }
-      return thread.updatedAt;
+      at ??= thread.updatedAt;
+      break;
     }
-    return null;
+    // At work in its own chat on a wake note: the wake moved it, though
+    // the note itself is no chat. A group's note never does (at work
+    // there, not here). A round that said nothing valid leaves [at] as
+    // the work is over: what was said before, or nothing.
+    final work = atWork(bot);
+    if (typing(bot) && work != null && work.group == null) {
+      final wake = work.since ?? thread.updatedAt;
+      if (at == null || wake.isAfter(at)) return wake;
+    }
+    return at;
   }
 
   // --- Made, changed, deleted -----------------------------------------------

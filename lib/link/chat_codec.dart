@@ -29,8 +29,9 @@ abstract final class ChatCodec {
   static const botToUser = 'private';
 
   /// What [item] sent the user in private, if it is a bot's message so
-  /// ([botSendTool]), sent: its words; empty for pictures alone (in its
-  /// images).
+  /// ([botSendTool]), sent: its words, without any bot tag left in them
+  /// ([stripBotTags]); empty for pictures alone (in its images), also when
+  /// its words were only a placeholder for keeping quiet.
   static String? botSentToUser(ChatItem item) => switch (item) {
     ToolCallItem(
       tool: botSendTool,
@@ -40,7 +41,12 @@ abstract final class ChatCodec {
     )
         when input['to'] == botToUser =>
       switch (input['text']) {
-        final String text when text.trim().isNotEmpty => text.trim(),
+        final String text => switch (stripBotTags(text)) {
+          final stripped when stripped.isNotEmpty => stripped,
+          // Pictures alone.
+          _ when images.isNotEmpty => '',
+          _ => null,
+        },
         // Pictures alone.
         _ when images.isNotEmpty => '',
         _ => null,
@@ -65,11 +71,11 @@ abstract final class ChatCodec {
   static const botNextTag = 'bot_next';
 
   /// Whom a bot's reply [text] passes a group's conversation to
-  /// ([botNextTag]): the last it names, if it does.
-  static String? botNext(String text) => switch (RegExp(
-    '<$botNextTag>(.*?)</$botNextTag>',
-    dotAll: true,
-  ).allMatches(text).lastOrNull?[1]?.trim()) {
+  /// ([botNextTag]): the last it names, if it does. Tag names are read
+  /// without regard to case, with optional space after `<`.
+  static String? botNext(String text) => switch (
+    _botNexts.allMatches(_normalizeBotTags(text)).lastOrNull?[1]?.trim()
+  ) {
     final name? when name.isNotEmpty => name,
     _ => null,
   };
@@ -139,17 +145,49 @@ abstract final class ChatCodec {
   ];
 
   /// [text] (a bot's reply without any closed showable tag) as its
-  /// message, if it reads as one: [text] without a trailing
-  /// ([botSuggestTag], [botNextTag]) handoff, trimmed. Null when it has
-  /// a showable tag ([botParts]), when nothing is left, or when it is a
-  /// transport failure (`API Error…`) rather than something said.
+  /// message, if it reads as one: [text] with the handoff
+  /// ([botSuggestTag], [botNextTag]) and any leftover bot tag shell taken
+  /// off, trimmed. Null when it has a showable tag ([botParts]), when
+  /// nothing is left, or when it is a transport failure (`API Error…`)
+  /// rather than something said.
   static String? botFallbackSay(String text) {
-    if (botParts(text).isNotEmpty) return null;
-    final stripped = text.replaceAll(_botTails, '').trim();
-    if (stripped.isEmpty) return null;
-    if (stripped.startsWith('API Error')) return null;
-    return stripped;
+    final tokens = _botTokens(_normalizeBotTags(text));
+    if (tokens.any((t) => t.kind == 'tag' && _showable.contains(t.tag))) {
+      return null;
+    }
+    final plain = tokens
+        .where((t) => t.kind == 'text' || t.kind == 'open')
+        .map((t) => t.body)
+        .join()
+        .trim();
+    if (plain.isEmpty || plain.startsWith('API Error')) return null;
+    if (isSilentPlaceholder(plain)) return null;
+    return plain;
   }
+
+  /// Whether [text] is only a placeholder for keeping quiet: `(silent)`,
+  /// `（silent）`, `[silent]` or `(silence)`, in any case, alone or beside
+  /// [voiceCue]s. Words that merely use the word ("The room went silent",
+  /// "silent mode") are not one.
+  static bool isSilentPlaceholder(String text) =>
+      _silentMark.hasMatch(text) &&
+      text
+          .replaceAll(_silentMark, '')
+          .replaceAll(_voiceCueAnyCase, '')
+          .trim()
+          .isEmpty;
+
+  static final _silentMark = RegExp(
+    r'\(\s*silen(?:t|ce)\s*\)|'
+    r'（\s*silen(?:t|ce)\s*）|'
+    r'\[\s*silen(?:t|ce)\s*\]',
+    caseSensitive: false,
+  );
+
+  static final _voiceCueAnyCase = RegExp(
+    voiceCue.pattern,
+    caseSensitive: false,
+  );
 
   static final _botTails = RegExp(
     '<($botSuggestTag|$botNextTag)>.*?</\\1>',
@@ -174,15 +212,97 @@ abstract final class ChatCodec {
   /// [botNextTag]) handoff after the wrapped block, in order. [text]
   /// itself when it needs no fallback ([botFallbackSay] is null).
   static String wrapBotSayFallback(String text) {
+    final normalized = _normalizeBotTags(text);
     final plain = botFallbackSay(text);
-    if (plain == null) return text;
+    if (plain == null) return normalized;
     final kept = [
-      for (final match in _botTails.allMatches(text)) match[0]!,
+      for (final match in _botTails.allMatches(normalized)) match[0]!,
     ].join();
     return '<$botSayTag>$plain</$botSayTag>$kept';
   }
 
-  /// How a bot's words sound, where it said: `[whispers]`, `[laughs]`, in
+  /// [text] as safe to send at a send boundary: parseable bot tags are
+  /// rewritten to their standard lowercase form, so the phone's strict
+  /// parser ([botPartsOf]) splits the bubbles as before; malformed markup
+  /// (escaped tags, stray or mismatched closes, self-closes) is taken off,
+  /// and an unclosed `<bot_say …>` keeps only its shell and body. Nothing
+  /// else is touched, so ordinary text like `x < 5` survives.
+  ///
+  /// While streaming (`finalReply` false) a tag still being written is
+  /// held back, so no frame exposes a bare `<bot_`: it comes back with the
+  /// next chunk, which keeps [LinkSessionSlimmer]'s append patch valid.
+  /// On the final reply an untagged plain reply is wrapped in `<bot_say>`
+  /// and a trailing handoff kept after it.
+  static String sanitizeBotReply(String text, {bool finalReply = false}) {
+    final tokens = _botTokens(_normalizeBotTags(text));
+    final written = StringBuffer();
+    final words = StringBuffer();
+    final kept = StringBuffer();
+    var showable = false;
+    var silenced = false;
+    for (final (:kind, :tag, :attrs, :body) in tokens) {
+      final open = attrs.isEmpty ? '<$tag>' : '<$tag $attrs>';
+      switch (kind) {
+        case 'text':
+          written.write(body);
+          words.write(body);
+        case 'tag':
+          // A placeholder for keeping quiet is no message.
+          if (_showable.contains(tag) && isSilentPlaceholder(body)) {
+            silenced = true;
+            continue;
+          }
+          final whole = '$open$body</$tag>';
+          written.write(whole);
+          if (_showable.contains(tag)) {
+            showable = true;
+          } else {
+            kept.write(whole);
+          }
+        case 'open':
+          // An empty shell is stray markup, not a message.
+          if (body.trim().isEmpty) continue;
+          if (isSilentPlaceholder(body)) {
+            silenced = true;
+            continue;
+          }
+          showable = true;
+          written.write(
+            finalReply ? '$open${body.trim()}</$tag>' : '$open$body',
+          );
+        // 'partial': held back until the tag is whole.
+      }
+    }
+    final said = words.toString().trim();
+    // Nothing but a placeholder for keeping quiet: nothing to send, a
+    // handoff beside it included.
+    if (!showable &&
+        (isSilentPlaceholder(said) || (silenced && said.isEmpty))) {
+      return '';
+    }
+    final clean = written.toString();
+    if (!finalReply || clean.trim().isEmpty) return clean;
+    if (clean.trimLeft().startsWith('API Error')) return clean.trim();
+    if (showable) return clean.trim();
+    return said.isEmpty
+        ? kept.toString()
+        : '<$botSayTag>$said</$botSayTag>$kept';
+  }
+
+  /// [text] for a place that only shows plain words (a chat list's last
+  /// line, a notification, a tool's `sent` line): every known bot tag,
+  /// opened or closed, whole or half-written, is taken off; other text
+  /// such as `x < 5` is left alone.
+  static String stripBotTags(String text) {
+    final plain = _botTokens(_normalizeBotTags(text))
+        .where((t) => t.kind != 'partial')
+        .map((t) => t.body)
+        .join()
+        .trim();
+    return isSilentPlaceholder(plain) ? '' : plain;
+  }
+
+  /// What a bot's words sound, where it said: `[whispers]`, `[laughs]`, in
   /// its messages and narration. For them read aloud; not shown.
   static final voiceCue = RegExp(r"\[[a-z][a-z ,'-]{0,30}\]");
 
@@ -205,12 +325,15 @@ abstract final class ChatCodec {
   static List<({String tag, String text, int? ref})> botPartsOf(
     String text,
   ) => [
-    for (final match in _botParts.allMatches(text))
-      if (match[3]!.trim() case final part when part.isNotEmpty)
+    for (final match in _botParts.allMatches(_normalizeBotTags(text)))
+      if (match[3]!.trim() case final part
+          when part.isNotEmpty && !isSilentPlaceholder(part))
         (
           tag: match[1]!,
           text: part,
-          ref: int.tryParse(_botRef.firstMatch(match[2] ?? '')?.group(1) ?? ''),
+          ref: int.tryParse(
+            _botRef.firstMatch(match[2] ?? '')?.group(1) ?? '',
+          ),
         ),
   ];
 
@@ -218,25 +341,229 @@ abstract final class ChatCodec {
   /// `<bot_say ref="74">`.
   static const botRefAttribute = 'ref';
 
+  /// The tags that show something to the user, not just a handoff.
+  static const _showable = [botSayTag, botNarrateTag, botCardTag];
+
   static final _botParts = RegExp(
-    '<($botSayTag|$botNarrateTag|$botCardTag)((?:\\s+[a-z]+="[^"]*")*)\\s*>'
-    '(.*?)</\\1>',
+    '<($botSayTag|$botNarrateTag|$botCardTag)'
+    '((?:\\s+[\\w-]+\\s*=\\s*(?:"[^"]*"|\'[^\']*\'|[^\\s>]+))*)'
+    '\\s*>(.*?)</\\1>',
     dotAll: true,
+    caseSensitive: false,
   );
 
-  static final _botRef = RegExp('$botRefAttribute="\\s*#?(\\d+)\\s*"');
+  static final _botRef = RegExp(
+    '$botRefAttribute\\s*=\\s*["\']?\\s*#?(\\d+)\\s*["\']?',
+    caseSensitive: false,
+  );
+
+  /// The attributes of a whole bot tag: `ref = "2"` as well as `ref=2`.
+  static final _botAttributes = RegExp(
+    '[\\w-]+\\s*=\\s*(?:"[^"]*"|\'[^\']*\'|[^\\s>]+)',
+  );
 
   /// What a bot's reply [text] suggests the user say next
   /// ([botSuggestTag]), each once closed: not among what it shows.
   static List<String> botSuggestions(String text) => [
-    for (final match in _botSuggestions.allMatches(text))
+    for (final match in _botSuggestions.allMatches(_normalizeBotTags(text)))
       if (match[1]!.trim() case final said when said.isNotEmpty) said,
   ];
 
   static final _botSuggestions = RegExp(
     '<$botSuggestTag>(.*?)</$botSuggestTag>',
     dotAll: true,
+    caseSensitive: false,
   );
+
+  static final _botNexts = RegExp(
+    '<$botNextTag>(.*?)</$botNextTag>',
+    dotAll: true,
+    caseSensitive: false,
+  );
+
+  /// Every bot tag name: the only names a tag-shaped prefix may name,
+  /// so ordinary comparisons such as `x < 5` are left alone.
+  static const _botTagNames = [
+    botSayTag,
+    botNarrateTag,
+    botCardTag,
+    botSuggestTag,
+    botNextTag,
+    botEventTag,
+  ];
+
+  /// A whole known bot tag's shell: optional space after `<`, an optional
+  /// `/` to close it, attributes in either quote or none, self-closing.
+  static final _botTagShell = RegExp(
+    '<\\s*(/?)\\s*(${_botTagNames.join('|')})'
+    '(?:\\s+[\\w-]+\\s*=\\s*(?:"[^"]*"|\'[^\']*\'|[^\\s>]+))*'
+    '\\s*(/)?\\s*>',
+    caseSensitive: false,
+  );
+
+  /// A known bot tag written with HTML escapes instead of `<` and `>`,
+  /// including a half-written one with no closing `&gt;` yet.
+  static final _escapedBotTags = RegExp(
+    '&lt;\\s*(/?)\\s*(${_botTagNames.join('|')})'
+    '(?:\\s+[\\w-]+\\s*=\\s*(?:"[^"]*"|\'[^\']*\'|[^\\s&>]+))*'
+    '\\s*(/)?(?:&gt;|&|\$)',
+    caseSensitive: false,
+  );
+
+  /// A known bot tag's shell still being written at the end of a streamed
+  /// chunk: `<` (or its HTML escape), optional space or `/`, then at least
+  /// the first three letters of a known name (`bot` or `bao`). A lone `<b`
+  /// or `<5` is ordinary text and is left alone. Held back from a frame,
+  /// then sent whole with the next chunk.
+  static final _botTagPrefix = RegExp(
+    '(?:<|&lt;)\\s*/?\\s*(?:bot|bao)[\\w-]*\$',
+    caseSensitive: false,
+  );
+
+  /// [text] as tokens in order: `text` for words, `tag` for a closed bot
+  /// tag and its body, `open` for an unclosed `bot_say` and its body,
+  /// `partial` for a half-written tag at the end. Stray closes,
+  /// self-closes, mismatched closes and other unclosed tags are shells
+  /// only and go nowhere. The slash of a close is in the shell, not in
+  /// [tag], so a close is never written as a separate token.
+  static List<({String kind, String tag, String attrs, String body})>
+  _botTokens(String text) {
+    final tokens = <({String kind, String tag, String attrs, String body})>[];
+    var at = 0;
+    while (at < text.length) {
+      final rest = text.substring(at);
+      final match = _botTagShell.firstMatch(rest);
+      final prefix = _botTagPrefix.firstMatch(rest);
+      if (match == null || prefix != null && prefix.start < match.start) {
+        if (prefix != null && prefix.start > 0) {
+          tokens.add(
+            (kind: 'text', tag: '', attrs: '', body: rest.substring(0, prefix.start)),
+          );
+        }
+        if (prefix != null) {
+          tokens.add(
+            (kind: 'partial', tag: prefix[0]!, attrs: '', body: ''),
+          );
+        } else {
+          tokens.add((kind: 'text', tag: '', attrs: '', body: rest));
+        }
+        break;
+      }
+      final start = at + match.start;
+      final end = at + match.end;
+      if (start > at) {
+        tokens.add(
+          (kind: 'text', tag: '', attrs: '', body: text.substring(at, start)),
+        );
+      }
+      final name = match[2]!.toLowerCase();
+      if (match[1] == '/' || match[3] != null) {
+        at = end;
+        continue;
+      }
+      final close = _botTagEnd(text, end, name);
+      if (close != null) {
+        final attrs = _normalizeAttributes(match[0]!);
+        tokens.add(
+          (
+            kind: 'tag',
+            tag: name,
+            attrs: attrs,
+            // No other known shell nests in it: an opening one with no
+            // close of its own before this tag's is a shell only.
+            body: text.substring(end, close.start).replaceAll(_botTagShell, ''),
+          ),
+        );
+        at = close.end;
+        continue;
+      }
+      // Unclosed: only a `bot_say`'s body is kept, with its shell so a
+      // stream can show the words as they arrive. Known shells inside it
+      // and a half-written tag at its end are taken off.
+      if (name == botSayTag) {
+        tokens.add(
+          (
+            kind: 'open',
+            tag: name,
+            attrs: _normalizeAttributes(match[0]!),
+            body: text
+                .substring(end)
+                .replaceAll(_botTagShell, '')
+                .replaceFirst(_botTagPrefix, ''),
+          ),
+        );
+      }
+      break;
+    }
+    return tokens;
+  }
+
+  /// Where the body of an opened [name] tag ends: its own close, provided
+  /// no other known bot tag closes before it (a mismatch is not a tag).
+  static ({int start, int end})? _botTagEnd(
+    String text,
+    int from,
+    String name,
+  ) {
+    final close = RegExp(
+      '</\\s*$name\\s*>',
+      caseSensitive: false,
+    ).allMatches(text, from).firstOrNull;
+    if (close == null) return null;
+    final other = RegExp(
+      '</\\s*(?:${_botTagNames.join('|')})\\s*>',
+      caseSensitive: false,
+    ).allMatches(text, from).firstOrNull;
+    if (other != null && other.start < close.start) return null;
+    return (start: close.start, end: close.end);
+  }
+
+  /// Normalizes known bot tags only: case, space after `<` or `</`,
+  /// attribute quotes/spacing, `\u003c`-style escapes, and HTML escapes of
+  /// a known tag are rewritten to their standard lowercase form. Unknown
+  /// markup and ordinary text (`x < 5`) are unchanged.
+  static String _normalizeBotTags(String text) {
+    var out = text.replaceAllMapped(_escapedBotTags, (m) {
+      final close = m[1] ?? '';
+      final selfClosing = m[3] ?? '';
+      final attributes = _normalizeAttributes(m[0]!);
+      return '<$close${m[2]!.toLowerCase()}'
+          '${attributes.isEmpty ? '' : ' $attributes'}$selfClosing>';
+    });
+    out = out.replaceAllMapped(RegExp(r'\\u003[cC]'), (_) => '<');
+    out = out.replaceAllMapped(RegExp(r'\\u003[eE]'), (_) => '>');
+    return out.replaceAllMapped(_botTagShell, (m) {
+      final name = m[2]!.toLowerCase();
+      final close = m[1] ?? '';
+      final selfClosing = m[3] ?? '';
+      final attrs = _normalizeAttributes(m[0]!);
+      return '<$close$name${attrs.isEmpty ? '' : ' $attrs'}$selfClosing>';
+    });
+  }
+
+  /// The attributes of a tag shell in the one form the phone's strict
+  /// parser reads: lowercase letters-only names, double-quoted values, `ref`
+  /// as its bare number. Others (hyphenated names, say) are dropped.
+  static String _normalizeAttributes(String shell) => [
+    for (final match in _botAttributes.allMatches(shell))
+      ?_normalizeAttribute(match[0]!),
+  ].join(' ');
+
+  static String? _normalizeAttribute(String attribute) {
+    final at = attribute.indexOf('=');
+    final key = attribute.substring(0, at).trim().toLowerCase();
+    if (!RegExp(r'^[a-z]+$').hasMatch(key)) return null;
+    var value = attribute.substring(at + 1).trim();
+    if (value.length >= 2 &&
+        (value.startsWith('"') && value.endsWith('"') ||
+            value.startsWith("'") && value.endsWith("'"))) {
+      value = value.substring(1, value.length - 1);
+    }
+    if (key == botRefAttribute) {
+      value = RegExp(r'^\s*#?(\d+)\s*$').firstMatch(value)?[1] ?? value;
+    }
+    return '$key="${value.replaceAll('"', "'")}"';
+  }
 
   /// Whether [item] is something a bot sent into its chat with its tools:
   /// a picture (one being made too). Its messages and cards are in its
@@ -283,9 +610,9 @@ abstract final class ChatCodec {
 
   /// [item] for a phone; [session] gives a conversation's id as the phone
   /// knows it, for one that sent or was handed work ([SessionTools] ids).
-  /// With [botFallback], a bot's finished plain-text reply goes wrapped
-  /// ([wrapBotSayFallback]) so a phone from before reads it too; the item
-  /// itself is left alone.
+  /// With [botFallback], a bot's text goes through [sanitizeBotReply], as
+  /// streamed or as final, so a phone from before reads it too and no
+  /// frame shows a bare bot tag; the item itself is left alone.
   static Map<String, Object?> encode(
     ChatItem item, {
     String Function(String id) session = _same,
@@ -319,8 +646,8 @@ abstract final class ChatCodec {
     ) =>
       {
         't': 'text',
-        'text': botFallback && finalReply
-            ? wrapBotSayFallback(text)
+        'text': botFallback
+            ? sanitizeBotReply(text, finalReply: finalReply)
             : text,
         'at': ?at?.millisecondsSinceEpoch,
         if (suggestions.isNotEmpty) 'suggest': suggestions,
