@@ -225,16 +225,22 @@ abstract final class ChatCodec {
   /// rewritten to their standard lowercase form, so the phone's strict
   /// parser ([botPartsOf]) splits the bubbles as before; malformed markup
   /// (escaped tags, stray or mismatched closes, self-closes) is taken off,
-  /// and an unclosed `<bot_say …>` keeps only its shell and body. Nothing
-  /// else is touched, so ordinary text like `x < 5` survives.
+  /// and an unclosed `<bot_say …>` keeps only its shell and body.
   ///
-  /// While streaming (`finalReply` false) a tag still being written is
-  /// held back, so no frame exposes a bare `<bot_`: it comes back with the
-  /// next chunk, which keeps [LinkSessionSlimmer]'s append patch valid.
-  /// On the final reply an untagged plain reply is wrapped in `<bot_say>`
-  /// and a trailing handoff kept after it.
+  /// Only what is inside a showable tag goes out: text outside one is
+  /// monologue the prompt promises goes nowhere. While streaming that
+  /// means nothing goes over the wire until the first showable tag, so a
+  /// frame never sends words a later chunk would have to take back —
+  /// [LinkSessionSlimmer]'s append patch keeps the sent prefix as it was.
+  /// A tag still being written is held back too, so no frame exposes a
+  /// bare `<bot_`. On the final reply an untagged plain reply still gets
+  /// its `<bot_say>` fallback, and a transport failure still passes
+  /// through as it is.
   static String sanitizeBotReply(String text, {bool finalReply = false}) {
     final tokens = _botTokens(_normalizeBotTags(text));
+    // Only tags go out: every word outside one is monologue. Plain words
+    // are still collected for an untagged final reply's fallback (kept
+    // as it always was).
     final written = StringBuffer();
     final words = StringBuffer();
     final kept = StringBuffer();
@@ -244,7 +250,8 @@ abstract final class ChatCodec {
       final open = attrs.isEmpty ? '<$tag>' : '<$tag $attrs>';
       switch (kind) {
         case 'text':
-          written.write(body);
+          // Anything outside a tag is monologue: it never goes out. Its
+          // words are still counted for an untagged final reply's fallback.
           words.write(body);
         case 'tag':
           // A placeholder for keeping quiet is no message.
@@ -253,11 +260,12 @@ abstract final class ChatCodec {
             continue;
           }
           final whole = '$open$body</$tag>';
-          written.write(whole);
           if (_showable.contains(tag)) {
             showable = true;
+            written.write(whole);
           } else {
             kept.write(whole);
+            written.write(whole);
           }
         case 'open':
           // An empty shell is stray markup, not a message.
@@ -280,13 +288,12 @@ abstract final class ChatCodec {
         (isSilentPlaceholder(said) || (silenced && said.isEmpty))) {
       return '';
     }
-    final clean = written.toString();
-    if (!finalReply || clean.trim().isEmpty) return clean;
-    if (clean.trimLeft().startsWith('API Error')) return clean.trim();
-    if (showable) return clean.trim();
-    return said.isEmpty
-        ? kept.toString()
-        : '<$botSayTag>$said</$botSayTag>$kept';
+    if (showable) return written.toString().trim();
+    // No tag: a stream sends nothing yet; a final reply keeps its plain
+    // fallback, including the transport-failure passthrough.
+    if (!finalReply) return '';
+    if (said.startsWith('API Error')) return said;
+    return said.isEmpty ? kept.toString() : '<$botSayTag>$said</$botSayTag>$kept';
   }
 
   /// [text] for a place that only shows plain words (a chat list's last

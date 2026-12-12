@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:typed_data';
 
+import 'package:bao_link/bao_link.dart';
 import 'package:baocode/chat/chat_models.dart';
 import 'package:baocode/chat/todo_board.dart';
 import 'package:baocode/link/chat_codec.dart';
@@ -436,10 +437,11 @@ void main() {
         sent('早点睡<bot_suggest>晚安</bot_suggest>')['text'],
         '<bot_say>早点睡</bot_say><bot_suggest>晚安</bot_suggest>',
       );
-      // Still streaming: left alone.
+      // Still streaming: bare text is monologue until a tag shows up, so
+      // it is held back (behavior change: no tag, nothing sent yet).
       expect(
         sent('晚上好', finalReply: false)['text'],
-        '晚上好',
+        isEmpty,
       );
       // Tagged, or a failure: left alone.
       expect(
@@ -577,12 +579,13 @@ void main() {
         ChatCodec.sanitizeBotReply('<bot_narrate>softly</bot_narrate>'),
         '<bot_narrate>softly</bot_narrate>',
       );
-      // Stray markup is gone, including escapes and half-written tags.
-      expect(ChatCodec.sanitizeBotReply('hi</bot_say>'), 'hi');
-      expect(ChatCodec.sanitizeBotReply('hi&lt;bot_say&gt;'), 'hi');
+      // Stray markup is gone; text outside a tag is monologue, held back
+      // while streaming and dropped on a final reply that has a tag.
+      expect(ChatCodec.sanitizeBotReply('hi</bot_say>'), isEmpty);
+      expect(ChatCodec.sanitizeBotReply('hi&lt;bot_say&gt;'), isEmpty);
       expect(
         ChatCodec.sanitizeBotReply('hi<bot_say/>'),
-        'hi',
+        isEmpty,
       );
       expect(
         ChatCodec.sanitizeBotReply('hi<bot_s', finalReply: true),
@@ -590,12 +593,13 @@ void main() {
       );
       // While streaming a bare `<bot_` never goes over the wire; a
       // finished chunk ends with the whole tag as the next chunk's start.
-      expect(ChatCodec.sanitizeBotReply('hi<bot_s'), 'hi');
-      // A lone `<b` is plain text, not the start of a bot tag.
-      expect(ChatCodec.sanitizeBotReply('x < b'), 'x < b');
+      expect(ChatCodec.sanitizeBotReply('hi<bot_s'), isEmpty);
+      // A lone `<b` is plain text, not the start of a bot tag; with no
+      // showable tag it is held back too (streaming behavior change).
+      expect(ChatCodec.sanitizeBotReply('x < b'), isEmpty);
       expect(
         ChatCodec.sanitizeBotReply('hi<bot_say>还在'),
-        'hi<bot_say>还在',
+        '<bot_say>还在',
       );
       // An unclosed say becomes its body on the final reply; plain
       // replies get a standard wrapper and a trailing handoff.
@@ -608,8 +612,9 @@ void main() {
             finalReply: true),
         '<bot_say>早</bot_say><bot_suggest>晚安</bot_suggest>',
       );
-      // Comparisons are not tags, at the boundary or in display text.
-      expect(ChatCodec.sanitizeBotReply('x < 5'), 'x < 5');
+      // Comparisons are not tags: with no showable tag they are held back
+      // while streaming, and the final reply still falls back to a say.
+      expect(ChatCodec.sanitizeBotReply('x < 5'), isEmpty);
       expect(
         ChatCodec.sanitizeBotReply('x < 5', finalReply: true),
         '<bot_say>x < 5</bot_say>',
@@ -629,11 +634,12 @@ void main() {
         ChatCodec.sanitizeBotReply('<bot_say attr=value_with_s>hi</bot_say>'),
         '<bot_say attr="value_with_s">hi</bot_say>',
       );
-      // Shells inside an unclosed say and a half tag at its end stay off.
-      expect(ChatCodec.sanitizeBotReply('hi<bot_say>还<bot_'), 'hi<bot_say>还');
+      // Shells inside an unclosed say and a half tag at its end stay off;
+      // the monologue before the say is gone from the stream.
+      expect(ChatCodec.sanitizeBotReply('hi<bot_say>还<bot_'), '<bot_say>还');
       expect(
         ChatCodec.sanitizeBotReply('hi<bot_say>a</bot_narrate>b'),
-        'hi<bot_say>ab',
+        '<bot_say>ab',
       );
       expect(ChatCodec.stripBotTags('<bot_say>a</bot_narrate>b'), 'ab');
       // The final reply closes an unclosed say, keeping its attributes.
@@ -735,7 +741,9 @@ void main() {
           reason: text,
         );
         expect(ChatCodec.stripBotTags(text), text, reason: text);
-        expect(ChatCodec.sanitizeBotReply(text), text, reason: text);
+        // Streaming plain words wait for a tag; on the final reply the
+        // plain fallback still wraps them (streaming behavior change).
+        expect(ChatCodec.sanitizeBotReply(text), isEmpty, reason: text);
         expect(
           ChatCodec.sanitizeBotReply(text, finalReply: true),
           '<bot_say>$text</bot_say>',
@@ -768,18 +776,20 @@ void main() {
                 botFallback: true,
               )['text']
               as String;
-      // Plain words stream as they are.
-      expect(streamed('晚上好'), '晚上好');
-      expect(streamed('x < 5'), 'x < 5');
-      // A lone `<` is plain text: sanitizeBotReply leaves it alone (a
+      // Plain words stream only once a tag appears: until then nothing
+      // goes out (behavior change, per the prompt's promise that words
+      // outside a tag go nowhere).
+      expect(streamed('晚上好'), isEmpty);
+      expect(streamed('x < 5'), isEmpty);
+      // A lone `<` is plain text, and with no tag it is held back too (a
       // trailing `<` through AssistantTextItem is ReplySuggestions'
       // streaming prefix handling, before encode is reached).
-      expect(ChatCodec.sanitizeBotReply('在呢<'), '在呢<');
-      expect(streamed('在呢<5'), '在呢<5');
+      expect(ChatCodec.sanitizeBotReply('在呢<'), isEmpty);
+      expect(streamed('在呢<5'), isEmpty);
       // A half-written tag never goes bare; its next chunk completes it.
-      expect(streamed('在呢<bot_s'), '在呢');
-      expect(streamed('在呢</bot_'), '在呢');
-      expect(streamed('在呢&lt;bot_s'), '在呢');
+      expect(streamed('在呢<bot_s'), isEmpty);
+      expect(streamed('在呢</bot_'), isEmpty);
+      expect(streamed('在呢&lt;bot_s'), isEmpty);
       expect(streamed('&lt;bot_sa'), isEmpty);
       expect(streamed('<bot_say>在呢</bot_'), '<bot_say>在呢');
       // Variants are written the way the phone reads them.
@@ -787,17 +797,19 @@ void main() {
       expect(streamed('< bot_say >在呢'), '<bot_say>在呢');
       expect(streamed('&lt;bot_say&gt;在呢'), '<bot_say>在呢');
       expect(streamed('<bot_say>在呢</bot_say>'), '<bot_say>在呢</bot_say>');
-      // Stray, mismatched and self-closed shells are gone.
-      expect(streamed('在呢</bot_say>'), '在呢');
-      expect(streamed('在呢<bot_say/>'), '在呢');
+      // Stray, mismatched and self-closed shells are gone; the words
+      // before them are monologue and go nowhere.
+      expect(streamed('在呢</bot_say>'), isEmpty);
+      expect(streamed('在呢<bot_say/>'), isEmpty);
       expect(
         streamed('<bot_narrate>笑</bot_say>', finalReply: true),
         isEmpty,
       );
-      // No tag nests in another on the way out.
+      // No tag nests in another on the way out; words after a tag are
+      // monologue too, and are dropped from the stream.
       expect(
         streamed('<bot_say>在<bot_narrate>笑</bot_say>呢'),
-        '<bot_say>在笑</bot_say>呢',
+        '<bot_say>在笑</bot_say>',
       );
       expect(
         streamed('<bot_say>在<bot_say>呢</bot_say>', finalReply: true),
@@ -811,6 +823,60 @@ void main() {
       // A conversation that is no bot's is sent as it is.
       final plain = ChatCodec.encode(const AssistantTextItem('在呢<bot_s'));
       expect(plain['text'], '在呢<bot_s');
+    });
+
+    test('monologue outside a tag never reaches the phone', () {
+      String sent(String text, {bool finalReply = false}) => ChatCodec.encode(
+            AssistantTextItem(text, finalReply: finalReply),
+            botFallback: true,
+          )['text'] as String;
+      const mixed = '（独白）<bot_say>在呢</bot_say>';
+      // While streaming the frame before the tag is empty; the tag's frame
+      // starts at the tag. The finished reply drops the monologue too.
+      expect(sent('（独白）'), isEmpty);
+      expect(sent('（独白）<bot_say>在'), '<bot_say>在');
+      expect(sent(mixed), '<bot_say>在呢</bot_say>');
+      expect(sent(mixed, finalReply: true), '<bot_say>在呢</bot_say>');
+      // Monologue between two messages is no message either.
+      const between = '<bot_say>等我看看</bot_say>（独白）<bot_say>查完了</bot_say>';
+      expect(sent(between), '<bot_say>等我看看</bot_say><bot_say>查完了</bot_say>');
+      expect(
+        sent(between, finalReply: true),
+        '<bot_say>等我看看</bot_say><bot_say>查完了</bot_say>',
+      );
+      // A plain monologue-only final reply keeps its old fallback: no tag
+      // means there is no tag-outside text to judge (conservative rule b).
+      expect(sent('（先查一下源码再回答）', finalReply: true),
+          '<bot_say>（先查一下源码再回答）</bot_say>');
+    });
+
+    test('dropping monologue keeps streamed append patches forward-only', () {
+      String frame(String text) => ChatCodec.encode(
+            AssistantTextItem(text),
+            botFallback: true,
+          )['text'] as String;
+      // A chunk-by-chunk reply: the first frames are empty while the model
+      // writes its monologue, then the say grows one append at a time.
+      const chunks = [
+        '（独白',
+        '）<bot_s',
+        'ay>在',
+        '呢</bot_say>',
+      ];
+      var raw = '';
+      var before = '';
+      for (final chunk in chunks) {
+        raw += chunk;
+        final now = frame(raw);
+        // The new frame extends the old one; the slimmer can send only
+        // its added tail, never a corrected prefix.
+        expect(now.startsWith(before), isTrue, reason: 'before=$before now=$now');
+        final added = now.substring(before.length);
+        expect(jsonAppendPatch(before, now)?.$2 ?? (added.isEmpty ? '' : null),
+            added);
+        before = now;
+      }
+      expect(before, '<bot_say>在呢</bot_say>');
     });
 
     test('what a bot sends the user in private has no bot tags left', () {
