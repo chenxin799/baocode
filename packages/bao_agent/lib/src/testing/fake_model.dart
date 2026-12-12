@@ -106,6 +106,22 @@ class FakeModel implements ModelClient {
   @override
   Future<List<Map<String, Object?>>?> models() async => null;
 
+  /// What [countTokens] answers with. Null (the default) stands for an
+  /// endpoint that cannot count, so the caller falls back to its estimate.
+  int? countTokensResult;
+
+  /// The requests whose tokens were counted.
+  final List<ModelRequest> counted = [];
+
+  @override
+  Future<int?> countTokens(
+    ModelRequest request, {
+    CancelToken? cancel,
+  }) async {
+    counted.add(request);
+    return countTokensResult;
+  }
+
   @override
   Stream<Map<String, Object?>> stream(
     ModelRequest request, {

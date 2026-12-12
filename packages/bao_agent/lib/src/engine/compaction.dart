@@ -10,6 +10,7 @@ import '../util/json.dart';
 import 'agent_loop.dart';
 import 'session.dart';
 import 'session_store.dart';
+import 'token_budget.dart';
 import 'transcript.dart';
 
 /// Sums the conversation up when it fills the model's context, and goes on
@@ -60,6 +61,41 @@ class Compaction {
     return reported + estimateTokens(since);
   }
 
+  /// How full the context is, counted precisely when the API can do it and
+  /// falling back to [usedTokens] when it cannot.
+  Future<int> preciseUsedTokens(SessionStore store) async {
+    final messages = store.apiMessages();
+    final remote = await _remoteCount(messages);
+    return remote ?? usedTokens(store);
+  }
+
+  /// The exact count of a candidate summary, or null when the API cannot
+  /// count (the caller then uses its local estimate).
+  Future<int?> countText(String text) => _remoteCount([
+    {'role': 'user', 'content': text},
+  ]);
+
+  /// Asks the API to count [messages], returning null on any failure. The
+  /// request has the same model and system as a compaction turn so the count
+  /// reflects what the model will actually be sent.
+  Future<int?> _remoteCount(List<Map<String, Object?>> messages) async {
+    final model = session.resolvedModel;
+    try {
+      return await session.client.countTokens(
+        ModelRequest({
+          'model': model,
+          'system': [
+            {'type': 'text', 'text': _system},
+          ],
+          'messages': messages,
+          'max_tokens': 1,
+        }),
+      );
+    } on Object {
+      return null;
+    }
+  }
+
   /// The tokens the context holds before it is compacted.
   int get threshold => session.contextWindow - session.compactBuffer;
 
@@ -69,7 +105,7 @@ class Compaction {
     CancelToken cancel,
   ) async {
     if (!autoEnabled) return;
-    if (usedTokens(store) < threshold) return;
+    if (await preciseUsedTokens(store) < threshold) return;
     await compact(store, trigger: 'auto', cancel: cancel);
   }
 
@@ -89,7 +125,7 @@ class Compaction {
   }) async {
     final messages = store.apiMessages();
     if (messages.isEmpty) return false;
-    final before = usedTokens(store);
+    final before = await preciseUsedTokens(store);
     var custom = instructions;
     if (session.hooks.has(HookEvent.preCompact)) {
       final hook = await session.hooks.run(
@@ -148,7 +184,7 @@ class Compaction {
         },
         if (startedBlock.isNotEmpty) startedBlock,
       ].join('\n\n');
-      final tokens = estimateTextTokens(candidate);
+      final tokens = await countText(candidate) ?? estimateTextTokens(candidate);
       lastTokens = tokens;
       if (tokens <= limit) {
         fitted = candidate;
@@ -423,7 +459,14 @@ class Compaction {
     // The summary keeps its own output budget and thinking setting: only
     // system, tools and messages are shared with the main request, so the
     // prefix stays byte-identical without inheriting its effort settings.
-    final maxTokens = info.known ? math.min(20000, info.maxOutput) : 16000;
+    // Its own budget still shrinks when the input is large (AC4), so a
+    // big window spent on input never crowds the summary's output out.
+    final configured = info.known ? math.min(20000, info.maxOutput) : 16000;
+    final maxTokens = resolveDynamicMaxTokens(
+      session.contextWindow,
+      configured,
+      estimateTokens({'system': system, 'messages': conversation}),
+    );
     final settings = <String, Object?>{
       if (info.known &&
           info.canDisableThinking &&

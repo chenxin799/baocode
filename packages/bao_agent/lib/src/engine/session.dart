@@ -30,6 +30,7 @@ import 'checkpoints.dart';
 import 'context.dart';
 import 'session_store.dart';
 import 'tasks.dart';
+import 'token_budget.dart';
 import 'toolbox.dart';
 
 /// How a session is started: Claude Code's command line, as options.
@@ -600,13 +601,26 @@ class AgentSession {
     return modelWindow;
   }
 
-  /// The free room kept before compacting: more of it when
-  /// `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` asks to compact at a lower share of
-  /// the window (never less). As Claude Code's, the share is of the window
-  /// but the room kept for the answer (20K of the 33K).
+  /// The configured `max_tokens` of a normal turn: the environment override,
+  /// else the model's default (unknown models get the usual 32K).
+  int get configuredMaxTokens {
+    final env = asInt(environment['CLAUDE_CODE_MAX_OUTPUT_TOKENS']);
+    if (env != null && env > 0) return env;
+    final info = modelInfo;
+    return info.known ? info.defaultMaxTokens : 32000;
+  }
+
+  /// The free room kept before compacting. The trigger reserves the output
+  /// floor (not the whole configured output), so a large `max_tokens` cannot
+  /// collapse a small window's input budget. `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`
+  /// can only compact earlier, never later.
   int get compactBuffer {
     final window = contextWindow;
-    final buffer = window >= 100000 ? 33000 : window ~/ 5;
+    final builtIn = resolveCompactionTokenBudget(
+      window,
+      configuredMaxTokens,
+    ).automaticTriggerAt;
+    final buffer = window - builtIn;
     final percent = double.tryParse(
       environment['CLAUDE_AUTOCOMPACT_PCT_OVERRIDE']?.trim() ?? '',
     );

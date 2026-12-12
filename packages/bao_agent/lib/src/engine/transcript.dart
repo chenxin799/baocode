@@ -80,24 +80,43 @@ int estimateTokens(Object? value) {
   return text.length ~/ 4 + images * 1600;
 }
 
-/// A conservative estimate of the tokens [text] takes, for the compaction
-/// fits check: `estimateTokens` counts four characters a token, which
-/// undercounts scripts written in one code point a character (Chinese,
-/// Japanese, …) several times over. ASCII keeps the original estimate;
-/// every other character is counted as a token of its own, and the larger
-/// of the two counts wins.
+/// A conservative BPE-ish estimate of the tokens [text] takes, for the
+/// compaction fits check. `estimateTokens` counts four characters a token,
+/// which undercounts scripts written in one code point a character (Chinese,
+/// Japanese, …) several times over. This is an approximation, not an exact
+/// BPE count: CJK/fullwidth code points cost about one token each (as the
+/// Claude tokenizer and MiniMax's CJK-aware fallback do), emoji and other
+/// multibyte symbols about two, and ASCII about a quarter. The larger of
+/// that and `estimateTokens` (which includes JSON escaping) wins.
 int estimateTextTokens(String text) {
   var ascii = 0;
-  var other = 0;
+  var cjk = 0;
+  var symbol = 0;
   for (final rune in text.runes) {
     if (rune < 128) {
       ascii++;
+    } else if (_isCjk(rune)) {
+      cjk++;
     } else {
-      other++;
+      symbol++;
     }
   }
-  return math.max(estimateTokens(text), ascii ~/ 4 + other);
+  final estimate = ascii ~/ 4 + cjk + symbol * 2;
+  return math.max(estimateTokens(text), estimate);
 }
+
+/// CJK and fullwidth ranges that cost roughly one BPE token per character:
+/// CJK symbols/punctuation, kana, CJK Ext-A, unified ideographs,
+/// compatibility ideographs, halfwidth/fullwidth forms, Hangul and Ext-B+.
+bool _isCjk(int rune) =>
+    (rune >= 0x3000 && rune <= 0x303F) ||
+    (rune >= 0x3040 && rune <= 0x30FF) ||
+    (rune >= 0x3400 && rune <= 0x4DBF) ||
+    (rune >= 0x4E00 && rune <= 0x9FFF) ||
+    (rune >= 0xF900 && rune <= 0xFAFF) ||
+    (rune >= 0xFF00 && rune <= 0xFFEF) ||
+    (rune >= 0xAC00 && rune <= 0xD7AF) ||
+    (rune >= 0x20000 && rune <= 0x2FA1F);
 
 Object? _withoutData(Object? value) => switch (value) {
   final Map<Object?, Object?> map => {
