@@ -2974,7 +2974,11 @@ Map<String, Object?> _encodeItemWithCachedImages(
       );
       encoded['children'] = [
         for (final child in children)
-          _encodeItemWithCachedImages(child, session),
+          _encodeItemWithCachedImages(
+            child,
+            session,
+            botFallback: botFallback,
+          ),
       ];
       return encoded;
     default:
