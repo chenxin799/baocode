@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:bao_agent/bao_agent.dart';
+import 'package:bao_agent/src/engine/token_budget.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
 
@@ -102,7 +103,7 @@ void main() {
       'CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: compacts earlier, never later',
       () async {
         var started = false;
-        Future<(int, int)> buffer(String percent) async {
+        Future<(int, int, int)> buffer(String percent) async {
           if (started) await h.dispose();
           started = true;
           h = await Harness.start(
@@ -113,15 +114,27 @@ void main() {
             for (final c in context['categories'] as List)
               if ((c as Map)['name'] == 'Autocompact buffer') c['tokens'],
           ].single;
-          return (context['maxTokens'] as int, buffer as int);
+          final window = context['maxTokens'] as int;
+          // The built-in buffer is now the provider-budget one, not a fixed
+          // 33K: it reserves the output budget (capped at a quarter of the
+          // window) so a large max_tokens cannot collapse the input budget.
+          final trigger = resolveCompactionTokenBudget(
+            window,
+            h.engine.session.configuredMaxTokens,
+          ).automaticTriggerAt;
+          return (window, buffer as int, window - trigger);
         }
 
         // Half of the window but the 20K kept for the answer.
-        final (window, half) = await buffer('50');
+        final (window, half, builtIn) = await buffer('50');
         expect(half, window - (window - 20000) ~/ 2);
-        expect((await buffer('99')).$2, 33000);
-        expect((await buffer('abc')).$2, 33000);
-        expect((await buffer('0')).$2, 33000);
+        // Overrides can only compact earlier, never later: values that do
+        // not parse (or ask for 99%) fall back to the built-in buffer.
+        for (final percent in ['99', 'abc', '0']) {
+          final (_, value, ownBuiltIn) = await buffer(percent);
+          expect(value, ownBuiltIn);
+          expect(ownBuiltIn, builtIn);
+        }
       },
     );
 
