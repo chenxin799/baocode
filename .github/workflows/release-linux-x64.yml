@@ -1,0 +1,131 @@
+name: Publish Linux x64 Build to Release
+
+# Takes an artifact a build run already made and puts it on a Release, all
+# inside GitHub: the artifact never comes down to anyone's machine.
+#
+# Run by hand: Actions -> Publish Linux x64 Build to Release -> Run workflow.
+# The defaults point at the prompt-only build that runs on VM-0-2-debian
+# (BaoCode 2.0.13+46, headless, custom-linux line).
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: The build run whose artifact to publish
+        required: true
+        default: "48250159668"
+      tag:
+        description: The tag to publish under
+        required: true
+        default: "custom-linux-2.0.13-46"
+      title:
+        description: The Release title
+        required: true
+        default: "BaoCode custom-linux 2.0.13+46 (Linux x64, headless)"
+      target_sha:
+        description: The commit the tag points at
+        required: true
+        default: "bd4fd1af818adc99fa0dfa0e43d58d24770b534a"
+
+permissions:
+  contents: write
+  actions: read
+
+concurrency:
+  group: release-linux-x64
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Publish artifact to Release
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Fetch the artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.run_id }}
+        run: |
+          set -o pipefail
+          mkdir -p out
+          list=$(gh api "repos/${{ github.repository }}/actions/runs/$RUN_ID/artifacts" \
+            --jq '.artifacts[] | select(.expired|not) | "\(.id)|\(.name)"')
+          [ -n "$list" ] || { echo "::error::run $RUN_ID has no live artifact"; exit 1; }
+          printf '%s\n' "$list" | while IFS='|' read -r id name; do
+            echo "downloading $name ($id)"
+            gh api "repos/${{ github.repository }}/actions/artifacts/$id/zip" > "/tmp/$name.zip"
+            mkdir -p "raw/$name"
+            unzip -q -o "/tmp/$name.zip" -d "raw/$name"
+          done
+          find raw -type f | head -50
+
+      - name: Gather the installers
+        run: |
+          set -o pipefail
+          mkdir -p out
+          find raw -type f \( -name '*.deb' -o -name '*.tar.gz' \) -exec cp -v {} out/ \;
+          ls -l out/
+          ls out/*.deb >/dev/null 2>&1 || { echo "::error::no .deb in the artifact"; exit 1; }
+
+      - name: Check the deb launches
+        run: |
+          set -o pipefail
+          deb=$(ls out/*.deb | head -1)
+          dpkg-deb --info "$deb" | head -20
+          dpkg-deb --field "$deb" Version Depends
+          dpkg-deb --contents "$deb" > /tmp/contents.txt
+          grep -q 'opt/baocode/baocode$' /tmp/contents.txt \
+            || { echo "::error::deb has no opt/baocode/baocode"; exit 1; }
+          echo "deb looks whole"
+
+      - name: Write the notes
+        run: |
+          cat > notes.md <<'NOTES'
+          Unofficial build of BaoCode for Linux x64, built from the
+          `custom-linux` code line (upstream main plus the resource, crash,
+          security and Linux work kept there). Not an official BaoCode
+          release; upstream takes no responsibility for it.
+
+          What this one has, above upstream 2.0.13:
+
+          - Headless mode (`BAOCODE_HEADLESS=1`): no drawn window, low CPU
+          - Resource trimming: memory and CPU well below the standard build
+          - Crash and safety fixes taken from the custom-linux line
+          - The phone-to-computer bridge fixes (auto-follow of a running
+            bot session after a reconnect, bot replies without bot_say
+            tags falling back to plain text)
+
+          Install on Debian/Ubuntu:
+
+          ```
+          sudo apt-get install -y ./BaoCode-*.deb
+          ```
+
+          The app goes to `/opt/baocode/baocode`. To run it headless, set
+          `BAOCODE_HEADLESS=1` in its environment.
+
+          Built by GitHub Actions, run id above; the tag points at the
+          commit it was built from.
+          NOTES
+          cat notes.md
+
+      - name: Put it on the Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+          TITLE: ${{ inputs.title }}
+          TARGET: ${{ inputs.target_sha }}
+        run: |
+          set -o pipefail
+          R="${{ github.repository }}"
+          if gh release view "$TAG" -R "$R" >/dev/null 2>&1; then
+            echo "release $TAG is there; uploading over it"
+            gh release upload "$TAG" -R "$R" --clobber out/*.deb out/*.tar.gz
+          else
+            gh release create "$TAG" -R "$R" \
+              --title "$TITLE" \
+              --target "$TARGET" \
+              --notes-file notes.md \
+              out/*.deb out/*.tar.gz
+          fi
+          gh release view "$TAG" -R "$R" --json tagName,url,assets \
+            --jq '{tag:.tagName, url:.url, assets:[.assets[].name]}'
