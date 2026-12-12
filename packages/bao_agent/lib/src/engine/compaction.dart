@@ -7,6 +7,7 @@ import '../hooks/hooks.dart';
 import '../prompts/task_prompts.dart';
 import '../util/cancel.dart';
 import '../util/json.dart';
+import 'agent_loop.dart';
 import 'session.dart';
 import 'session_store.dart';
 import 'transcript.dart';
@@ -15,9 +16,14 @@ import 'transcript.dart';
 /// from the summary: a boundary in the session's file, then the summary as
 /// the conversation's first message.
 class Compaction {
-  Compaction(this.session);
+  Compaction(this.session, {this.mainLoop});
 
   final AgentSession session;
+
+  /// The main agent's loop, when compaction is asked from it. Its request
+  /// prefix is reused so this request reads the provider's cache; without
+  /// one the summary is an isolated request of its own.
+  final AgentLoop? mainLoop;
 
   static const _system =
       'You write the summary of a conversation between a user and a coding '
@@ -339,18 +345,22 @@ class Compaction {
   }
 
   /// The model's summary of [messages]: the oldest left out for as long
-  /// as they do not fit.
+  /// as they do not fit. The first ask repeats the main request's prefix;
+  /// a retry after a too-long prompt is isolated, as its truncated history
+  /// would not repeat that prefix byte for byte.
   Future<String> _summarize(
     List<Map<String, Object?>> messages,
     String? instructions,
     CancelToken cancel,
   ) async {
     var kept = messages;
+    var shared = mainLoop != null;
     for (var attempt = 0; ; attempt++) {
       try {
-        return await _ask(kept, instructions, cancel);
+        return await _ask(kept, instructions, cancel, shared: shared);
       } on ApiError catch (error) {
         if (!error.promptTooLong || attempt >= 4 || kept.length < 4) rethrow;
+        shared = false;
         // A fifth of it left out, from the start: still from the user.
         var from = math.max(1, kept.length ~/ 5);
         while (from < kept.length && kept[from]['role'] != 'user') {
@@ -369,41 +379,80 @@ class Compaction {
   Future<String> _ask(
     List<Map<String, Object?>> messages,
     String? instructions,
-    CancelToken cancel,
-  ) async {
-    final model = session.resolvedModel;
+    CancelToken cancel, {
+    required bool shared,
+  }) async {
+    final prefix = shared ? mainLoop!.projectPrefix() : null;
+    final model = prefix?.model ?? session.resolvedModel;
     final info = session.catalog.info(model);
-    final conversation = [...messages];
     final ask = {'type': 'text', 'text': compactPrompt(instructions)};
-    if (conversation.isNotEmpty && conversation.last['role'] == 'user') {
-      final last = conversation.removeLast();
-      conversation.add({
-        'role': 'user',
-        'content': [...asList(last['content']), ask],
-      });
+    final List<Map<String, Object?>> conversation;
+    final List<Map<String, Object?>> system;
+    if (prefix != null) {
+      // The main request's system, tools, history and cache marks, then
+      // the control as a message of its own: nothing before it changes.
+      system = [
+        ...prefix.system,
+        {'type': 'text', 'text': _system},
+      ];
+      conversation = [
+        ...prefix.messages,
+        {
+          'role': 'user',
+          'content': [ask],
+        },
+      ];
     } else {
-      conversation.add({
-        'role': 'user',
-        'content': [ask],
-      });
+      system = [
+        {'type': 'text', 'text': _system},
+      ];
+      conversation = [...messages];
+      if (conversation.isNotEmpty && conversation.last['role'] == 'user') {
+        final last = conversation.removeLast();
+        conversation.add({
+          'role': 'user',
+          'content': [...asList(last['content']), ask],
+        });
+      } else {
+        conversation.add({
+          'role': 'user',
+          'content': [ask],
+        });
+      }
     }
+    // The summary keeps its own output budget and thinking setting: only
+    // system, tools and messages are shared with the main request, so the
+    // prefix stays byte-identical without inheriting its effort settings.
     final maxTokens = info.known ? math.min(20000, info.maxOutput) : 16000;
+    final settings = <String, Object?>{
+      if (info.known &&
+          info.canDisableThinking &&
+          info.thinking != ThinkingStyle.none)
+        'thinking': {'type': 'disabled'},
+    };
     var accumulator = MessageAccumulator();
     await for (final event in session.client.stream(
       ModelRequest(
-        {
-          'model': model,
-          'max_tokens': maxTokens,
-          'system': [
-            {'type': 'text', 'text': _system},
-          ],
-          'messages': conversation,
-          if (info.known &&
-              info.canDisableThinking &&
-              info.thinking != ThinkingStyle.none)
-            'thinking': {'type': 'disabled'},
-        },
-        headers: requestHints(session.environment, requestClass: 'compaction'),
+        prefix?.bodyWith(
+              system: system,
+              messages: conversation,
+              maxTokens: maxTokens,
+              settings: settings,
+            ) ??
+            {
+              'model': model,
+              'max_tokens': maxTokens,
+              'system': system,
+              'messages': conversation,
+              ...settings,
+            },
+        betas: prefix?.betas ?? const [],
+        headers: requestHints(
+          session.environment,
+          requestClass: 'compaction',
+          agentId: mainLoop?.run.agentId,
+          agentType: mainLoop?.run.agentType,
+        ),
       ),
       cancel: cancel,
     )) {
