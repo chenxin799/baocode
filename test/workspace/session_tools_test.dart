@@ -8,6 +8,8 @@ import 'package:baocode/kernel/claude_code/claude_code_kernel.dart';
 import 'package:baocode/kernel/claude_code/claude_code_transport.dart';
 import 'package:baocode/kernel/claude_code/claude_sdk_tools.dart';
 import 'package:baocode/kernel/claude_code/mock_claude_code_transport.dart';
+import 'package:baocode/kernel/kernel_types.dart' show QuestionAnswer;
+import 'package:baocode/workspace/preference_store.dart';
 import 'package:baocode/workspace/session_tools.dart';
 import 'package:baocode/workspace/workspace.dart';
 import 'package:flutter/material.dart';
@@ -271,11 +273,15 @@ void main() {
   });
 
   /// [test] true, in time.
-  Future<void> until(bool Function() test, {int seconds = 15}) async {
+  Future<void> until(
+    bool Function() test, {
+    int seconds = 15,
+    String reason = 'condition',
+  }) async {
     for (var i = 0; i < seconds * 50 && !test(); i++) {
       await Future<void>.delayed(const Duration(milliseconds: 20));
     }
-    expect(test(), isTrue);
+    expect(test(), isTrue, reason: reason);
   }
 
   /// The messages another agent sent [thread], by who sent them.
@@ -638,6 +644,175 @@ void main() {
       expect(workspace.asidesOf(boss), [same(child), same(grand)]);
     },
   );
+
+  test('reports kept across a restart: a child done while the app was '
+      'shut down is reported once; a report held while the caller is busy '
+      'survives another restart and goes out when it is free', () async {
+    // The same store every run of the session tools reads and writes.
+    final store = MemoryPreferenceStore();
+    SessionTools.unregister();
+    SessionTools.register(workspace, store: store);
+
+    final boss = await lead();
+    final answer = await call('session_new', {
+      'text': 'a long task',
+      'title': 'Long',
+    }, from: boss.id);
+    final child = started(answer);
+    await until(() => child.id != null, reason: 'child session id');
+    final childId = child.id!;
+
+    // The id arrived: what was kept of it moves from its `new-…` key.
+    workspace.notifyListeners();
+    await pumpEventQueue();
+    // At work when the run's report state was last written: no report
+    // yet, only the fact that the caller handed it work.
+    await until(
+      () => (store.preferences['was'] as Map?)?[childId] == 'running',
+      reason: 'child kept as running',
+    );
+    expect(store.preferences['undelivered'], isEmpty);
+
+    // It finished while the app was shut down; the caller is busy, so
+    // the report cannot go out on the first run after the restart.
+    SessionTools.unregister();
+    child.session.stop();
+    await until(() => !child.session.isStreaming, reason: 'child stopped');
+    boss.session.send(const ComposerMessage(text: 'a question (ask)'));
+    await until(
+      () => boss.session.pendingInteraction != null,
+      reason: 'caller busy with the user',
+    );
+
+    SessionTools.register(workspace, store: store);
+    await until(
+      () => (store.preferences['undelivered'] as List?)?.isNotEmpty == true,
+      reason: 'report held',
+    );
+    expect(fromAgents(boss), isEmpty);
+
+    // The caller is free again, and a second restart reads the held
+    // report back from the store: it goes out now, once.
+    boss.session.answer(const QuestionAnswer([], skipped: true));
+    await until(
+      () => boss.session.pendingInteraction == null,
+      reason: 'caller free',
+    );
+    SessionTools.unregister();
+    SessionTools.register(workspace, store: store);
+    await until(() => fromAgents(boss).isNotEmpty, reason: 'report sent');
+    expect(fromAgents(boss).single.$1, 'Long');
+    await until(
+      () => (store.preferences['undelivered'] as List?)?.isEmpty == true,
+      reason: 'held report cleared',
+    );
+
+    // Nothing changed: another restart says nothing again.
+    final before = fromAgents(boss).length;
+    SessionTools.unregister();
+    SessionTools.register(workspace, store: store);
+    await Future<void>.delayed(const Duration(milliseconds: 300));
+    expect(fromAgents(boss), hasLength(before));
+  });
+
+  test('a snapshot read while the workspace is loading is kept, not '
+      'emptied before its threads are listed', () async {
+    final previous = workspace;
+    addTearDown(() => workspace = previous);
+    launches.clear();
+
+    // The catalog answers only after the test says so: until then the
+    // workspace is loading and has listed no threads, as on a real start.
+    final gate = Completer<void>();
+    final catalog = _GatedCatalog(app, gate.future, [
+      SessionRecord(
+        id: 'session-1',
+        title: 'Lead',
+        updatedAt: DateTime(2026, 1, 1),
+        cwd: app,
+      ),
+      SessionRecord(
+        id: 'session-2',
+        title: 'Long',
+        updatedAt: DateTime(2026, 1, 1),
+        cwd: app,
+      ),
+    ]);
+    late KernelDescriptor loadingKernel;
+    loadingKernel = KernelDescriptor(
+      id: 'claude-code',
+      label: 'Claude Code',
+      icon: Icons.auto_awesome_rounded,
+      description: '',
+      catalog: catalog,
+      create: (context) => ClaudeCodeKernel(
+        loadingKernel,
+        context,
+        start: (launch) async {
+          launches.add(launch);
+          return _OwnSession(
+            await MockClaudeCodeTransport.start(launch),
+            launch.resume ?? 'session-${launches.length}',
+          );
+        },
+      ),
+    );
+    workspace = Workspace(
+      kernels: [loadingKernel],
+      projects: [Project('app', app)],
+    );
+
+    final store = MemoryPreferenceStore({
+      'mine': {'session-1': ['session-2']},
+      'told': {'session-2': ['session-1']},
+      'was': {'session-2': 'running'},
+      'undelivered': [],
+    });
+    final loading = workspace.load();
+    expect(workspace.loading, isTrue);
+    SessionTools.unregister();
+    SessionTools.register(workspace, store: store);
+    // The store's read has already returned: nothing has been restored yet
+    // because the workspace has not listed its conversations.
+    await pumpEventQueue();
+    expect(store.preferences['told'], isNotNull);
+
+    gate.complete();
+    await loading;
+    expect(workspace.loading, isFalse);
+    final boss = SessionTools.threadOf(workspace, 'session-1')!;
+    final child = SessionTools.threadOf(workspace, 'session-2')!;
+    expect(child.status, ThreadStatus.idle);
+
+    // With the threads now listed, the kept `running` state produces the
+    // report the child finished with while the app was starting.
+    await until(() => fromAgents(boss).isNotEmpty, reason: 'report kept');
+    expect(fromAgents(boss).single.$1, 'Long');
+    expect((store.preferences['told'] as Map), isEmpty);
+  });
+}
+
+/// A catalog whose sessions are listed only once [gate] completes: while
+/// it waits, the workspace is loading and has no threads to restore onto.
+class _GatedCatalog implements SessionCatalog {
+  _GatedCatalog(this.cwd, this.gate, this.sessions);
+
+  final String cwd;
+  final Future<void> gate;
+  final List<SessionRecord> sessions;
+
+  @override
+  Future<List<ProjectRecord>> projects() async {
+    await gate;
+    return [ProjectRecord(path: cwd, sessions: sessions)];
+  }
+
+  @override
+  Future<List<SessionRecord>> sessionsIn(String path) async =>
+      path == cwd ? sessions : const [];
+
+  @override
+  Future<void> delete(String id) async {}
 }
 
 /// The mock's, each launch under a session id of its own. A message with

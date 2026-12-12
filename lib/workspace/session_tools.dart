@@ -14,6 +14,7 @@ import '../kernel/kernel_types.dart';
 import '../remote/project_host.dart';
 import '../remote/remote_services.dart' show remoteGitService;
 import '../remote/ssh_host.dart' show SshHost;
+import 'preference_store.dart';
 import 'agent_work_path.dart';
 import 'chat_branch_bar.dart' show ideNewWorktreePath;
 import 'workspace.dart';
@@ -104,9 +105,13 @@ abstract final class SessionTools {
 
   static SessionToolsBots? _bots;
 
-  static void register(Workspace workspace, {SessionToolsBots? bots}) {
+  static void register(
+    Workspace workspace, {
+    SessionToolsBots? bots,
+    PreferenceStore? store,
+  }) {
     _reports?.dispose();
-    _reports = _Reports(workspace);
+    _reports = _Reports(workspace, store: store);
     _bots = bots;
     for (final tool in _tools(workspace)) {
       ClaudeSdkTools.register(tool);
@@ -1092,13 +1097,28 @@ enum _State { sent, running, waiting, done, failed }
 /// The reports back: each conversation an agent started or wrote to tells
 /// it, in a message of its own, once it is done or fails (once, until
 /// written to again) or waits on the user; not while the agent waits on
-/// it (session_wait), which says so itself. Kept for this run.
+/// it (session_wait), which says so itself. Kept for this run, and in
+/// [store] across runs when there is one.
 class _Reports {
-  _Reports(this.workspace) {
+  _Reports(this.workspace, {this.store}) {
     workspace.addListener(_changed);
+    if (store != null) {
+      _loading = true;
+      unawaited(_load());
+    }
   }
 
   final Workspace workspace;
+
+  /// Where the reports are kept between runs, when there is somewhere.
+  final PreferenceStore? store;
+
+  /// While the snapshot is read, and before the workspace has listed its
+  /// conversations: looking now would forget a report not yet restored.
+  bool _loading = false;
+
+  /// A change made before the snapshot was read, to be written afterwards.
+  bool _dirty = false;
 
   /// Those each agent started or wrote to, by its session's id.
   final Map<String, Set<AgentThread>> mine = {};
@@ -1116,10 +1136,86 @@ class _Reports {
   final List<(String, AgentThread, ({String text, String note}))> _undelivered =
       [];
 
+  /// The id each conversation was last kept under: a new one goes by a
+  /// `new-…` id until its session starts ([SessionTools.idOf]), after which
+  /// what was kept of it must move to the stable session id.
+  final Map<AgentThread, String> _keptIds = Map.identity();
+
+  Future<void> _load() async {
+    try {
+      // The workspace lists its threads only once it has loaded: restoring
+      // before that finds none of them and drops every kept report.
+      if (workspace.loading) await workspace.loaded;
+      if (_disposed) return;
+      final saved = await store!.read();
+      if (_disposed) return;
+      _restore(saved);
+    } catch (error) {
+      debugPrint('Session reports not read: $error');
+    }
+    if (_disposed) return;
+    _loading = false;
+    if (_dirty) {
+      _dirty = false;
+      _save();
+    }
+    _look();
+    _deliver();
+  }
+
+  /// Bring back what was kept, by the session ids that survive a restart.
+  void _restore(Map<String, Object?> saved) {
+    if (saved['mine'] case final Map<String, Object?> kept) {
+      for (final MapEntry(:key, :value) in kept.entries) {
+        final children = <AgentThread>{};
+        for (final id in value is List ? value : const []) {
+          if (id is! String) continue;
+          final thread = SessionTools.threadOf(workspace, id);
+          if (thread != null) children.add(thread);
+        }
+        if (children.isNotEmpty) mine[key] = children;
+      }
+    }
+    if (saved['told'] case final Map<String, Object?> kept) {
+      for (final MapEntry(:key, :value) in kept.entries) {
+        final thread = SessionTools.threadOf(workspace, key);
+        if (thread == null) continue;
+        _told[thread] = {
+          for (final by in value is List ? value : const []) ?by as String?,
+        };
+      }
+    }
+    if (saved['was'] case final Map<String, Object?> kept) {
+      for (final MapEntry(:key, :value) in kept.entries) {
+        final thread = SessionTools.threadOf(workspace, key);
+        if (thread == null || value is! String) continue;
+        _was[thread] = _State.values.byName(value);
+      }
+    }
+    if (saved['undelivered'] case final List<Object?> kept) {
+      for (final item in kept) {
+        if (item is! Map<String, Object?>) continue;
+        final to = item['to'];
+        final fromId = item['from'];
+        final text = item['text'];
+        final note = item['note'];
+        if (to is! String || fromId is! String) continue;
+        final from = SessionTools.threadOf(workspace, fromId);
+        if (from == null) continue;
+        _undelivered.add((
+          to,
+          from,
+          (text: text is String ? text : '', note: note is String ? note : ''),
+        ));
+      }
+    }
+  }
+
   void follow(String by, AgentThread thread) {
     (mine[by] ??= {}).add(thread);
     (_told[thread] ??= {}).add(by);
     _was[thread] = _State.sent;
+    _save();
   }
 
   void unfollow(String by, AgentThread thread) {
@@ -1127,6 +1223,7 @@ class _Reports {
     if (told == null) return;
     told.remove(by);
     if (told.isEmpty) _forget(thread);
+    _save();
   }
 
   /// [wait] run with [by] waiting on [threads]: what it says is not told
@@ -1152,6 +1249,7 @@ class _Reports {
   }
 
   void _changed() {
+    if (_loading) return;
     // Turned off: no conversation hears of another any more, those
     // followed forgotten (their tools are refused as well).
     if (!SessionToolsSetting.current()) {
@@ -1160,23 +1258,32 @@ class _Reports {
         _was.clear();
         _undelivered.clear();
         mine.clear();
+        _save();
       }
       return;
     }
+    final before = _undelivered.length;
     if (_told.isNotEmpty) _look();
     if (_undelivered.isNotEmpty) scheduleMicrotask(_deliver);
+    if (_undelivered.length != before) _save();
   }
 
   void _look() {
     final threads = workspace.threads.toSet();
+    var changed = false;
     for (final MapEntry(key: thread, value: told) in [..._told.entries]) {
       if (!threads.contains(thread) || thread.archived) {
         _forget(thread);
+        changed = true;
         continue;
       }
+      if (_keptIds[thread] != SessionTools.idOf(thread)) changed = true;
       final now = SessionTools._stateOf(thread);
       final was = _was[thread];
-      _was[thread] = now;
+      if (was != now) {
+        _was[thread] = now;
+        changed = true;
+      }
       if (now == was) continue;
       final tell = switch (now) {
         _State.waiting => true,
@@ -1195,8 +1302,10 @@ class _Reports {
         );
         if (!waited) _undelivered.add((by, thread, report));
       }
+      changed = true;
       if (told.isEmpty) _forget(thread);
     }
+    if (changed) _save();
   }
 
   /// Reports back to the agent each answers: each not going out its own,
@@ -1205,11 +1314,13 @@ class _Reports {
   /// merely news, not what needs its answer: waiting or failed, which only
   /// the user can answer, or it would stall for good.
   void _deliver() {
+    var changed = false;
     for (final report in [..._undelivered]) {
       final (to, from, (:text, :note)) = report;
       final agent = SessionTools._threadWithId(workspace, to);
       if (agent == null || agent.archived) {
         _undelivered.remove(report);
+        changed = true;
         continue;
       }
       try {
@@ -1248,8 +1359,54 @@ class _Reports {
         continue;
       }
       _undelivered.remove(report);
+      changed = true;
     }
+    if (changed) _save();
   }
 
-  void dispose() => workspace.removeListener(_changed);
+  void _save() {
+    if (store == null) return;
+    if (_loading) {
+      _dirty = true;
+      return;
+    }
+    for (final thread in {..._told.keys, ..._was.keys}) {
+      _keptIds[thread] = SessionTools.idOf(thread);
+    }
+    final snapshot = {
+      'mine': {
+        for (final MapEntry(:key, :value) in mine.entries)
+          key: [for (final thread in value) SessionTools.idOf(thread)],
+      },
+      'told': {
+        for (final MapEntry(:key, :value) in _told.entries)
+          SessionTools.idOf(key): [...value],
+      },
+      'was': {
+        for (final MapEntry(:key, :value) in _was.entries)
+          SessionTools.idOf(key): value.name,
+      },
+      'undelivered': [
+        for (final report in _undelivered)
+          {
+            'to': report.$1,
+            'from': SessionTools.idOf(report.$2),
+            'text': report.$3.text,
+            'note': report.$3.note,
+          },
+      ],
+    };
+    unawaited(
+      store!.write(snapshot).catchError((Object error) {
+        debugPrint('Session reports not kept: $error');
+      }),
+    );
+  }
+
+  bool _disposed = false;
+
+  void dispose() {
+    _disposed = true;
+    workspace.removeListener(_changed);
+  }
 }
