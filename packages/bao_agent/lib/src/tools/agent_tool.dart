@@ -6,6 +6,7 @@ import 'package:path/path.dart' as p;
 
 import '../config/extensions.dart';
 import '../engine/agent_loop.dart';
+import '../engine/done_checks.dart';
 import '../engine/agent_run.dart';
 import '../engine/session.dart';
 import '../engine/session_store.dart';
@@ -91,6 +92,53 @@ When the task fits a kind of agent; when there is work to run side by side; or w
             '"worktree": it works in a git worktree of its own, a copy of '
             'the repository apart from yours',
       },
+      'done_when': {
+        'type': 'array',
+        'description':
+            'Structured acceptance criteria. A machine-checkable item is '
+            '{text, check:{kind, file, all?/any?}}, where kind is '
+            'file_exists | contains | not_contains | heading. Plain strings '
+            'need no check. The report carries a machine precheck of each '
+            'check; it never blocks or judges success.',
+        'items': {
+          'oneOf': [
+            {'type': 'string'},
+            {
+              'type': 'object',
+              'properties': {
+                'text': {'type': 'string'},
+                'check': {
+                  'type': 'object',
+                  'properties': {
+                    'kind': {
+                      'type': 'string',
+                      'enum': [
+                        'file_exists',
+                        'contains',
+                        'not_contains',
+                        'heading',
+                      ],
+                    },
+                    'file': {'type': 'string'},
+                    'all': {'type': 'array', 'items': {'type': 'string'}},
+                    'any': {'type': 'array', 'items': {'type': 'string'}},
+                  },
+                  'required': ['kind', 'file'],
+                  'additionalProperties': false,
+                },
+              },
+              'required': ['text', 'check'],
+              'additionalProperties': false,
+            },
+          ],
+        },
+      },
+      'user_words': {
+        'type': 'string',
+        'description':
+            'The user\'s words quoted verbatim, so the task does not drift '
+            'as it is handed on.',
+      },
     },
     'required': ['description', 'prompt'],
     'additionalProperties': false,
@@ -150,6 +198,13 @@ When the task fits a kind of agent; when there is work to run side by side; or w
       final names = [for (final a in context.session.agentDefinitions) a.name];
       return "There is no agent of the kind '$type'. The kinds there are: "
           "${names.join(', ')}";
+    }
+    if (input.containsKey('done_when')) {
+      try {
+        parseDoneWhen(input['done_when']);
+      } on ArgumentError catch (error) {
+        return 'Invalid done_when: ${error.message}';
+      }
     }
     return null;
   }
@@ -226,6 +281,12 @@ When the task fits a kind of agent; when there is work to run side by side; or w
       toolUseId: context.toolUseId,
       parentReads: context.run.readFiles,
       worktree: worktree,
+      doneWhen: input.containsKey('done_when')
+          ? parseDoneWhen(input['done_when'])
+          : const [],
+      // Checks resolve relative file paths against the dispatching cwd.
+      checkCwd: context.cwd,
+      userWords: asText(input['user_words']),
     );
     // One started by a subagent works in the foreground: its report goes
     // back to that subagent, not to the main agent later.
@@ -316,6 +377,18 @@ class SubagentOutcome {
 
   ToolOutput output(SubagentJob job) {
     final text = result.lastText;
+    // A machine precheck of the dispatch's done_when, appended to the report.
+    // It never blocks or decides success: unchecked criteria are left to the
+    // caller's judgement. Calls without done_when keep their old report.
+    final checks = runDoneChecks(job.doneWhen, job.checkCwd);
+    final precheck = precheckSection(checks);
+    final checkResults =
+        precheck == null ? null : [for (final check in checks) check.toJson()];
+    final precheckFields = <String, Object>{
+      'done_when_precheck': ?precheck,
+      'done_when_results': ?checkResults,
+      'user_words': ?job.userWords,
+    };
     final structured = {
       'status': result.ok ? 'completed' : result.reason,
       'agentId': job.agentId,
@@ -330,6 +403,7 @@ class SubagentOutcome {
       'usage': result.usage,
       'resolvedModel': job.model,
       if (job.worktree case final worktree?) ...Worktrees.toJson(worktree),
+      ...precheckFields,
     };
     if (!result.ok && result.reason != 'max_turns') {
       return ToolOutput.error(
@@ -346,6 +420,7 @@ class SubagentOutcome {
         'text': [
           ?worktreeNote,
           handBack(text.isEmpty ? '(The agent gave no report.)' : text),
+          ?precheck,
         ].join('\n\n'),
       },
     ], result: structured);
@@ -364,8 +439,11 @@ class SubagentJob {
     required this.model,
     required this.toolUseId,
     required this.parentReads,
+    required this.checkCwd,
     this.effort,
     this.worktree,
+    this.doneWhen = const [],
+    this.userWords,
   }) {
     session.subagents[agentId] = this;
   }
@@ -379,6 +457,15 @@ class SubagentJob {
   final String? effort;
   final String toolUseId;
   final ReadFileState parentReads;
+
+  /// Structured acceptance criteria given at dispatch, with their checks.
+  final List<DoneCriterion> doneWhen;
+
+  /// The folder relative check paths resolve against (the dispatching cwd).
+  final String checkCwd;
+
+  /// The user's words quoted verbatim at dispatch, when given.
+  final String? userWords;
 
   /// The worktree it works in, if it has one of its own.
   Worktree? worktree;
@@ -515,10 +602,16 @@ class SubagentJob {
       ..tokens = run.tokens;
     final note = await _settleWorktree();
     final report = result.lastText;
+    // Machine precheck appended to the report, for foreground and background
+    // alike. It never blocks or decides success.
+    final precheck = precheckSection(runDoneChecks(doneWhen, checkCwd));
+    final body = [
+      ?note,
+      report.isEmpty ? (result.error ?? '') : report,
+      ?precheck,
+    ].join('\n\n');
     try {
-      File(task.outputFile).writeAsStringSync(
-        [?note, report.isEmpty ? (result.error ?? '') : report].join('\n\n'),
-      );
+      File(task.outputFile).writeAsStringSync(body);
     } on FileSystemException {
       // The notification carries it all the same.
     }
@@ -527,7 +620,7 @@ class SubagentJob {
       'completed' => TaskStatus.completed,
       'stopped' => TaskStatus.killed,
       _ => TaskStatus.failed,
-    }, result: [?note, report].join('\n\n'));
+    }, result: body);
     return SubagentOutcome(
       result,
       DateTime.now().difference(started),

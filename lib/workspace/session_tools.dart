@@ -1,5 +1,7 @@
 import 'dart:async';
 
+import 'package:bao_agent/bao_agent.dart'
+    show DoneCriterion, parseDoneWhen, precheckSection, runDoneChecks;
 import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
 
@@ -18,6 +20,49 @@ import 'preference_store.dart';
 import 'agent_work_path.dart';
 import 'chat_branch_bar.dart' show ideNewWorktreePath;
 import 'workspace.dart';
+
+/// A completion criterion a machine may check against a file, or plain text.
+/// The report carries a precheck of each check; it never blocks or judges
+/// success. Mirrors the Agent tool's `done_when`.
+const Map<String, Object?> _doneWhenSchema = {
+  'type': 'array',
+  'description':
+      'Structured acceptance criteria. A machine-checkable item is '
+      '{text, check:{kind, file, all?/any?}}, where kind is file_exists | '
+      'contains | not_contains | heading. Plain strings need no check.',
+  'items': {
+    'oneOf': [
+      {'type': 'string'},
+      {
+        'type': 'object',
+        'properties': {
+          'text': {'type': 'string'},
+          'check': {
+            'type': 'object',
+            'properties': {
+              'kind': {
+                'type': 'string',
+                'enum': [
+                  'file_exists',
+                  'contains',
+                  'not_contains',
+                  'heading',
+                ],
+              },
+              'file': {'type': 'string'},
+              'all': {'type': 'array', 'items': {'type': 'string'}},
+              'any': {'type': 'array', 'items': {'type': 'string'}},
+            },
+            'required': ['kind', 'file'],
+            'additionalProperties': false,
+          },
+        },
+        'required': ['text', 'check'],
+        'additionalProperties': false,
+      },
+    ],
+  },
+};
 
 /// Whether a project's agents may see the user's other conversations and
 /// write to them (#934): the `chat.sessionTools` setting, off unless set.
@@ -383,10 +428,26 @@ abstract final class SessionTools {
                 "the repository's folder: for work beside others in one "
                 'repository.',
           },
+          'done_when': _doneWhenSchema,
+          'user_words': {
+            'type': 'string',
+            'description':
+                "The user's words quoted verbatim, so the task does not "
+                'drift as it is handed on.',
+          },
         },
         (input, call) async {
           final text = (input['text'] as String? ?? '').trim();
           if (text.isEmpty) throw ArgumentError('text is empty');
+          // Validated before anything is made: an incomplete check is refused
+          // with what is missing, rather than stored and silently ignored.
+          final doneWhen = input.containsKey('done_when')
+              ? parseDoneWhen(input['done_when'])
+              : const <DoneCriterion>[];
+          final userWords = switch (input['user_words']) {
+            final String words when words.trim().isNotEmpty => words.trim(),
+            _ => null,
+          };
           final project = projectNamed(input['project'], call);
           final caller = _callerOf(workspace, call);
           // Checked before anything is made.
@@ -422,13 +483,32 @@ abstract final class SessionTools {
               when title.trim().isNotEmpty) {
             workspace.rename(thread, title.trim());
           }
-          _hand(workspace, call, thread, switch (worktree) {
-            (:final path, :final branch) =>
-              'Work in $path (branch $branch, a worktree made for this '
-                  'task): read and edit the files and run the commands '
-                  'there.\n\n$text',
-            null => text,
-          });
+          // Acceptance criteria and the user's own words go to the worker so
+          // it can aim at them; the machine precheck goes into its report.
+          final handed = <String>[
+            switch (worktree) {
+              (:final path, :final branch) =>
+                'Work in $path (branch $branch, a worktree made for this '
+                    'task): read and edit the files and run the commands '
+                    'there.\n\n$text',
+              null => text,
+            },
+            if (userWords case final words?)
+              '<system-reminder>The user\'s words, quoted verbatim: '
+                  '$words</system-reminder>',
+            if (doneWhen.isNotEmpty)
+              '<system-reminder>Acceptance criteria (a machine precheck of '
+                  'the checkable ones is appended to your report; it never '
+                  'judges success):\n'
+                  '${doneWhen.map((c) => '- ${c.text}').join('\n')}'
+                  '</system-reminder>',
+          ].join('\n\n');
+          _hand(workspace, call, thread, handed);
+          _reports?.rememberPrecheck(
+            thread,
+            doneWhen,
+            worktree?.path ?? call.cwd,
+          );
           return [
             'Started: ${idOf(thread)} in ${project.name}'
                 '${switch (_modelOf(thread)) {
@@ -981,7 +1061,7 @@ abstract final class SessionTools {
       final reply? => _clip(reply, _whole),
       null => null,
     };
-    return switch (_stateOf(thread)) {
+    final report = switch (_stateOf(thread)) {
       _State.waiting => (
         text: _asked(session) ?? thread.title,
         note:
@@ -1001,6 +1081,15 @@ abstract final class SessionTools {
             : '$name is done: the message is its whole reply.',
       ),
     };
+    // A machine precheck of the dispatch's done_when, appended without
+    // changing the report's shape. Unchecked criteria are left to the
+    // caller's judgement, never counted as failures.
+    final precheck = _reports?.precheckFor(thread);
+    if (precheck == null) return report;
+    return (
+      text: '${report.text}\n\n$precheck',
+      note: '${report.note}\n\n$precheck',
+    );
   }
 
   /// What [session] asks the user, as they would read it: its questions
@@ -1141,6 +1230,28 @@ class _Reports {
   /// what was kept of it must move to the stable session id.
   final Map<AgentThread, String> _keptIds = Map.identity();
 
+  /// Acceptance criteria given at dispatch, with the folder relative check
+  /// paths resolve against. Kept only for the lifetime of this controller:
+  /// a restart has no machine precheck to add, and the report is unchanged.
+  final Map<AgentThread, ({List<DoneCriterion> criteria, String cwd})>
+      _prechecks = Map.identity();
+
+  void rememberPrecheck(
+    AgentThread thread,
+    List<DoneCriterion> criteria,
+    String cwd,
+  ) {
+    if (criteria.isEmpty) return;
+    _prechecks[thread] = (criteria: criteria, cwd: cwd);
+  }
+
+  /// The precheck section for [thread]'s report, or null when none was given.
+  String? precheckFor(AgentThread thread) {
+    final kept = _prechecks[thread];
+    if (kept == null) return null;
+    return precheckSection(runDoneChecks(kept.criteria, kept.cwd));
+  }
+
   Future<void> _load() async {
     try {
       // The workspace lists its threads only once it has loaded: restoring
@@ -1246,6 +1357,7 @@ class _Reports {
   void _forget(AgentThread thread) {
     _told.remove(thread);
     _was.remove(thread);
+    _prechecks.remove(thread);
   }
 
   void _changed() {

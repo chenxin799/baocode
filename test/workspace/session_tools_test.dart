@@ -378,6 +378,77 @@ void main() {
     );
   });
 
+  test('session_new offers done_when and user_words, and a call with no '
+      'done_when still behaves as before', () async {
+    final tools = await ClaudeSdkTools.handle({
+      'jsonrpc': '2.0',
+      'id': 1,
+      'method': 'tools/list',
+    }, ClaudeSdkCall(cwd: app));
+    final tool = ((tools['result'] as Map)['tools'] as List)
+        .cast<Map>()
+        .firstWhere((tool) => tool['name'] == 'session_new');
+    final properties = (tool['inputSchema'] as Map)['properties'] as Map;
+    expect(properties, containsPair('done_when', anything));
+    expect(properties, containsPair('user_words', anything));
+
+    final boss = await lead();
+    final answer = await call('session_new', {
+      'text': 'look at the tests (quick)',
+      'title': 'Plain',
+    }, from: boss.id);
+    expect(answer, startsWith('Started: '));
+    final thread = started(answer);
+    await until(() => fromAgents(thread).isNotEmpty);
+    expect(fromAgents(thread).single, ('Lead', 'look at the tests (quick)'));
+    await until(() => fromAgents(boss).isNotEmpty);
+    // No precheck section when nothing checkable was given.
+    expect(fromAgents(boss).single.$2, isNot(contains('Machine precheck')));
+  });
+
+  test('session_new refuses an incomplete check and names what is missing',
+      () async {
+    final boss = await lead();
+    final answer = await call('session_new', {
+      'text': 'look at the tests (quick)',
+      'done_when': [
+        {'text': 'has a file', 'check': {'kind': 'contains', 'file': 'x'}},
+      ],
+    }, from: boss.id);
+    expect(answer, contains('needs a non-empty "all" list'));
+    expect(answer, isNot(startsWith('Started: ')));
+  });
+
+  test('session_new appends a machine precheck to a child report', () async {
+    File(p.join(app, 'deliverable.txt')).writeAsStringSync('hello world');
+    final boss = await lead();
+    final answer = await call('session_new', {
+      'text': 'look at the tests (quick)',
+      'title': 'Checked',
+      'user_words': 'look at the tests (quick)',
+      'done_when': [
+        {
+          'text': 'file exists',
+          'check': {'kind': 'file_exists', 'file': 'deliverable.txt'},
+        },
+        {
+          'text': 'has greeting',
+          'check': {
+            'kind': 'contains',
+            'file': 'deliverable.txt',
+            'all': ['hello'],
+          },
+        },
+      ],
+    }, from: boss.id);
+    expect(answer, startsWith('Started: '));
+    await until(() => fromAgents(boss).isNotEmpty);
+    final report = fromAgents(boss).single.$2;
+    expect(report, contains('Machine precheck'));
+    expect(report, contains('file exists: passed'));
+    expect(report, contains('has greeting: passed'));
+  });
+
   test('one waiting on the user says what for; not written to then; '
       'stopped by the lead, not reported', () async {
     final boss = await lead(permission: 'default');
