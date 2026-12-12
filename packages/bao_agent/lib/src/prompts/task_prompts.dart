@@ -15,9 +15,9 @@ Then the summary itself, in <summary> tags, under these headings:
 - The task: what the user wants, all of it, with the limits and preferences they set.
 - What is known: the technical facts, tools and ideas the work rests on.
 - Files: each file that was read, changed or made, why it matters, what was changed, and the code worth keeping in full.
-- Problems: what failed, how it was fixed, and what the user said of it.
+- Problems: what failed, how it was fixed, and what the user said of it. Record each failed command or attempt exactly once; do not repeat it under another heading.
 - The user's words: each thing the user wrote (not tool results), as nearly as it was written.
-- Still to do: what the user asked for and is not done.
+- Still to do: only requests that are still unresolved. Move what is done, superseded or withdrawn into the completed work or a note of how the task changed; do not leave it here.
 - Where it stopped: exactly what was being done last, with files and code.
 - Next: the one step that comes next, if it follows from what the user asked last; quote the last messages to show where things stood. Leave it out if there is none.$extra
 

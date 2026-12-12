@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:math' as math;
 
 import '../util/json.dart';
 
@@ -77,6 +78,25 @@ int estimateTokens(Object? value) {
   count(value);
   final text = jsonEncode(_withoutData(value));
   return text.length ~/ 4 + images * 1600;
+}
+
+/// A conservative estimate of the tokens [text] takes, for the compaction
+/// fits check: `estimateTokens` counts four characters a token, which
+/// undercounts scripts written in one code point a character (Chinese,
+/// Japanese, …) several times over. ASCII keeps the original estimate;
+/// every other character is counted as a token of its own, and the larger
+/// of the two counts wins.
+int estimateTextTokens(String text) {
+  var ascii = 0;
+  var other = 0;
+  for (final rune in text.runes) {
+    if (rune < 128) {
+      ascii++;
+    } else {
+      other++;
+    }
+  }
+  return math.max(estimateTokens(text), ascii ~/ 4 + other);
 }
 
 Object? _withoutData(Object? value) => switch (value) {
