@@ -7,6 +7,7 @@ import '../tools/tool.dart';
 import '../util/windows_paths.dart';
 import 'decision.dart';
 import 'rules.dart';
+import 'sensitive_paths.dart';
 import 'shell_command.dart';
 
 /// Decides whether a tool call may run, as Claude Code does: deny rules
@@ -145,10 +146,27 @@ class PermissionEngine {
     if (_pathRule(const {'Read'}, 'ask', target, cwd) case final rule?) {
       return PermissionAsk(matchedAskRule: rule.text, reasonType: 'rule');
     }
-    if (inWorkingDirectories(target) || session.internalReadable(target)) {
-      return const PermissionAllow(reason: 'workingDir');
+    final allowed =
+        _pathRule(const {'Read', 'Edit'}, 'allow', target, cwd) != null;
+    // A sensitive file is never silently auto-allowed just because it sits in
+    // a working folder: ask, leaving a way for the user to allow it.
+    if (!allowed &&
+        (inWorkingDirectories(target) || session.internalReadable(target)) &&
+        isSensitivePath(target)) {
+      return PermissionAsk(
+        reasonType: 'safetyCheck',
+        blockedPath: target,
+        message: '$target may hold secrets (a credential or key file): '
+            'reading it needs the user\'s yes.',
+        suggestions: [
+          addRulesSuggestion([folderRule('Read', _folderOf(target))]),
+        ],
+      );
     }
-    if (_pathRule(const {'Read', 'Edit'}, 'allow', target, cwd) != null) {
+    if (inWorkingDirectories(target) || session.internalReadable(target)) {
+      return PermissionAllow(reason: allowed ? 'rule' : 'workingDir');
+    }
+    if (allowed) {
       return const PermissionAllow(reason: 'rule');
     }
     final folder = _folderOf(target);
@@ -375,10 +393,14 @@ class PermissionEngine {
       if (!looksLikePath) continue;
       final path = absolute(word, cwd);
       if (path == '/dev/null') continue;
-      if (inWorkingDirectories(path) || session.internalReadable(path)) {
+      if (_pathRule(const {'Read', 'Edit'}, 'allow', path, cwd) != null) {
         continue;
       }
-      if (_pathRule(const {'Read', 'Edit'}, 'allow', path, cwd) != null) {
+      // A secret-bearing argument in a read-only command is not auto-allowed
+      // even when it is inside a working folder. Outside paths keep the
+      // existing working-folder ask.
+      if (inWorkingDirectories(path) || session.internalReadable(path)) {
+        if (isSensitivePath(path)) return path;
         continue;
       }
       return path;
