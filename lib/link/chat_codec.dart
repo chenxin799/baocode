@@ -751,7 +751,12 @@ abstract final class ChatCodec {
       'model': ?item.model,
       if (item.children.isNotEmpty)
         'children': [
-          for (final child in item.children) encode(child, session: session),
+          for (final child in item.children)
+          encode(
+            child,
+            session: session,
+            botFallback: botFallback,
+          ),
         ],
       'result': ?item.result,
       if (item.background) 'background': true,

@@ -459,6 +459,26 @@ void main() {
       expect(plain['text'], '晚上好呀');
     });
 
+    test('an agent child is sanitized only when its bot fallback is on', () {
+      const child = AssistantTextItem(
+        '<BOT_SAY>hi</BOT_SAY>',
+        finalReply: true,
+      );
+      final agent = AgentItem(description: 'a subagent', children: [child]);
+
+      final sanitized = ChatCodec.encode(agent, botFallback: true);
+      expect(
+        (sanitized['children'] as List).single,
+        containsPair('text', '<bot_say>hi</bot_say>'),
+      );
+
+      final plain = ChatCodec.encode(agent);
+      expect(
+        (plain['children'] as List).single,
+        containsPair('text', '<BOT_SAY>hi</BOT_SAY>'),
+      );
+    });
+
     test('its narration, in order among its messages; not one of them', () {
       const text =
           '<bot_narrate>她揉了揉眼睛</bot_narrate>\n<bot_say>在呢</bot_say>'
