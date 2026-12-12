@@ -13,6 +13,16 @@ export 'src/api/model_client.dart'
 export 'src/cli/agent_cli.dart' show AgentCommandLine, runAgentCommandLine;
 export 'src/config/foreign_brief.dart' show ForeignBrief, foreignAgentBrief;
 export 'src/config/paths.dart' show AgentPaths;
+export 'src/engine/done_checks.dart'
+    show
+        checkProblem,
+        DoneCheckResult,
+        DoneCriterion,
+        maxDoneCheckBytes,
+        matchDeliverable,
+        parseDoneWhen,
+        precheckSection,
+        runDoneChecks;
 export 'src/engine/engine.dart'
     show AgentEngine, BuiltInCommand, builtInCommands, engineVersion;
 export 'src/engine/isolate.dart' show AgentIsolate;
