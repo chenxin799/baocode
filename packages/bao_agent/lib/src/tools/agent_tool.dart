@@ -37,7 +37,7 @@ class AgentTool extends Tool {
 ## When it is worth it
 When the task fits a kind of agent; when there is work to run side by side; or when answering would mean reading through many files, and only the conclusion is wanted, not the files themselves. For one fact you can look up yourself (a file, a name, a value you know where to find), look it up. Once you hand a search over, wait for its answer rather than doing it again yourself.
 
-- Its report comes to you, not the user: pass on what matters in it.
+- Its report comes to you, not the user: pass on what matters in it. Treat it as evidence, not the final answer: verify important claims or changes yourself before you rely on them, then integrate the result and tell the user in your own words.
 - It knows nothing of this conversation: say in the prompt all it needs, what to look into or change, and whether it is to write code or only find things out.
 - To go on with an agent from before, with all it had, send it a message (SendMessage, to its agentId); a new call starts a new one.
 - A kind's model, effort and tools are its definition's (`.claude/agents/*.md`) unless set here.
