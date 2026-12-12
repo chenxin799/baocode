@@ -422,4 +422,36 @@ class AnthropicClient implements ModelClient {
       client.close(force: true);
     }
   }
+
+  @override
+  Future<int?> countTokens(
+    ModelRequest request, {
+    CancelToken? cancel,
+  }) async {
+    final client = _client();
+    try {
+      final uri = config.endpoint('/v1/messages/count_tokens');
+      final http = await client.postUrl(uri);
+      _headers(extra: request.headers).forEach(http.headers.set);
+      final body = {
+        ...request.body,
+        'stream': false,
+      };
+      http.add(utf8.encode(jsonEncode(body)));
+      final response = await http.close().timeout(const Duration(seconds: 15));
+      if (response.statusCode != 200) {
+        await response.drain<void>();
+        return null;
+      }
+      final json = jsonDecode(await _readBody(response));
+      final tokens = json is Map ? json['input_tokens'] : null;
+      return tokens is num ? tokens.toInt() : null;
+    } on Object {
+      // Counting is best-effort: an unsupported endpoint, a bad gateway or
+      // a timeout must not stop compaction.
+      return null;
+    } finally {
+      client.close(force: true);
+    }
+  }
 }

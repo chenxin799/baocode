@@ -126,4 +126,13 @@ abstract interface class ModelClient {
   /// The models the API offers and what each can do (`GET /v1/models`);
   /// null when it cannot say.
   Future<List<Map<String, Object?>>?> models();
+
+  /// The exact input token count of [request] (`POST
+  /// /v1/messages/count_tokens`), or null when the API cannot provide one
+  /// (unsupported, failed or timed out). Callers fall back to a local
+  /// estimate when it is null; counting must never make a turn unavailable.
+  Future<int?> countTokens(
+    ModelRequest request, {
+    CancelToken? cancel,
+  });
 }
