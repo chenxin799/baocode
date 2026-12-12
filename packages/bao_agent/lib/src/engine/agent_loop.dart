@@ -192,7 +192,8 @@ class AgentLoop {
       }
       if (isMain && !compactedForLength) {
         try {
-          await Compaction(session).autoCompactIfNeeded(store, cancel);
+          await Compaction(session, mainLoop: this)
+              .autoCompactIfNeeded(store, cancel);
         } on Cancelled {
           return _interrupted(during: false);
         } on ApiError catch (error) {
@@ -211,6 +212,7 @@ class AgentLoop {
           try {
             if (await Compaction(
               session,
+              mainLoop: this,
             ).compact(store, trigger: 'auto', tooLong: true, cancel: cancel)) {
               continue;
             }
@@ -306,9 +308,11 @@ class AgentLoop {
     });
   }
 
-  /// The request as it stands: the conversation, the tools, the system
-  /// prompt, the model's settings.
-  ModelRequest buildRequest({List<Map<String, Object?>>? messages}) {
+  /// The part of this request that a compaction request can repeat: the
+  /// conversation as the provider sees it, the system blocks, the tools,
+  /// the model's settings and the cache marks. A shared prefix is only a
+  /// real one when the bytes here match the main request's.
+  RequestPrefix projectPrefix({List<Map<String, Object?>>? messages}) {
     final info = session.catalog.info(model);
     final inline = _systemMessages;
     final conversation =
@@ -339,17 +343,28 @@ class AgentLoop {
     }
     if (cache) _markCache(conversation, last: inline ? 1 : 2);
     _addPlanReminder(conversation);
-    final body = <String, Object?>{
-      'model': model,
-      'messages': conversation,
-      'system': systemBlocks,
-      if (toolList.isNotEmpty) 'tools': toolList,
-      'max_tokens': maxTokens,
-      ...settings,
-    };
+    return RequestPrefix(
+      model: model,
+      info: info,
+      messages: conversation,
+      system: systemBlocks,
+      tools: toolList,
+      settings: settings,
+      maxTokens: maxTokens,
+      cache: cache,
+      inline: inline,
+      betas: _betas(info, settings, inline: inline),
+    );
+  }
+
+  /// The request as it stands: the conversation, the tools, the system
+  /// prompt, the model's settings.
+  ModelRequest buildRequest({List<Map<String, Object?>>? messages}) {
+    final prefix = projectPrefix(messages: messages);
+    final body = prefix.body;
     return ModelRequest(
       body,
-      betas: _betas(info, body, inline: inline),
+      betas: prefix.betas,
       headers: requestHints(
         session.environment,
         requestClass: isMain ? 'main' : 'subagent',
@@ -1632,6 +1647,63 @@ class AgentLoop {
       return null;
     }
   }
+}
+
+/// A main request's prefix, shared with the compaction request so the
+/// provider reads the cache the main request wrote. Repeating it byte for
+/// byte is what makes the sharing real: append the compaction control after
+/// these messages rather than changing the last one.
+class RequestPrefix {
+  const RequestPrefix({
+    required this.model,
+    required this.info,
+    required this.messages,
+    required this.system,
+    required this.tools,
+    required this.settings,
+    required this.maxTokens,
+    required this.cache,
+    required this.inline,
+    required this.betas,
+  });
+
+  final String model;
+  final ModelInfo info;
+  final List<Map<String, Object?>> messages;
+  final List<Map<String, Object?>> system;
+  final List<Map<String, Object?>> tools;
+  final Map<String, Object?> settings;
+  final int maxTokens;
+  final bool cache;
+  final bool inline;
+  final List<String> betas;
+
+  /// The main request's body, built from exactly the parts shared with a
+  /// compaction request.
+  Map<String, Object?> get body => {
+    'model': model,
+    'messages': messages,
+    'system': system,
+    if (tools.isNotEmpty) 'tools': tools,
+    'max_tokens': maxTokens,
+    ...settings,
+  };
+
+  /// A body for the compaction request: its own system blocks and messages
+  /// replace the shared ones; everything before them stays identical.
+  Map<String, Object?> bodyWith({
+    required List<Map<String, Object?>> system,
+    required List<Map<String, Object?>> messages,
+    int? maxTokens,
+    Map<String, Object?>? settings,
+  }) => {
+    'model': model,
+    'messages': messages,
+    'system': system,
+    if (tools.isNotEmpty) 'tools': tools,
+    'max_tokens': maxTokens ?? this.maxTokens,
+    ...settings ?? this.settings,
+  };
 }
 
 extension on String {
