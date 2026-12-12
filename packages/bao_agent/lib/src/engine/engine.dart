@@ -23,6 +23,7 @@ import '../util/json.dart';
 import 'agent_loop.dart';
 import 'compaction.dart';
 import 'context.dart';
+import 'goal_verifier.dart';
 import 'session.dart';
 import 'session_store.dart';
 import 'tasks.dart';
@@ -208,7 +209,9 @@ class AgentEngine {
     this.options, {
     required void Function(Map<String, Object?> message) send,
     ModelClient Function(ApiConfig config)? clientFactory,
-  }) : _send = send {
+    GoalVerifierPort? goalVerifier,
+  }) : _send = send,
+       _injectedGoalVerifier = goalVerifier {
     session = AgentSession(
       options: options,
       emit: send,
@@ -225,6 +228,7 @@ class AgentEngine {
 
   final EngineOptions options;
   final void Function(Map<String, Object?>) _send;
+  final GoalVerifierPort? _injectedGoalVerifier;
   late final AgentSession session;
   late final Future<void> _ready;
   Future<void>? _mcpReady;
@@ -1860,6 +1864,27 @@ class AgentEngine {
   /// Where the host's hooks are said to be from.
   static const _hostHook = 'sdkHook';
 
+  static const _repeatedNotMetLimit = 5;
+  static const _repeatedInconclusiveLimit = 5;
+
+  /// The verifier that settles goals, injected or the small-model errand
+  /// over the session's `quickQuery`.
+  GoalVerifierPort get _goalVerifier =>
+      _injectedGoalVerifier ??
+      QuickQueryGoalVerifier(
+        ({
+          required String system,
+          required String prompt,
+          CancelToken? cancel,
+          int maxTokens = 600,
+        }) => session.quickQuery(
+          system: system,
+          prompt: prompt,
+          cancel: cancel,
+          maxTokens: maxTokens,
+        ),
+      );
+
   /// Sets [condition] as the session's goal: a Stop hook of the session's
   /// that checks it each time the agent would stop.
   void setGoal(String condition) {
@@ -1867,6 +1892,7 @@ class AgentEngine {
     session.goalSetAt = DateTime.now();
     session.goalChecks = 0;
     session.goalTokensAtStart = _tokensSoFar;
+    session.resetGoalCircuitBreaker();
     session.hooks.sessionHooks
       ..removeWhere(
         (hook) => hook.source == 'sessionHook' && hook.event == HookEvent.stop,
@@ -1927,6 +1953,30 @@ class AgentEngine {
     });
     session.goal = null;
     session.goalSetAt = null;
+    session.resetGoalCircuitBreaker();
+  }
+
+  /// Runs the verifier on the transcript; a failing verifier is
+  /// inconclusive, never a pass and never an error that ends the turn as if
+  /// the goal were done. Cancellation propagates.
+  Future<VerifierVerdict> _verdictFor(
+    String condition,
+    CancelToken cancel,
+  ) async {
+    try {
+      return await _goalVerifier.verify(
+        condition,
+        transcriptText(session.store.apiMessages(), maxChars: 40000),
+        cancel: cancel,
+      );
+    } on Cancelled {
+      rethrow;
+    } on Object catch (error) {
+      return VerifierVerdict.inconclusive(
+        'The verifier failed: $error',
+        code: 'verifier_error',
+      );
+    }
   }
 
   Future<HookResult> _checkGoal(
@@ -1936,36 +1986,63 @@ class AgentEngine {
     final condition = session.goal;
     if (condition == null) return const HookResult();
     session.goalChecks++;
-    final String answer;
-    try {
-      answer = await session.quickQuery(
-        system: goalCheckSystem,
-        prompt: goalCheckPrompt(
-          condition,
-          transcriptText(session.store.apiMessages(), maxChars: 40000),
-        ),
-        cancel: cancel,
-        maxTokens: 600,
-      );
-    } on Cancelled {
-      rethrow;
-    } on Object catch (error) {
-      return HookResult(error: 'The goal could not be checked: $error');
-    }
-    final verdict = extractJson(answer);
-    final met = verdict['ok'] == true || verdict['met'] == true;
-    final reason =
-        asText(verdict['reason']) ??
-        (met ? 'The goal is met.' : 'The goal is not met yet.');
-    if (met) {
+    final verdict = await _verdictFor(condition, cancel);
+    final reason = verdict.reason;
+
+    if (verdict.kind == VerdictKind.met) {
+      session.resetGoalCircuitBreaker();
       _endGoal(met: true, reason: reason);
       return const HookResult();
     }
-    if (session.goalChecks >= _maxGoalChecks) {
-      _endGoal(met: false, failed: true, reason: reason);
+
+    if (verdict.kind == VerdictKind.notMet) {
+      session.inconclusiveStreak = 0;
+      final fingerprint = gapFingerprint(verdict.gaps);
+      if (fingerprint == session.lastGapFingerprint) {
+        session.notMetStreak++;
+      } else {
+        session.notMetStreak = 1;
+        session.lastGapFingerprint = fingerprint;
+      }
+      if (session.notMetStreak >= _repeatedNotMetLimit ||
+          session.goalChecks >= _maxGoalChecks) {
+        final failedReason = session.notMetStreak >= _repeatedNotMetLimit
+            ? 'no_progress: $reason'
+            : reason;
+        _endGoal(met: false, failed: true, reason: failedReason);
+        return const HookResult();
+      }
+      _goalRecord({
+        'condition': condition,
+        'met': false,
+        'verdict': verdict.kind.wire,
+        'reason': reason,
+        'verdictDetail': verdict.toJson(),
+      });
+      return HookResult(blocked: true, reason: reason);
+    }
+
+    // inconclusive — a timeout, a parse failure, an exception: never a pass.
+    session.notMetStreak = 0;
+    session.lastGapFingerprint = null;
+    session.inconclusiveStreak++;
+    if (session.inconclusiveStreak >= _repeatedInconclusiveLimit ||
+        session.goalChecks >= _maxGoalChecks) {
+      _endGoal(
+        met: false,
+        failed: true,
+        reason: '${verdict.code ?? 'inconclusive'}: $reason',
+      );
       return const HookResult();
     }
-    _goalRecord({'condition': condition, 'met': false, 'reason': reason});
+    _goalRecord({
+      'condition': condition,
+      'met': false,
+      'verdict': verdict.kind.wire,
+      'reason': reason,
+      'code': ?verdict.code,
+      'verdictDetail': verdict.toJson(),
+    });
     return HookResult(blocked: true, reason: reason);
   }
 
@@ -1987,6 +2064,7 @@ class AgentEngine {
     if (active == null) return;
     session.goal = active;
     session.goalSetAt = DateTime.now();
+    session.resetGoalCircuitBreaker();
     session.hooks.sessionHooks.add(
       Hook(
         event: HookEvent.stop,

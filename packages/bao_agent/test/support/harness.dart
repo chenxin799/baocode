@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:bao_agent/bao_agent.dart';
+import 'package:bao_agent/src/engine/goal_verifier.dart';
 import 'package:path/path.dart' as p;
 
 import 'fake_model.dart';
@@ -36,6 +37,7 @@ class Harness {
     String? systemPrompt,
     String? coreSystemPrompt,
     String? appendSystemPrompt,
+    GoalVerifierPort? goalVerifier,
   }) async {
     final root =
         from?.root ??
@@ -83,6 +85,7 @@ class Harness {
       ),
       send: harness._receive,
       clientFactory: (_) => fake,
+      goalVerifier: goalVerifier,
     );
     return harness;
   }

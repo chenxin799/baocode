@@ -88,10 +88,14 @@ String suggestionPrompt(String conversation) =>
 /// Asks whether a goal is met.
 const goalCheckSystem =
     'You check whether a coding agent has met the goal its user set, from '
-    'the conversation. Answer with a JSON object only: {"ok": true, '
-    '"reason": "the evidence"} when the goal is met, or {"ok": false, '
-    '"reason": "what is still missing"} when it is not. Be strict: the goal '
-    'is met only when the conversation shows it plainly.';
+    'the conversation. Answer with a JSON object only: '
+    '{"verdict": "met", "reason": "the evidence"} when the goal is met; '
+    '{"verdict": "not_met", "reason": "what is still missing", '
+    '"gaps": ["each missing thing"]} when it is not; or '
+    '{"verdict": "inconclusive", "reason": "why you cannot tell"} when the '
+    'conversation does not give enough evidence to decide. A "met" verdict '
+    'must always give a reason naming the evidence that proves it; without '
+    'plain evidence, answer "inconclusive", never "met". Be strict.';
 
 String goalCheckPrompt(String condition, String conversation) =>
     'The goal:\n$condition\n\nThe conversation (most recent last):\n\n'

@@ -377,6 +377,19 @@ class AgentSession {
   int goalChecks = 0;
   int goalTokensAtStart = 0;
 
+  /// Goal-circuit-breaker state: how often the last result repeated, and
+  /// the fingerprint of the last `not_met` gaps. Reset when a goal starts
+  /// or ends so one goal's streak never carries into the next.
+  int notMetStreak = 0;
+  int inconclusiveStreak = 0;
+  String? lastGapFingerprint;
+
+  void resetGoalCircuitBreaker() {
+    notMetStreak = 0;
+    inconclusiveStreak = 0;
+    lastGapFingerprint = null;
+  }
+
   /// The session's cost so far, and each model's share of it.
   double totalCost = 0;
   final Map<String, Map<String, num>> modelUsage = {};
