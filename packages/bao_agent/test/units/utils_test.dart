@@ -7,6 +7,7 @@ import 'package:bao_agent/src/config/memory.dart';
 import 'package:bao_agent/src/config/paths.dart';
 import 'package:bao_agent/src/config/settings.dart';
 import 'package:bao_agent/src/prompts/system_prompt.dart';
+import 'package:bao_agent/src/tools/agent_tool.dart';
 import 'package:bao_agent/src/tools/diff.dart';
 import 'package:bao_agent/src/tools/glob_pattern.dart';
 import 'package:bao_agent/src/util/cancel.dart';
@@ -690,6 +691,30 @@ void main() {
       ], maxChars: 10),
       '…${'x' * 10}',
     );
+  });
+
+  test('subagent reports are framed as evidence, not conclusions', () {
+    final core = coreInstructions(productName: 'BaoCode');
+    final tool = const AgentTool().description;
+    for (final text in [core, tool]) {
+      final lower = text.toLowerCase();
+      expect(lower, contains('evidence'));
+      expect(
+        lower.contains('verify') || lower.contains('check important claims'),
+        isTrue,
+      );
+      expect(
+        lower.contains('final answer') || lower.contains('final user answer'),
+        isTrue,
+      );
+    }
+    // The existing delegation wording is still there.
+    expect(core, contains("When a task fits an agent's description"));
+    expect(
+      core,
+      contains('hand the search to an agent (Agent, subagent_type Explore)'),
+    );
+    expect(tool, contains('Its report comes to you, not the user'));
   });
 
   test('attributionReminder explicitly forbids trailers when empty', () {
