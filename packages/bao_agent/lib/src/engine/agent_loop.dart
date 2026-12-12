@@ -195,6 +195,8 @@ class AgentLoop {
           await Compaction(session).autoCompactIfNeeded(store, cancel);
         } on Cancelled {
           return _interrupted(during: false);
+        } on ApiError catch (error) {
+          return _failed(_describe(error));
         }
       }
       _noteBudget();
@@ -214,6 +216,8 @@ class AgentLoop {
             }
           } on Cancelled {
             return _interrupted(during: false);
+          } on ApiError catch (error) {
+            return _failed(_describe(error));
           }
         }
         return _failed(_describe(error));

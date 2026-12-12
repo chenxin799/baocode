@@ -70,6 +70,10 @@ class Compaction {
   /// Sums up the conversation and goes on from the summary. Returns
   /// whether it did ([instructions] say what to keep; [tooLong], that the
   /// API refused the conversation as longer than the model takes).
+  ///
+  /// Nothing is written to the session until the summary is known to fit
+  /// the context left after compaction. [compact] trims what it carries in
+  /// stages before giving up with an [ApiError].
   Future<bool> compact(
     SessionStore store, {
     required String trigger,
@@ -105,6 +109,58 @@ class Compaction {
       session.emitSystem('status', {'status': null});
       return false;
     }
+    // The session starts over from the summary: its SessionStart hooks
+    // run again, what they add kept with it. Hook output is never trimmed.
+    var started = const <String>[];
+    if (session.hooks.has(HookEvent.sessionStart)) {
+      final hook = await session.hooks.run(
+        HookEvent.sessionStart,
+        {'source': 'compact', 'model': session.resolvedModel},
+        query: 'compact',
+        cancel: cancel,
+      );
+      started = [...hook.additionalContext, ...hook.outputs];
+    }
+    final startedBlock = started.isEmpty
+        ? ''
+        : '<system-reminder>\nA SessionStart hook adds: '
+              '${started.join('\n\n')}\n</system-reminder>';
+
+    final carried = _carriedOver(store);
+    final base = compactedSummary(summary, transcriptPath: store.file);
+    final limit = threshold;
+    String? fitted;
+    var fittedTokens = 0;
+    var lastTokens = 0;
+    for (var level = 0; level < 3 && fitted == null; level++) {
+      final candidate = [
+        if (level == 2) _trimmedSummary(base) else base,
+        ...switch (level) {
+          0 => carried.full,
+          1 => carried.trimmed,
+          _ => carried.minimal,
+        },
+        if (startedBlock.isNotEmpty) startedBlock,
+      ].join('\n\n');
+      final tokens = estimateTextTokens(candidate);
+      lastTokens = tokens;
+      if (tokens <= limit) {
+        fitted = candidate;
+        fittedTokens = tokens;
+      }
+    }
+    if (fitted == null) {
+      session.emitSystem('status', {'status': null});
+      throw ApiError(
+        'The compacted summary still exceeds the context window '
+        '($lastTokens > $limit tokens); the summary was not written.',
+        status: 400,
+      );
+    }
+    final text = fitted;
+
+    // Only now, with a summary that fits, touch the session: no boundary
+    // or summary line is left behind by a rejected compaction.
     final boundary = store.append({
       'type': 'system',
       'subtype': 'compact_boundary',
@@ -120,33 +176,13 @@ class Compaction {
         if (tooLong) 'contextWindow': session.contextWindow,
       },
     });
-    // The session starts over from the summary: its SessionStart hooks
-    // run again, what they add kept with it.
-    var started = const <String>[];
-    if (session.hooks.has(HookEvent.sessionStart)) {
-      final hook = await session.hooks.run(
-        HookEvent.sessionStart,
-        {'source': 'compact', 'model': session.resolvedModel},
-        query: 'compact',
-        cancel: cancel,
-      );
-      started = [...hook.additionalContext, ...hook.outputs];
-    }
-    final text = [
-      compactedSummary(summary, transcriptPath: store.file),
-      ..._carriedOver(),
-      if (started.isNotEmpty)
-        '<system-reminder>\nA SessionStart hook adds: '
-            '${started.join('\n\n')}\n</system-reminder>',
-    ].join('\n\n');
-    final after = estimateTokens(text);
     session.emit({
       'type': 'system',
       'subtype': 'compact_boundary',
       'compact_metadata': {
         'trigger': trigger,
         'pre_tokens': before,
-        'post_tokens': after,
+        'post_tokens': fittedTokens,
         if (tooLong) 'reason': 'prompt_too_long',
         if (tooLong) 'context_window': session.contextWindow,
       },
@@ -178,17 +214,128 @@ class Compaction {
     return true;
   }
 
-  /// What the model is to keep in view after the summary: the plan it was
-  /// writing.
-  List<String> _carriedOver() {
-    final out = <String>[];
+  /// The model's own summary, with the tail sections dropped when the
+  /// context is tight. The opening is kept: the task and what is known
+  /// are what the next request most needs.
+  String _trimmedSummary(String base) {
+    var text = base;
+    for (final heading in ['- Next:', '- Where it stopped:']) {
+      final at = text.indexOf(heading);
+      if (at < 0) continue;
+      text = text.substring(0, at).trimRight();
+    }
+    return text.isEmpty ? base : text;
+  }
+
+  /// What the model is to keep in view after the summary: what it was
+  /// doing, beyond what the summary itself can say. [full] is the
+  /// faithful set; [trimmed] and [minimal] are its shorter forms for the
+  /// later stages of the fits check.
+  ({List<String> full, List<String> trimmed, List<String> minimal})
+  _carriedOver(SessionStore store) {
+    final plan = <String>[];
     if (session.planSlug != null && session.planExists) {
-      out.add(
+      plan.add(
         '<system-reminder>\nThe plan of this session is in '
         '${session.planFilePath}.\n</system-reminder>',
       );
     }
-    return out;
+    final goal = <String>[];
+    if (session.goal != null && session.goal!.trim().isNotEmpty) {
+      goal.add(
+        '<system-reminder>\nThe active /goal is: '
+        '${session.goal}\n</system-reminder>',
+      );
+    }
+
+    // Only what followed the last boundary belongs to this segment.
+    var start = 0;
+    for (var i = store.chain.length - 1; i >= 0; i--) {
+      final entry = store.chain[i];
+      if (entry['type'] == 'system' && entry['subtype'] == 'compact_boundary') {
+        start = i + 1;
+        break;
+      }
+    }
+    final segment = store.chain.skip(start).toList();
+
+    final latest = <String>[];
+    for (final entry in segment.reversed) {
+      if (latest.length >= 2) break;
+      if (!SessionStore.isPrompt(entry)) continue;
+      final content = asMap(entry['message'])['content'];
+      final text = switch (content) {
+        final String s => s,
+        _ => [
+          for (final block in asList(content))
+            if (asMap(block)['type'] == 'text') '${asMap(block)['text']}',
+        ].join('\n'),
+      };
+      final trimmed = text.trim();
+      // The /compact that triggered this very compaction is not a
+      // request for the work that goes on from the summary.
+      if (trimmed.isEmpty ||
+          trimmed.startsWith('/compact') ||
+          trimmed.contains('<command-name>/compact')) {
+        continue;
+      }
+      latest.add(
+        trimmed.length > 500 ? '${trimmed.substring(0, 500)}…' : trimmed,
+      );
+    }
+    final words = latest.reversed.toList();
+    final wordsBlock = words.isEmpty
+        ? <String>[]
+        : [
+            '<system-reminder>\nThese are the user\'s exact words from '
+                'this segment (not a model summary):\n'
+                '${words.map((w) => '- $w').join('\n')}\n</system-reminder>',
+          ];
+
+    final latestFailures = <String>[];
+    for (final entry in segment.reversed) {
+      if (latestFailures.length >= 3) break;
+      if (entry['type'] != 'user') continue;
+      for (final block in asList(asMap(entry['message'])['content']).reversed) {
+        final b = asMap(block);
+        if (b['type'] != 'tool_result' || b['is_error'] != true) continue;
+        final raw = switch (b['content']) {
+          final String s => s,
+          _ => [
+            for (final part in asList(b['content']))
+              if (asMap(part)['type'] == 'text') '${asMap(part)['text']}',
+          ].join('\n'),
+        };
+        final text = raw.trim().replaceAll(RegExp(r'\s+'), ' ');
+        if (text.isEmpty) continue;
+        latestFailures.add(
+          text.length > 200 ? '${text.substring(0, 200)}…' : text,
+        );
+        if (latestFailures.length >= 3) break;
+      }
+    }
+    final failures = latestFailures.reversed.toList();
+    final failuresBlock = failures.isEmpty
+        ? <String>[]
+        : [
+            '<system-reminder>\nThese tool calls failed in this segment '
+                '(avoid repeating them):\n'
+                '${failures.map((f) => '- $f').join('\n')}\n</system-reminder>',
+          ];
+
+    return (
+      full: [...plan, ...goal, ...wordsBlock, ...failuresBlock],
+      // Keep the user's words, drop the failure excerpts, shorten the
+      // quotes so the next stage has room to work with.
+      trimmed: [
+        ...plan,
+        ...goal,
+        if (wordsBlock.isNotEmpty)
+          '<system-reminder>\nThe user said (exact words):\n'
+              '${words.map((w) => '- ${w.length > 120 ? '${w.substring(0, 120)}…' : w}').join('\n')}\n</system-reminder>',
+      ],
+      minimal: [...plan, ...goal],
+    );
   }
 
   /// The model's summary of [messages]: the oldest left out for as long
