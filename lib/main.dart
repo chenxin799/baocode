@@ -296,6 +296,12 @@ Future<void> main(List<String> arguments) async {
           store: PreferenceStore.file(
             p.join(DataDirectory.current.botsDir, 'bots.json'),
           ),
+          statusStore: PreferenceStore.file(
+            p.join(DataDirectory.current.botsDir, 'bot_statuses.json'),
+          ),
+          reportsStore: PreferenceStore.file(
+            p.join(DataDirectory.current.botsDir, 'session_reports.json'),
+          ),
           chinese:
               (locale.locale ?? AppLocale.systemLocale()).languageCode == 'zh',
         );

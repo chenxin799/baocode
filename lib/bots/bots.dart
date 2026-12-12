@@ -45,6 +45,8 @@ class Bots extends ChangeNotifier implements ClaudeSdkGate, SessionToolsBots {
     required this.workspace,
     BotFolders? folders,
     this.store,
+    this.statusStore,
+    this.reportsStore,
     DateTime Function()? clock,
     this.chinese = false,
     this.longRun = const Duration(minutes: 30),
@@ -63,6 +65,15 @@ class Bots extends ChangeNotifier implements ClaudeSdkGate, SessionToolsBots {
   /// Where what the app keeps of them besides their files is: the agents
   /// each is told of.
   final PreferenceStore? store;
+
+  /// Where how each agent stood at the last look is kept, so one that
+  /// finished while the app was shut down is still reported on the next run.
+  final PreferenceStore? statusStore;
+
+  /// Where the session tools' reports of the agents they handed work to are
+  /// kept, for the same reason.
+  final PreferenceStore? reportsStore;
+
   final DateTime Function() _clock;
 
   /// Whether the assistant made at first is named and told in Chinese.
@@ -128,6 +139,13 @@ class Bots extends ChangeNotifier implements ClaudeSdkGate, SessionToolsBots {
   /// How each agent stood when last looked at, to tell what changed.
   final Map<AgentThread, ThreadStatus> _statuses = {};
 
+  /// The same, kept by session id, so a run that begins after an agent
+  /// finished knows it had been running ([start], [_watch]).
+  final Map<String, String> _statusSnapshot = {};
+
+  /// The ids the snapshot was last written with: written only on change.
+  Map<String, String>? _savedStatusSnapshot;
+
   /// Since when each agent at work has run; and those told of already.
   final Map<AgentThread, DateTime> _runningSince = {};
   final Set<AgentThread> _toldRunning = {};
@@ -160,6 +178,17 @@ class Bots extends ChangeNotifier implements ClaudeSdkGate, SessionToolsBots {
         ];
       }
     }
+    if (statusStore != null) {
+      final savedStatuses = await statusStore!.read();
+      if (savedStatuses['statuses'] case final Map<String, Object?> saved) {
+        for (final MapEntry(:key, :value) in saved.entries) {
+          if (value is String &&
+              ThreadStatus.values.any((status) => status.name == value)) {
+            _statusSnapshot[key] = value;
+          }
+        }
+      }
+    }
     _me = _readMe();
     _bots = _readBots();
     if (!_bots.any((bot) => bot.assistant)) {
@@ -171,11 +200,23 @@ class Bots extends ChangeNotifier implements ClaudeSdkGate, SessionToolsBots {
     workspace.agentSetup = _setup;
     ClaudeSdkTools.gate = this;
     BotTools.register(this);
-    SessionTools.register(workspace, bots: this);
+    SessionTools.register(workspace, bots: this, store: reportsStore);
     // The conversations kept from the last run listed first: else each
     // bot, finding none yet, would start another and go on in that.
     if (workspace.loading) await workspace.loaded;
     if (_disposed) return;
+    // How the agents stood when the last run wrote them down: threads
+    // are known only now the workspace has listed them. The snapshot's
+    // keys are session ids; new ones may still go by `new-…` (migrated in
+    // [_watch] once their session id arrives).
+    for (final thread in workspace.threads) {
+      if (isBotThread(thread)) continue;
+      final key = SessionTools.idOf(thread);
+      final saved = _statusSnapshot[key];
+      if (saved != null) {
+        _statuses[thread] = ThreadStatus.values.byName(saved);
+      }
+    }
     // Each with its conversation, for the phones to open from the first.
     _bots.forEach(threadFor);
     groups.start();
@@ -1457,12 +1498,29 @@ class Bots extends ChangeNotifier implements ClaudeSdkGate, SessionToolsBots {
     _follow();
     final gone = {..._statuses.keys};
     final events = <BotEvent>[];
+    var snapshotChanged = false;
     for (final thread in workspace.threads) {
       if (thread.archived || isBotThread(thread)) continue;
       if (!workspace.listsInSidebar(thread)) continue;
       gone.remove(thread);
       final now = thread.status;
+      // The stable session id once there is one; until then the same
+      // transient id the other tools know it by.
+      String key = SessionTools.idOf(thread);
+      final id = thread.id;
+      if (key.startsWith('new-') && id != null) {
+        // Its session has started since the old key was written: keep
+        // what was kept of it under the id that survives a restart.
+        final moved = _statusSnapshot.remove(key);
+        if (moved != null) _statusSnapshot[id] = moved;
+        key = id;
+      }
       final was = _statuses[thread];
+      final kept = _statusSnapshot[key];
+      if (kept != now.name) {
+        _statusSnapshot[key] = now.name;
+        snapshotChanged = true;
+      }
       _statuses[thread] = now;
       if (now == ThreadStatus.running) {
         _runningSince[thread] ??= _clock();
@@ -1502,8 +1560,44 @@ class Bots extends ChangeNotifier implements ClaudeSdkGate, SessionToolsBots {
       _runningSince.remove(thread);
       _toldRunning.remove(thread);
     }
+    // Threads no longer listed: their part of the snapshot is gone too.
+    final live = {
+      for (final thread in workspace.threads)
+        if (!isBotThread(thread)) SessionTools.idOf(thread),
+    };
+    final stale = _statusSnapshot.keys
+        .where((key) => !live.contains(key))
+        .toList();
+    for (final key in stale) {
+      _statusSnapshot.remove(key);
+      snapshotChanged = true;
+    }
+    _saveStatuses(snapshotChanged);
     _tell(events);
     _checkRunning();
+  }
+
+  void _saveStatuses(bool changed) {
+    if (!changed || statusStore == null) return;
+    final copy = Map<String, String>.from(_statusSnapshot);
+    if (_savedStatusSnapshot != null &&
+        _mapsEqual(_savedStatusSnapshot!, copy)) {
+      return;
+    }
+    _savedStatusSnapshot = copy;
+    unawaited(
+      statusStore!.write({'statuses': copy}).catchError((Object error) {
+        debugPrint('Bot statuses not kept: $error');
+      }),
+    );
+  }
+
+  static bool _mapsEqual(Map<String, String> a, Map<String, String> b) {
+    if (a.length != b.length) return false;
+    for (final entry in a.entries) {
+      if (b[entry.key] != entry.value) return false;
+    }
+    return true;
   }
 
   BotEvent _event(AgentThread thread, BotEventKind kind, {String? detail}) =>
@@ -1814,6 +1908,16 @@ class Bots extends ChangeNotifier implements ClaudeSdkGate, SessionToolsBots {
     BotFiles.laterText(laters),
   );
 
+  /// [sentLaters] were taken out before a send that never went out: put
+  /// them back, keeping any other note written there while they were away.
+  void _putBackLaters(Bot bot, List<BotLater> sentLaters) {
+    if (sentLaters.isEmpty) return;
+    final kept = [...laters(bot), ...sentLaters];
+    kept.sort((a, b) => a.at.compareTo(b.at));
+    _writeLaters(bot, kept);
+    _schedule();
+  }
+
   /// [bot] no longer comes back to what its notes say [which] of (a part
   /// of one, any case): those it dropped.
   List<BotLater> cancelLaters(Bot bot, String which) {
@@ -1861,6 +1965,7 @@ class Bots extends ChangeNotifier implements ClaudeSdkGate, SessionToolsBots {
     for (final bot in _bots) {
       final pacer = _pacers[bot.id];
       List<BotEvent> events = const [];
+      List<BotLater> due = const [];
       try {
         final waiting = laters(bot);
         if (pacer == null && waiting.isEmpty) continue;
@@ -1871,11 +1976,19 @@ class Bots extends ChangeNotifier implements ClaudeSdkGate, SessionToolsBots {
           continue;
         }
         events = pacer?.take(now) ?? const <BotEvent>[];
-        final due = [
+        due = [
           for (final later in waiting)
             if (!later.at.isAfter(now)) later,
         ];
         if (events.isEmpty && due.isEmpty) continue;
+        // Taken out before sending: a crash between sending and writing
+        // the file must not send the same reminder twice. What was not
+        // sent is put back below, alongside any note written meanwhile.
+        final path = p.join(bot.folder, BotFiles.later);
+        final text = _readText(path);
+        if (due.isNotEmpty) {
+          _writeText(path, BotFiles.withoutLaters(text, due));
+        }
         final sent = thread.session.send(
           ComposerMessage(
             text: botEventMessage(
@@ -1884,7 +1997,8 @@ class Bots extends ChangeNotifier implements ClaudeSdkGate, SessionToolsBots {
           ),
         );
         if (sent == null) {
-          // Not taken: after again.
+          // Not taken: after again, with its later put back.
+          _putBackLaters(bot, due);
           if (pacer != null) {
             for (final event in events) {
               pacer.add(event);
@@ -1893,14 +2007,10 @@ class Bots extends ChangeNotifier implements ClaudeSdkGate, SessionToolsBots {
           busy = true;
           continue;
         }
-        if (due.isNotEmpty) {
-          // Sent, then taken out: what else it wrote there stays.
-          final path = p.join(bot.folder, BotFiles.later);
-          _writeText(path, BotFiles.withoutLaters(_readText(path), due));
-        }
       } catch (_) {
         // One bot's failure is its own: the rest are still told, and what
         // was due it is due still.
+        _putBackLaters(bot, due);
         if (pacer != null) {
           for (final event in events) {
             pacer.add(event);

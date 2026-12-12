@@ -2184,6 +2184,236 @@ void main() {
       expect(bots.atWork(bot)!.group, 'g1');
       session.stop();
     });
+
+    group('status snapshot across a restart', () {
+      Future<void> until(
+        bool Function() done, [
+        String label = 'condition',
+      ]) async {
+        for (var i = 0; i < 500 && !done(); i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 10));
+        }
+        expect(done(), isTrue, reason: label);
+      }
+
+      /// A bot told of every agent, with its own snapshot store: each Bots
+      /// made here stands for one run of the app.
+      Future<Bots> restarted(
+        MemoryPreferenceStore statusStore,
+        MemoryPreferenceStore store,
+      ) async {
+        final next = Bots(
+          workspace: workspace,
+          folders: folders,
+          store: store,
+          statusStore: statusStore,
+          clock: () => now,
+          computer: () async => 'Test computer',
+        );
+        await next.start();
+        final assistant = next.bots.single;
+        next.save(
+          id: assistant.id,
+          name: assistant.name,
+          identity: assistant.identity,
+          abilities: {...assistant.abilities, BotAbility.proactive},
+          by: assistant,
+        );
+        return next;
+      }
+
+      test('an agent running before the restart, done after it: reported '
+          'once, not again after a second restart', () async {
+        bots.dispose();
+        final statusStore = MemoryPreferenceStore();
+        final store = MemoryPreferenceStore();
+        bots = await restarted(statusStore, store);
+        final thread = workspace.startAgent(workspace.projectAt(app));
+        bots.watch(bots.bots.single, thread);
+        thread.session.send(const ComposerMessage(text: 'build it'));
+        await until(() => thread.session.isStreaming);
+        workspace.notifyListeners();
+        await pumpEventQueue();
+        expect(statusStore.preferences['statuses'], {thread.id: 'running'});
+
+        // The run ends while the app is shut down: no _watch in between to
+        // swallow the change into idle.
+        bots.dispose();
+        thread.session.stop();
+        await until(() => !thread.session.isStreaming);
+        workspace.notifyListeners();
+
+        bots = await restarted(statusStore, store);
+        now = now.add(const Duration(minutes: 2));
+        bots.deliver();
+        final bot = bots.bots.single;
+        expect(notes(bot), hasLength(1));
+        expect(notes(bot).single, contains('done: "${thread.title}"'));
+        await pumpEventQueue();
+        expect(statusStore.preferences['statuses'], {thread.id: 'unread'});
+
+        // The snapshot now says unread: a second restart tells nothing again.
+        final before = notes(bots.bots.single).length;
+        bots.dispose();
+        bots = await restarted(statusStore, store);
+        now = now.add(const Duration(minutes: 2));
+        bots.deliver();
+        expect(notes(bots.bots.single), hasLength(before));
+      });
+
+      test('an agent running before the restart, failed after it: reported '
+          'once with its error, not again after a second restart', () async {
+        bots.dispose();
+        final statusStore = MemoryPreferenceStore();
+        final botStore = MemoryPreferenceStore();
+        final cli = FakeCli();
+        late KernelDescriptor failing;
+        failing = KernelDescriptor(
+          id: 'claude-code',
+          label: 'Claude Code',
+          icon: Icons.auto_awesome_rounded,
+          description: '',
+          create: (context) =>
+              ClaudeCodeKernel(failing, context, start: (_) async => cli),
+        );
+        final failingWorkspace = Workspace(
+          kernels: [failing],
+          projects: [Project('app', app)],
+        );
+        addTearDown(failingWorkspace.dispose);
+        final thread = failingWorkspace.startAgent(
+          failingWorkspace.projectAt(app),
+        );
+        bots = Bots(
+          workspace: failingWorkspace,
+          folders: folders,
+          store: botStore,
+          statusStore: statusStore,
+          clock: () => now,
+          computer: () async => 'Test computer',
+        );
+        await bots.start();
+        final assistant = bots.bots.single;
+        bots.save(
+          id: assistant.id,
+          name: assistant.name,
+          identity: assistant.identity,
+          abilities: {...assistant.abilities, BotAbility.proactive},
+          by: assistant,
+        );
+        bots.watch(assistant, thread);
+        thread.session.send(const ComposerMessage(text: 'build it'));
+        await until(
+          () => cli.written.any((m) => m['type'] == 'user'),
+          'turn was sent to the CLI',
+        );
+        cli.push({
+          'type': 'system',
+          'subtype': 'init',
+          'session_id': 'failed-session',
+        });
+        await until(() => thread.id != null, 'the turn gave the session an id');
+        failingWorkspace.notifyListeners();
+        await pumpEventQueue();
+        expect(statusStore.preferences['statuses'], {thread.id: 'running'});
+
+        // It failed after the last look, while the app was shut down: no
+        // _watch between the error and the restart to swallow the change.
+        bots.dispose();
+        cli.push({
+          'type': 'result',
+          'subtype': 'error_during_execution',
+          'is_error': true,
+          'result': 'Tail failure',
+          'session_id': 'failed-session',
+        });
+        await pumpEventQueue();
+
+        bots = Bots(
+          workspace: failingWorkspace,
+          folders: folders,
+          store: botStore,
+          statusStore: statusStore,
+          clock: () => now,
+          computer: () async => 'Test computer',
+        );
+        await bots.start();
+        now = now.add(const Duration(minutes: 2));
+        bots.deliver();
+        expect(notes(bots.bots.single), hasLength(1));
+        expect(notes(bots.bots.single).single, contains('failed:'));
+        expect(notes(bots.bots.single).single, contains('Tail failure'));
+        final before = notes(bots.bots.single).length;
+        bots.dispose();
+        bots = Bots(
+          workspace: failingWorkspace,
+          folders: folders,
+          store: botStore,
+          statusStore: statusStore,
+          clock: () => now,
+          computer: () async => 'Test computer',
+        );
+        await bots.start();
+        now = now.add(const Duration(minutes: 2));
+        bots.deliver();
+        expect(notes(bots.bots.single), hasLength(before));
+      });
+    });
+
+    group('LATER.md before the send', () {
+      Future<void> until(bool Function() done) async {
+        for (var i = 0; i < 500 && !done(); i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 10));
+        }
+        expect(done(), isTrue);
+      }
+
+      test('a due reminder is taken out of LATER.md before the message is '
+          'sent; one the send cannot take is kept', () async {
+        bots.dispose();
+        final recording = _RecordingFolders();
+        bots = Bots(
+          workspace: workspace,
+          folders: recording,
+          store: MemoryPreferenceStore(),
+          clock: () => now,
+          computer: () async => 'Test computer',
+        );
+        await bots.start();
+        final bot = bots.save(name: 'Mia', identity: '', abilities: {});
+        final laterPath = p.join(bot.folder, BotFiles.later);
+        bots.later(bot, const Duration(minutes: 1), 'Remind of tea');
+        final thread = bots.threadFor(bot);
+        var sentAt = -1;
+        thread.session.addListener(() {
+          if (sentAt < 0 && thread.session.itemCount > 0) {
+            sentAt = recording.operations.length;
+            recording.operations.add('sent');
+          }
+        });
+        recording.operations.clear();
+
+        now = now.add(const Duration(minutes: 2));
+        bots.deliver();
+        // The file was written before the bot's conversation saw the note.
+        expect(recording.operations.indexOf(laterPath), lessThan(sentAt));
+        expect(bots.laters(bot), isEmpty);
+        expect(recording.files, isNot(contains(laterPath)));
+
+        // A turn the session cannot take (it is answering) leaves the due
+        // note where it is, for the next round.
+        bots.later(bot, const Duration(minutes: 1), 'Remind again');
+        thread.session.send(const ComposerMessage(text: 'still working'));
+        await until(() => thread.session.isStreaming);
+        now = now.add(const Duration(minutes: 2));
+        bots.deliver();
+        expect(bots.laters(bot).single.note, 'Remind again');
+        expect(
+          utf8.decode(recording.files[laterPath]!),
+          contains('Remind again'),
+        );
+      });
+    });
   });
 
   group('WATCH.md', () {
@@ -2280,6 +2510,24 @@ a note
 
 Duration seconds(int n) => Duration(seconds: n);
 Duration minutes(int n) => Duration(minutes: n);
+
+/// Keeps a memory folder's files, and the order its LATER.md was written
+/// in, so a test can tell whether the file was cleared before a send.
+class _RecordingFolders extends MemoryBotFolders {
+  final List<String> operations = [];
+
+  @override
+  void writeFile(String path, Uint8List bytes) {
+    operations.add(path);
+    super.writeFile(path, bytes);
+  }
+
+  @override
+  void deleteFile(String path) {
+    operations.add(path);
+    super.deleteFile(path);
+  }
+}
 
 class _FailingBotStore implements PreferenceStore {
   int writes = 0;
