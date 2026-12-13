@@ -44,6 +44,9 @@ void main() {
     launches.clear();
     on = true;
     SessionToolsSetting.current = () => on;
+    SessionToolsSetting.maxConcurrent = () =>
+        SessionToolsSetting.defaultMaxConcurrent;
+    SessionToolsSetting.nestedCurrent = () => false;
     // As Git spells it (macOS's temp folder is a link).
     app = Directory.systemTemp
         .createTempSync('session-tools')
@@ -55,6 +58,9 @@ void main() {
   tearDown(() {
     SessionTools.unregister();
     SessionToolsSetting.current = () => false;
+    SessionToolsSetting.maxConcurrent = () =>
+        SessionToolsSetting.defaultMaxConcurrent;
+    SessionToolsSetting.nestedCurrent = () => false;
     workspace.dispose();
     Directory(app).deleteSync(recursive: true);
   });
@@ -233,36 +239,38 @@ void main() {
     await settle(tests);
   });
 
-  test('session_send dedup tells callers with no session apart by folder',
-      () async {
-    final tests = workspace.startAgent(workspace.projectAt(app));
-    workspace.rename(tests, 'Tests');
-    tests.session.send(const ComposerMessage(text: 'run the tests'));
-    await settle(tests);
-    final testsId = SessionTools.idOf(tests);
-    Future<String> sendFrom(String cwd) async {
-      final answer = await ClaudeSdkTools.handle({
-        'jsonrpc': '2.0',
-        'id': 2,
-        'method': 'tools/call',
-        'params': {
-          'name': 'session_send',
-          'arguments': {'session': testsId, 'text': 'and lint'},
-        },
-      }, ClaudeSdkCall(cwd: cwd));
-      final result = answer['result'] as Map;
-      return ((result['content'] as List).single as Map)['text'] as String;
-    }
+  test(
+    'session_send dedup tells callers with no session apart by folder',
+    () async {
+      final tests = workspace.startAgent(workspace.projectAt(app));
+      workspace.rename(tests, 'Tests');
+      tests.session.send(const ComposerMessage(text: 'run the tests'));
+      await settle(tests);
+      final testsId = SessionTools.idOf(tests);
+      Future<String> sendFrom(String cwd) async {
+        final answer = await ClaudeSdkTools.handle({
+          'jsonrpc': '2.0',
+          'id': 2,
+          'method': 'tools/call',
+          'params': {
+            'name': 'session_send',
+            'arguments': {'session': testsId, 'text': 'and lint'},
+          },
+        }, ClaudeSdkCall(cwd: cwd));
+        final result = answer['result'] as Map;
+        return ((result['content'] as List).single as Map)['text'] as String;
+      }
 
-    // No session of their own: each folder its own caller, each delivered.
-    expect(await sendFrom(app), startsWith('Sent: it is on it'));
-    await settle(tests);
-    expect(
-      await sendFrom(p.join(app, 'elsewhere')),
-      startsWith('Sent: it is on it'),
-    );
-    await settle(tests);
-  });
+      // No session of their own: each folder its own caller, each delivered.
+      expect(await sendFrom(app), startsWith('Sent: it is on it'));
+      await settle(tests);
+      expect(
+        await sendFrom(p.join(app, 'elsewhere')),
+        startsWith('Sent: it is on it'),
+      );
+      await settle(tests);
+    },
+  );
 
   test('withinRoot goes by directory, not letters', () {
     expect(SessionTools.withinRoot('/work/app', '/work/app'), isTrue);
@@ -406,46 +414,62 @@ void main() {
     expect(fromAgents(boss).single.$2, isNot(contains('Machine precheck')));
   });
 
-  test('cross-session handoff descriptions carry the evidence/verify clause',
-      () async {
-    final tools = await ClaudeSdkTools.handle({
-      'jsonrpc': '2.0',
-      'id': 1,
-      'method': 'tools/list',
-    }, ClaudeSdkCall(cwd: app));
-    final listed = ((tools['result'] as Map)['tools'] as List).cast<Map>();
-    String descriptionOf(String name) => listed
-        .firstWhere((tool) => tool['name'] == name)['description'] as String;
+  test(
+    'cross-session handoff descriptions carry the evidence/verify clause',
+    () async {
+      final tools = await ClaudeSdkTools.handle({
+        'jsonrpc': '2.0',
+        'id': 1,
+        'method': 'tools/list',
+      }, ClaudeSdkCall(cwd: app));
+      final listed = ((tools['result'] as Map)['tools'] as List).cast<Map>();
+      String descriptionOf(String name) =>
+          listed.firstWhere((tool) => tool['name'] == name)['description']
+              as String;
 
-    final newDescription = descriptionOf('session_new');
-    final sendDescription = descriptionOf('session_send');
+      final newDescription = descriptionOf('session_new');
+      final sendDescription = descriptionOf('session_send');
 
-    // Loose: a wording tweak must not break these, only dropping the idea.
-    for (final description in [newDescription, sendDescription]) {
-      final lower = description.toLowerCase();
-      expect(lower, contains('evidence'),
-          reason: 'handoff report must be framed as evidence');
-      expect(lower.contains('verify') || lower.contains('check'),
+      // Loose: a wording tweak must not break these, only dropping the idea.
+      for (final description in [newDescription, sendDescription]) {
+        final lower = description.toLowerCase();
+        expect(
+          lower,
+          contains('evidence'),
+          reason: 'handoff report must be framed as evidence',
+        );
+        expect(
+          lower.contains('verify') || lower.contains('check'),
           isTrue,
-          reason: 'handoff report must tell the caller to verify claims');
-    }
-    // Existing descriptions not regressed.
-    expect(newDescription, contains('Only for work the user has you hand out.'));
-    expect(sendDescription, contains('Only what the user has you hand on.'));
-  });
+          reason: 'handoff report must tell the caller to verify claims',
+        );
+      }
+      // Existing descriptions not regressed.
+      expect(
+        newDescription,
+        contains('Only for work the user has you hand out.'),
+      );
+      expect(sendDescription, contains('Only what the user has you hand on.'));
+    },
+  );
 
-  test('session_new refuses an incomplete check and names what is missing',
-      () async {
-    final boss = await lead();
-    final answer = await call('session_new', {
-      'text': 'look at the tests (quick)',
-      'done_when': [
-        {'text': 'has a file', 'check': {'kind': 'contains', 'file': 'x'}},
-      ],
-    }, from: boss.id);
-    expect(answer, contains('needs a non-empty "all" list'));
-    expect(answer, isNot(startsWith('Started: ')));
-  });
+  test(
+    'session_new refuses an incomplete check and names what is missing',
+    () async {
+      final boss = await lead();
+      final answer = await call('session_new', {
+        'text': 'look at the tests (quick)',
+        'done_when': [
+          {
+            'text': 'has a file',
+            'check': {'kind': 'contains', 'file': 'x'},
+          },
+        ],
+      }, from: boss.id);
+      expect(answer, contains('needs a non-empty "all" list'));
+      expect(answer, isNot(startsWith('Started: ')));
+    },
+  );
 
   test('session_new appends a machine precheck to a child report', () async {
     File(p.join(app, 'deliverable.txt')).writeAsStringSync('hello world');
@@ -510,7 +534,11 @@ void main() {
       'done_when': [
         {
           'text': 'done is there',
-          'check': {'kind': 'contains', 'file': 'done.txt', 'all': ['hello']},
+          'check': {
+            'kind': 'contains',
+            'file': 'done.txt',
+            'all': ['hello'],
+          },
         },
         {
           'text': 'other is there',
@@ -545,10 +573,9 @@ void main() {
       ['/w/a.dart', '/w/b.dart'],
     );
     // Changes alone, as an edit made by a subagent leaves them.
-    expect(
-      SessionTools.editedPaths(const [], ['/w/c.dart']).toList(),
-      ['/w/c.dart'],
-    );
+    expect(SessionTools.editedPaths(const [], ['/w/c.dart']).toList(), [
+      '/w/c.dart',
+    ]);
     expect(SessionTools.editedPaths(const [], const []), isEmpty);
   });
 
@@ -765,59 +792,203 @@ void main() {
     );
   });
 
-  test(
-    'session_new nests child under caller (same or cross-project, one level '
-    'deep) and persists once its id arrives',
-    () async {
-      final otherRoot = Directory.systemTemp
-          .createTempSync('session-tools-other')
-          .resolveSymbolicLinksSync();
-      addTearDown(() => Directory(otherRoot).deleteSync(recursive: true));
-      final otherDir = p.join(otherRoot, 'other');
-      Directory(otherDir).createSync();
-      await workspace.openFolder(otherDir);
-      final other = workspace.projectAt(otherDir);
+  test('session_new nests child under caller (same or cross-project, one level '
+      'deep) and persists once its id arrives', () async {
+    final otherRoot = Directory.systemTemp
+        .createTempSync('session-tools-other')
+        .resolveSymbolicLinksSync();
+    addTearDown(() => Directory(otherRoot).deleteSync(recursive: true));
+    final otherDir = p.join(otherRoot, 'other');
+    Directory(otherDir).createSync();
+    await workspace.openFolder(otherDir);
+    final other = workspace.projectAt(otherDir);
 
-      final boss = await lead();
-      final childAnswer = await call('session_new', {
-        'text': 'child task (quick)',
-        'title': 'Child',
-      }, from: boss.id);
-      final child = started(childAnswer);
-      // Nested immediately, even before its session id is assigned.
-      expect(workspace.parentOf(child), same(boss));
-      expect(workspace.asidesOf(boss), contains(same(child)));
-      expect(workspace.asidesAt(boss), isEmpty);
+    final boss = await lead();
+    final childAnswer = await call('session_new', {
+      'text': 'child task (quick)',
+      'title': 'Child',
+    }, from: boss.id);
+    final child = started(childAnswer);
+    // Nested immediately, even before its session id is assigned.
+    expect(workspace.parentOf(child), same(boss));
+    expect(workspace.asidesOf(boss), contains(same(child)));
+    expect(workspace.asidesAt(boss), isEmpty);
 
-      await until(() => child.id != null);
-      expect(workspace.parentOf(child), same(boss));
-      expect(workspace.asidesByParent[boss], contains(same(child)));
+    await until(() => child.id != null);
+    expect(workspace.parentOf(child), same(boss));
+    expect(workspace.asidesByParent[boss], contains(same(child)));
 
-      // Cross-project child also nests under the same parent.
-      final crossAnswer = await call('session_new', {
-        'text': 'cross project task (quick)',
-        'project': 'other',
-        'title': 'Cross',
-      }, from: boss.id);
-      final cross = started(crossAnswer);
-      expect(cross.project, other);
-      expect(workspace.parentOf(cross), same(boss));
+    // Cross-project child also nests under the same parent.
+    final crossAnswer = await call('session_new', {
+      'text': 'cross project task (quick)',
+      'project': 'other',
+      'title': 'Cross',
+    }, from: boss.id);
+    final cross = started(crossAnswer);
+    expect(cross.project, other);
+    expect(workspace.parentOf(cross), same(boss));
 
-      // Child started by a child stays one level deep under the root parent.
-      final grandAnswer = await call('session_new', {
+    // A sub-conversation hands no work onward by default: nested
+    // delegation is refused, with nothing made.
+    expect(
+      await call('session_new', {
         'text': 'grandchild task (quick)',
         'title': 'Grand',
-      }, from: child.id);
-      final grand = started(grandAnswer);
-      expect(workspace.parentOf(grand), same(boss));
-      expect(workspace.asidesOf(boss), [same(child), same(cross), same(grand)]);
+      }, from: child.id),
+      contains('nested delegation is off'),
+    );
+    expect(workspace.asidesOf(boss), [same(child), same(cross)]);
 
-      // Detaching promotes it back to a top-level conversation.
-      workspace.detach(cross);
-      expect(workspace.parentOf(cross), isNull);
-      expect(workspace.asidesOf(boss), [same(child), same(grand)]);
-    },
-  );
+    // With the switch on (a bot's multi-level delegation), a child
+    // started by a child stays one level deep under the root parent.
+    SessionToolsSetting.nestedCurrent = () => true;
+    final grandAnswer = await call('session_new', {
+      'text': 'grandchild task (quick)',
+      'title': 'Grand',
+    }, from: child.id);
+    final grand = started(grandAnswer);
+    expect(workspace.parentOf(grand), same(boss));
+    expect(workspace.asidesOf(boss), [same(child), same(cross), same(grand)]);
+
+    // Detaching promotes it back to a top-level conversation.
+    workspace.detach(cross);
+    expect(workspace.parentOf(cross), isNull);
+    expect(workspace.asidesOf(boss), [same(child), same(grand)]);
+  });
+
+  test('the handed-work limit and the nested switch parse as their keys '
+      'say', () {
+    expect(
+      SessionToolsSetting.limitOf(null),
+      SessionToolsSetting.defaultMaxConcurrent,
+    );
+    expect(SessionToolsSetting.limitOf(0), 4);
+    expect(SessionToolsSetting.limitOf(-3), 4);
+    expect(SessionToolsSetting.limitOf(2), 2);
+    expect(SessionToolsSetting.limitOf('3'), 3);
+    expect(SessionToolsSetting.limitOf('many'), 4);
+    expect(SessionToolsSetting.nestedOf(true), isTrue);
+    expect(SessionToolsSetting.nestedOf(null), isFalse);
+    expect(SessionToolsSetting.nestedOf('true'), isFalse);
+  });
+
+  test('past the limit session_new is refused with the count, makes '
+      'nothing, and works again once one finishes', () async {
+    SessionToolsSetting.maxConcurrent = () => 1;
+    final boss = await lead();
+    final first = started(
+      await call('session_new', {
+        'text': 'a long task',
+        'title': 'First',
+      }, from: boss.id),
+    );
+    await until(() => first.session.isStreaming, reason: 'first at work');
+    // Its launch lands after the turn starts: both launches are in
+    // before what a refusal would add is counted.
+    await until(() => launches.length >= 2, reason: 'first launched');
+    final launchesBefore = launches.length;
+    final threadsBefore = workspace.threads.length;
+
+    final refused = await call('session_new', {
+      'text': 'a second task',
+      'title': 'Second',
+    }, from: boss.id);
+    expect(refused, contains('active 1/1'));
+    expect(launches, hasLength(launchesBefore));
+    expect(workspace.threads, hasLength(threadsBefore));
+
+    await settle(first);
+    final second = started(
+      await call('session_new', {
+        'text': 'second task (quick)',
+        'title': 'Second',
+      }, from: boss.id),
+    );
+    // Normal single-level dispatch is unaffected, and still nests it.
+    expect(workspace.parentOf(second), same(boss));
+    await settle(second);
+  });
+
+  test('past the limit resuming by session_send is refused with the '
+      'count; one already counted queues behind its turn', () async {
+    SessionToolsSetting.maxConcurrent = () => 1;
+    final boss = await lead();
+    final first = started(
+      await call('session_new', {
+        'text': 'a long task',
+        'title': 'First',
+      }, from: boss.id),
+    );
+    await until(() => first.session.isStreaming, reason: 'first at work');
+    final other = workspace.startAgent(workspace.projectAt(app));
+    workspace.rename(other, 'Other');
+    other.session.send(const ComposerMessage(text: 'other task'));
+    await settle(other);
+
+    // Already counted among the boss's: queued behind its turn (a quick
+    // one, so stopping the long turn lets it finish rather than run on).
+    expect(
+      await call('session_send', {
+        'session': SessionTools.idOf(first),
+        'text': 'more on the first (quick)',
+      }, from: boss.id),
+      startsWith('Queued'),
+    );
+    // Resuming the idle one takes a place: refused with the count.
+    expect(
+      await call('session_send', {
+        'session': SessionTools.idOf(other),
+        'text': 'resume the other',
+      }, from: boss.id),
+      allOf(startsWith('Not delivered'), contains('active 1/1')),
+    );
+
+    await settle(first);
+    await until(
+      () => !first.session.isStreaming && first.session.queued.isEmpty,
+      reason: 'first wholly done',
+    );
+    expect(
+      await call('session_send', {
+        'session': SessionTools.idOf(other),
+        'text': 'resume the other now',
+      }, from: boss.id),
+      startsWith('Sent: it is on it'),
+    );
+    await settle(other);
+  });
+
+  test('a sub-conversation\'s session_send is refused as nested, while '
+      'reading the others still works', () async {
+    final boss = await lead();
+    final child = started(
+      await call('session_new', {
+        'text': 'child task (quick)',
+        'title': 'Child',
+      }, from: boss.id),
+    );
+    await until(() => child.id != null, reason: 'child session id');
+    await until(() => !child.session.isStreaming, reason: 'child done');
+    final other = workspace.startAgent(workspace.projectAt(app));
+    workspace.rename(other, 'Other');
+    other.session.send(const ComposerMessage(text: 'other task'));
+    await settle(other);
+
+    expect(
+      await call('session_send', {
+        'session': SessionTools.idOf(other),
+        'text': 'from the child',
+      }, from: child.id),
+      allOf(startsWith('Not delivered'), contains('nested delegation is off')),
+    );
+    final otherTexts = [
+      for (var i = 0; i < other.session.itemCount; i++)
+        if (other.session.itemAt(i) case UserMessageItem(:final text)) text,
+    ];
+    expect(otherTexts, isNot(contains('from the child')));
+
+    expect(await call('session_list', {}, from: child.id), contains('Other'));
+  });
 
   test('reports kept across a restart: a child done while the app was '
       'shut down is reported once; a report held while the caller is busy '
@@ -937,8 +1108,12 @@ void main() {
     );
 
     final store = MemoryPreferenceStore({
-      'mine': {'session-1': ['session-2']},
-      'told': {'session-2': ['session-1']},
+      'mine': {
+        'session-1': ['session-2'],
+      },
+      'told': {
+        'session-2': ['session-1'],
+      },
       'was': {'session-2': 'running'},
       'undelivered': [],
     });

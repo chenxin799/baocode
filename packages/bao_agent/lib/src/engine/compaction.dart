@@ -10,6 +10,7 @@ import '../util/json.dart';
 import 'agent_loop.dart';
 import 'session.dart';
 import 'session_store.dart';
+import 'tasks.dart';
 import 'token_budget.dart';
 import 'transcript.dart';
 
@@ -172,6 +173,7 @@ class Compaction {
     final base = compactedSummary(summary, transcriptPath: store.file);
     final limit = threshold;
     String? fitted;
+    var fittedLevel = 0;
     var fittedTokens = 0;
     var lastTokens = 0;
     for (var level = 0; level < 3 && fitted == null; level++) {
@@ -184,10 +186,12 @@ class Compaction {
         },
         if (startedBlock.isNotEmpty) startedBlock,
       ].join('\n\n');
-      final tokens = await countText(candidate) ?? estimateTextTokens(candidate);
+      final tokens =
+          await countText(candidate) ?? estimateTextTokens(candidate);
       lastTokens = tokens;
       if (tokens <= limit) {
         fitted = candidate;
+        fittedLevel = level;
         fittedTokens = tokens;
       }
     }
@@ -244,6 +248,16 @@ class Compaction {
       'isSynthetic': true,
       'isCompactSummary': true,
     });
+    // Background tasks the fitted set actually carried are read now, so
+    // the next compaction does not remind again; ones a tighter stage
+    // dropped (or a compaction that never fit) stay unread for it.
+    for (final task in switch (fittedLevel) {
+      0 => carried.fullTasks,
+      1 => carried.trimmedTasks,
+      _ => const <BackgroundTask>[],
+    }) {
+      task.read = true;
+    }
     // What the next request reports is the context now.
     session.lastUsage = null;
     // The files read are no longer in it: read again, they are given.
@@ -272,8 +286,16 @@ class Compaction {
   /// What the model is to keep in view after the summary: what it was
   /// doing, beyond what the summary itself can say. [full] is the
   /// faithful set; [trimmed] and [minimal] are its shorter forms for the
-  /// later stages of the fits check.
-  ({List<String> full, List<String> trimmed, List<String> minimal})
+  /// later stages of the fits check. [fullTasks]/[trimmedTasks] are the
+  /// background tasks each set carries, for [compact] to mark read once
+  /// that set is the one written.
+  ({
+    List<String> full,
+    List<String> trimmed,
+    List<String> minimal,
+    List<BackgroundTask> fullTasks,
+    List<BackgroundTask> trimmedTasks,
+  })
   _carriedOver(SessionStore store) {
     final plan = <String>[];
     if (session.planSlug != null && session.planExists) {
@@ -365,8 +387,52 @@ class Compaction {
                 '${failures.map((f) => '- $f').join('\n')}\n</system-reminder>',
           ];
 
+    // Finished background tasks, read from the task table rather than
+    // the history being summarized away: what ended beside the
+    // conversation and no earlier compaction has carried over yet.
+    // Three at a time, oldest first, each line within the same limits
+    // as the failures above; the rest stay unread for the next round.
+    // Nothing here when no task is waiting, so an empty table adds no
+    // noise.
+    final unread = session.tasks.unreadDone.take(3).toList();
+    String taskLine(BackgroundTask task, int maxChars) {
+      String collapsed(String? text) =>
+          (text ?? '').trim().replaceAll(RegExp(r'\s+'), ' ');
+      final detail = task.isShell
+          ? 'output: ${task.outputFile}'
+          : collapsed(
+              task.status == TaskStatus.failed ? task.error : task.result,
+            );
+      final line = [
+        '${task.isShell ? 'Background command' : 'Background agent'} '
+            '${task.id} (${task.status.name}'
+            '${task.exitCode != null ? ', exit ${task.exitCode}' : ''}): '
+            '${task.description}',
+        if (detail.isNotEmpty) detail,
+      ].join(' — ');
+      final oneLine = collapsed(line);
+      return oneLine.length > maxChars
+          ? '${oneLine.substring(0, maxChars)}…'
+          : oneLine;
+    }
+
+    List<String> tasksBlock(int maxChars) => unread.isEmpty
+        ? const []
+        : [
+            '<system-reminder>\nThese background tasks have finished '
+                'but were not carried over by an earlier compaction:\n'
+                '${unread.map((t) => '- ${taskLine(t, maxChars)}').join('\n')}'
+                '\n</system-reminder>',
+          ];
+
     return (
-      full: [...plan, ...goal, ...wordsBlock, ...failuresBlock],
+      full: [
+        ...plan,
+        ...goal,
+        ...wordsBlock,
+        ...failuresBlock,
+        ...tasksBlock(200),
+      ],
       // Keep the user's words, drop the failure excerpts, shorten the
       // quotes so the next stage has room to work with.
       trimmed: [
@@ -375,8 +441,11 @@ class Compaction {
         if (wordsBlock.isNotEmpty)
           '<system-reminder>\nThe user said (exact words):\n'
               '${words.map((w) => '- ${w.length > 120 ? '${w.substring(0, 120)}…' : w}').join('\n')}\n</system-reminder>',
+        ...tasksBlock(120),
       ],
       minimal: [...plan, ...goal],
+      fullTasks: unread,
+      trimmedTasks: unread,
     );
   }
 
