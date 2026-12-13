@@ -253,7 +253,9 @@ Iterable<Map<String, Object?>> replyEvents(
       'stop_reason': reply.stopReason ?? 'end_turn',
       'stop_details': ?reply.stopDetails,
     },
-    'usage': {'output_tokens': 20},
+    // What the reply says it counted, else some: a reply given zero tokens
+    // counts none, like a relay that lost the answer.
+    'usage': {'output_tokens': reply.usage?['output_tokens'] ?? 20},
   };
   yield {'type': 'message_stop'};
 }
