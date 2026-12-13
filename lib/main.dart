@@ -20,7 +20,7 @@ import 'base/smooth_scroll.dart' show BaoScrollBehavior;
 import 'bash_exe/bao_bash.dart';
 import 'bots/bots.dart';
 import 'browser/browser_bridge.dart';
-import 'browser/browser_tools.dart' show BrowserHistory;
+import 'browser/browser_tools.dart' show BrowserHistory, BrowserTools;
 import 'chat/composer/composer_files.dart' show ComposerFile, pastedAsPicture;
 import 'chat/chat_width.dart';
 import 'chat/reply_scroll.dart';
@@ -60,6 +60,7 @@ import 'icons/emoji_sheet.dart';
 import 'icons/icon_library.dart';
 import 'icons/icon_storage.dart';
 import 'icons/site_icons.dart';
+import 'images/image_tools.dart' show ImageTools;
 import 'kernel/claude_code/claude_code_kernel.dart';
 import 'kernel/claude_code/claude_core_setting.dart';
 import 'kernel/claude_code/claude_onboarding.dart';
@@ -102,6 +103,8 @@ import 'platform/error_log.dart';
 import 'platform/event_log.dart';
 import 'platform/open_requests.dart';
 import 'platform/shell_command.dart';
+import 'remote/local_tools.dart' show LocalTools;
+import 'remote/port_forwards.dart' show PortForwards;
 import 'remote/project_host.dart';
 import 'remote/remote_claude.dart';
 import 'remote/remote_location.dart';
@@ -150,6 +153,7 @@ import 'update/version.dart';
 import 'usage/usage_ledger.dart';
 import 'usage/usage_prices.dart';
 import 'usage/usage_storage.dart';
+import 'usage/usage_tools.dart' show UsageTools;
 import 'window/app_windows.dart';
 import 'window/code_args.dart';
 import 'window/window_host.dart';
@@ -222,14 +226,16 @@ Future<void> main(List<String> arguments) async {
       (key) => files.settings[key],
     ).timeout(const Duration(seconds: 1), onTimeout: () {});
     followSettingsFiles(files);
-    await LinuxCodeFonts.start();
+    // Not headless: no code is drawn there, and the fonts it resolves
+    // would only be fetched unseen.
+    if (!AppPlatform.isHeadless) await LinuxCodeFonts.start();
     // The channel build's first start: set up before anything else shows.
     await _beginChannelSetup(files);
     _openChannelGate(files);
   }
   // Emoji as pictures: fetched into the cache the first run, in the
-  // background, through the proxy.
-  EmojiSheet.start(EmojiSheetStore.cache());
+  // background, through the proxy. Not headless: nothing draws them.
+  if (!AppPlatform.isHeadless) EmojiSheet.start(EmojiSheetStore.cache());
   await prepareClaudeOnboarding();
   final locale = AppLocale(storage: files?.argv);
   // The agents to go on once the usage limit resets, kept beside
@@ -425,12 +431,14 @@ Future<void> main(List<String> arguments) async {
     workspace.layout = MainWindow.parse(files.settings[MainWindow.settingKey])
         .layoutAtLaunch(workspace.layout);
   }
-  WindowControls.trackActiveView();
+  // The active view, held keys and the editor's clipboard serve the
+  // windows and menus only: none is there headless to press or copy.
+  if (!AppPlatform.isHeadless) WindowControls.trackActiveView();
   // The modifiers held as the system has them, not one the app missed
   // going up.
-  if (WindowControls.isDesktop) HeldKeys.start();
+  if (WindowControls.isDesktop && !AppPlatform.isHeadless) HeldKeys.start();
   // What an editor copies, its tags and all, on the clipboard itself.
-  if (WindowControls.isDesktop) {
+  if (WindowControls.isDesktop && !AppPlatform.isHeadless) {
     MdClipboard.instance = const NativeMdClipboard();
   }
   // An older `code` script opened windows for `code --version`.
@@ -450,7 +458,10 @@ Future<void> main(List<String> arguments) async {
     // A theme of an extension applies once they are read.
     ..waitsForExtensionThemes = files != null;
   if (colorTheme is ColorThemeSettings) colorTheme.follow(themes);
-  unawaited(themes.initialize());
+  // The restore above stands headless too (the kept theme, for whatever
+  // reads its colors); loading the bundled and extension themes for a
+  // window that never shows does not.
+  if (!AppPlatform.isHeadless) unawaited(themes.initialize());
   // The keybindings: keybindings.json and the selected keymap, in effect
   // from the first frame and followed as they change.
   AppSettings? settings;
@@ -492,7 +503,8 @@ Future<void> main(List<String> arguments) async {
                 _ => AppLocale.english,
               },
         );
-  if (themeExtensions != null) {
+  // Not headless: their themes and icon themes apply to windows only.
+  if (themeExtensions != null && !AppPlatform.isHeadless) {
     unawaited(themeExtensions.apply());
     themeExtensions.followIconThemeSetting(files!.settings);
     themeExtensions.followThemeSettings(files.settings, themes);
@@ -871,6 +883,40 @@ void _openChannelGate(SettingsFiles files) {
   );
 }
 
+/// What a headless app needs running without its workbench: the channel
+/// gate read (in [locale]'s language, as the workbench asks after its
+/// first frame), the agents' browser, image, usage and local tools, and
+/// the port forwards — the starts the workbench's initState makes for
+/// the desktop (lib/workbench.dart), copied here because headless never
+/// builds it. Only the headless branch calls this, once (see
+/// _BaoCodeAppState.initState), so the desktop starts them itself and
+/// never twice. The starts are parameters a test can count: browser
+/// and usage leave a test app alone, so their registration cannot be
+/// read back there (see BrowserTools.start and UsageTools.start).
+void startHeadlessBackends({
+  required AppLocale locale,
+  Future<void> Function()? browser,
+  void Function()? image,
+  void Function()? usage,
+  void Function({required AppLocalizations Function() l10n})? local,
+  void Function()? forwards,
+}) {
+  final language =
+      (locale.locale ?? AppLocale.systemLocale()).languageCode == 'zh'
+      ? 'zh'
+      : 'en';
+  final gate = ChannelGate.current;
+  if (gate != null) unawaited(gate.find(language));
+  unawaited((browser ?? BrowserTools.start)());
+  (image ?? ImageTools.start)();
+  (usage ?? UsageTools.start)();
+  (local ?? LocalTools.start)(
+    l10n: () =>
+        lookupAppLocalizations(locale.locale ?? AppLocale.systemLocale()),
+  );
+  (forwards ?? PortForwards.instance.watch)();
+}
+
 /// The app's usage data (lib/telemetry/): once a UTC day it is in front.
 /// None in a debug build.
 void _startTelemetry(SettingsFiles files, LinkHost? link) {
@@ -1045,6 +1091,10 @@ class _BaoCodeAppState extends State<BaoCodeApp>
   /// The headless heartbeat (see initState): only while headless.
   Timer? _headlessHeartbeat;
 
+  /// Whether the headless backends started (see initState): once, here,
+  /// where the desktop's workbench starts them in its own initState.
+  bool _headlessBackendsStarted = false;
+
   void _transitionTheme(WorkbenchColors colors, VoidCallback apply) {
     _themeTransition.change(
       from: AppColors.windowCanvas,
@@ -1084,13 +1134,24 @@ class _BaoCodeAppState extends State<BaoCodeApp>
     _locale.addListener(_windows.relabel);
     _settings.files?.settings.addListener(_windows.settingsChanged);
     // The IDE's windows of the last run, once the main one is drawn.
-    WidgetsBinding.instance.addPostFrameCallback(
-      (_) => unawaited(_windows.restore()),
-    );
+    // Not headless: no window is drawn there to restore them over, and
+    // opening them would mount the interface it does without.
+    if (!AppPlatform.isHeadless) {
+      WidgetsBinding.instance.addPostFrameCallback(
+        (_) => unawaited(_windows.restore()),
+      );
+    }
     // Headless there are no frames for FrameWatch to report, so a slow
     // heartbeat of its own says the process is alive, and how much it
     // holds (lib/diagnostics/frame_watch.dart is silent without frames).
     if (AppPlatform.isHeadless) {
+      // No workbench is built headless (see _app), so what it starts for
+      // the desktop — the channel gate and the agents' tools — starts
+      // here instead, once.
+      if (!_headlessBackendsStarted) {
+        _headlessBackendsStarted = true;
+        startHeadlessBackends(locale: _locale);
+      }
       appEvent('headless', 'on, ${ProcessInfo.currentRss >> 20} MB RSS');
       _headlessHeartbeat = Timer.periodic(
         const Duration(minutes: 5),
@@ -1255,7 +1316,11 @@ class _BaoCodeAppState extends State<BaoCodeApp>
           GlobalCupertinoLocalizations.delegate,
           GlobalWidgetsLocalizations.delegate,
         ],
-        home: window.isStash
+        // Headless nothing is shown, so no interface is built either:
+        // what agents and bots need from it starts in initState.
+        home: AppPlatform.isHeadless
+            ? const SizedBox.shrink()
+            : window.isStash
             ? Material(
                 type: MaterialType.transparency,
                 child: StashPanelView(

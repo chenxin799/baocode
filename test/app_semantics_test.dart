@@ -9,13 +9,17 @@ void main() {
   // for the view's accessibility, and their bridge crashes on the tree as
   // it changes (BaoCode 1.9.4 on Windows, 2.0.2 on macOS): there, the app
   // gives it nothing under the root.
-  Future<void> pumpApp(WidgetTester tester) async {
+  Future<void> pumpApp(WidgetTester tester, {bool welcome = true}) async {
     tester.view.physicalSize = const Size(600, 800);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.reset);
     await tester.pumpWidget(BaoCodeApp(workspace: Workspace()));
     await tester.pump();
-    expect(find.text('Open a project folder'), findsOneWidget);
+    // Headless builds no workbench (Stash #15 AC1), so no welcome there.
+    expect(
+      find.text('Open a project folder'),
+      welcome ? findsOneWidget : findsNothing,
+    );
   }
 
   testWidgets('on Windows, no semantics under the root', (tester) async {
@@ -65,7 +69,7 @@ void main() {
     AppPlatform.debugHeadless = true;
     addTearDown(() => AppPlatform.debugHeadless = null);
     final semantics = tester.ensureSemantics();
-    await pumpApp(tester);
+    await pumpApp(tester, welcome: false);
     expect(find.bySemanticsLabel('Open a project folder'), findsNothing);
     final root = tester
         .binding

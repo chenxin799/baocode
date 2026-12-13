@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:baocode/main.dart';
 import 'package:baocode/platform/app_platform.dart';
+import 'package:baocode/workbench.dart';
 import 'package:baocode/sidebar/sidebar.dart';
 import 'package:baocode/workspace/workspace.dart';
 
@@ -74,7 +75,9 @@ void main() {
     await _unmount(tester);
   });
 
-  testWidgets('headless: no session scan, and resume still refreshes', (
+  // Headless there is no workbench at all (Stash #15 AC1), so neither
+  // its scan timer nor its resume refresh is ever armed there.
+  testWidgets('headless: no workbench, so no scan and no resume refresh', (
     tester,
   ) async {
     AppPlatform.debugHeadless = true;
@@ -83,6 +86,7 @@ void main() {
     workspace
       ..scans = 0
       ..refreshes = 0;
+    expect(find.byType(Workbench), findsNothing);
     await tester.pump(const Duration(minutes: 1));
     expect(workspace.scans, 0, reason: 'the scan never arms headless');
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
@@ -91,11 +95,7 @@ void main() {
     await tester.pump();
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
     await tester.pump();
-    expect(
-      workspace.refreshes,
-      greaterThan(0),
-      reason: 'the resume refresh stands',
-    );
+    expect(workspace.refreshes, 0, reason: 'no workbench to refresh');
     await _unmount(tester);
   });
 
@@ -114,19 +114,13 @@ void main() {
     await _unmount(tester);
   });
 
-  testWidgets('headless: no minute clock rebuilds the sidebar', (
-    tester,
-  ) async {
+  testWidgets('headless: no sidebar to rebuild', (tester) async {
     AppPlatform.debugHeadless = true;
     addTearDown(() => AppPlatform.debugHeadless = null);
     await _pumpApp(tester);
-    final before = _sidebarHeading(tester);
+    expect(find.byType(Sidebar), findsNothing);
     await tester.pump(const Duration(minutes: 2));
-    expect(
-      identical(_sidebarHeading(tester), before),
-      isTrue,
-      reason: 'no clock woke the sidebar in two minutes',
-    );
+    expect(find.byType(Sidebar), findsNothing);
     await _unmount(tester);
   });
 }
