@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:bao_agent/bao_agent.dart';
 import 'package:bao_agent/src/engine/compaction.dart';
+import 'package:bao_agent/src/engine/tasks.dart';
 import 'package:bao_agent/src/engine/transcript.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
@@ -28,6 +29,31 @@ void main() {
     for (final m in h.of('user'))
       if (m['isCompactSummary'] == true) m,
   ].firstOrNull;
+
+  /// Every compact summary kept in the session file, in order.
+  List<String> carriedSummaries() => [
+    for (final e in kept())
+      if (e['isCompactSummary'] == true) jsonEncode(e),
+  ];
+
+  /// A background agent task in the session's task table, ended with
+  /// [result]. Its end notification is not delivered (onTaskEnded is
+  /// cleared): the table alone is what a compaction reads.
+  BackgroundTask finishedTask(
+    String description,
+    String result, {
+    DateTime? ended,
+  }) {
+    final session = h.engine.session;
+    session.onTaskEnded = null;
+    final task = session.tasks.registerAgent(
+      description: description,
+      agentId: session.tasks.newId('a'),
+    );
+    session.tasks.finish(task, TaskStatus.completed, result: result);
+    if (ended != null) task.ended = ended;
+    return task;
+  }
 
   group('estimateTextTokens', () {
     test(
@@ -184,5 +210,111 @@ void main() {
       expect(text, contains('failed'));
       expect(text, contains('No file is there'));
     });
+
+    test(
+      'Stash12 AC4: an unread finished background task is carried over',
+      () async {
+        h = await Harness.start();
+        h.model.script.addAll([
+          Reply.text('first'),
+          Reply.text('<summary>Work so far.</summary>'),
+        ]);
+        await h.turn('hello');
+        final task = finishedTask('summarize the logs', 'found three errors');
+        // A task still running is not carried.
+        final running = h.engine.session.tasks.registerAgent(
+          description: 'still working on the build',
+          agentId: h.engine.session.tasks.newId('a'),
+        );
+        await h.turn('/compact');
+
+        final text = jsonEncode(emittedSummary()!);
+        expect(text, contains('Background agent ${task.id} (completed)'));
+        expect(text, contains('summarize the logs'));
+        expect(text, contains('found three errors'));
+        expect(text, isNot(contains('still working on the build')));
+        expect(task.read, isTrue);
+        expect(running.read, isFalse);
+      },
+    );
+
+    test(
+      'Stash12 AC4: a carried task is read and not reminded again',
+      () async {
+        h = await Harness.start();
+        h.model.script.addAll([
+          Reply.text('first'),
+          Reply.text('<summary>First summary.</summary>'),
+          Reply.text('<summary>Second summary.</summary>'),
+        ]);
+        await h.turn('hello');
+        final task = finishedTask('summarize the logs', 'found three errors');
+        await h.turn('/compact');
+        await h.turn('/compact');
+
+        final summaries = carriedSummaries();
+        expect(summaries, hasLength(2));
+        expect(summaries.first, contains('summarize the logs'));
+        expect(summaries.last, isNot(contains('summarize the logs')));
+        expect(summaries.last, isNot(contains(task.id)));
+        expect(
+          summaries.last,
+          isNot(contains('background tasks have finished')),
+        );
+        expect(task.read, isTrue);
+      },
+    );
+
+    test('Stash12 AC4: no finished task adds nothing', () async {
+      h = await Harness.start();
+      h.model.script.addAll([
+        Reply.text('first'),
+        Reply.text('<summary>Work so far.</summary>'),
+      ]);
+      await h.turn('hello');
+      await h.turn('/compact');
+
+      final text = jsonEncode(emittedSummary()!);
+      expect(text, isNot(contains('background tasks have finished')));
+      expect(text, isNot(contains('Background agent')));
+      expect(text, isNot(contains('Background command')));
+    });
+
+    test(
+      'Stash12 AC4: at most three unread tasks ride along, the rest wait',
+      () async {
+        h = await Harness.start();
+        h.model.script.addAll([
+          Reply.text('first'),
+          Reply.text('<summary>First summary.</summary>'),
+          Reply.text('<summary>Second summary.</summary>'),
+        ]);
+        await h.turn('hello');
+        final base = DateTime(2026, 1, 1, 12);
+        final tasks = [
+          for (var i = 1; i <= 4; i++)
+            finishedTask(
+              'task number $i',
+              'result $i',
+              ended: base.add(Duration(minutes: i)),
+            ),
+        ];
+        await h.turn('/compact');
+
+        var summaries = carriedSummaries();
+        expect(summaries.single, contains('task number 1'));
+        expect(summaries.single, contains('task number 2'));
+        expect(summaries.single, contains('task number 3'));
+        expect(summaries.single, isNot(contains('task number 4')));
+        expect(tasks[3].read, isFalse);
+
+        await h.turn('/compact');
+
+        summaries = carriedSummaries();
+        expect(summaries.last, contains('task number 4'));
+        expect(summaries.last, isNot(contains('task number 1')));
+        expect(tasks[3].read, isTrue);
+      },
+    );
   });
 }

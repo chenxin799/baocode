@@ -52,6 +52,11 @@ class BackgroundTask {
   /// Whether it was started in the background, or sent there.
   bool backgrounded = true;
 
+  /// Whether a compaction has already carried this finished task over
+  /// (see Compaction._carriedOver): carried once, it is not reminded
+  /// again. Read from the task table, never from the history.
+  bool read = false;
+
   /// Completes when a subagent working in the foreground is sent to the
   /// background (`background_tasks`): its call returns, it goes on.
   final Completer<void> toBackground = Completer<void>();
@@ -86,6 +91,7 @@ class BackgroundTask {
     'task_type': type,
     'description': description,
     'status': status.name,
+    'read': read,
     'tool_use_id': ?toolUseId,
     'output_file': outputFile,
     'exit_code': ?exitCode,
@@ -120,6 +126,16 @@ class TaskManager {
 
   Iterable<BackgroundTask> get running =>
       tasks.values.where((task) => task.status == TaskStatus.running);
+
+  /// Background tasks that have ended but no compaction has carried over
+  /// yet, in the order they ended: the fact source a compaction reads.
+  List<BackgroundTask> get unreadDone {
+    final done = tasks.values
+        .where((task) => task.backgrounded && task.status.done && !task.read)
+        .toList();
+    done.sort((a, b) => (a.ended ?? a.started).compareTo(b.ended ?? b.started));
+    return done;
+  }
 
   BackgroundTask _register({
     required String type,
