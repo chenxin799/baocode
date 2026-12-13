@@ -16,6 +16,7 @@ import '../util/json.dart';
 import 'agent_run.dart';
 import 'compaction.dart';
 import 'context.dart';
+import 'runaway_reminder.dart';
 import 'session.dart';
 import 'session_store.dart';
 import 'transcript.dart';
@@ -180,11 +181,16 @@ class AgentLoop {
   /// (see [Tool.endsTurnWhenDenied]).
   bool _endsTurn = false;
 
+  /// Per-turn, non-blocking repetition detection. Never refuses a tool or
+  /// stops a turn: it only decides whether to add one temporary reminder.
+  final RunawayReminder _runaway = RunawayReminder();
+
   /// Runs the agent until it ends its turn.
   Future<LoopResult> runTurn(CancelToken cancel) async {
     var stopHookActive = false;
     var compactedForLength = false;
     _endsTurn = false;
+    _runaway.reset();
     while (true) {
       if (cancel.isCancelled) return _interrupted(during: false);
       if (maxTurns != null && _requests >= maxTurns!) {
@@ -1185,6 +1191,11 @@ class AgentLoop {
     }
     call.done = true;
     _appendResult(call, output);
+    final reminder = _runaway.observe(
+      actionKey: '${tool?.name ?? call.name}\x00${actionFingerprint(call.input)}',
+      errorFamily: output.isError ? errorFamily(output.text) : null,
+    );
+    if (reminder != null) _appendUser(reminder, meta: true);
     return stop;
   }
 
