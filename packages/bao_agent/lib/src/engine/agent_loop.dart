@@ -16,6 +16,7 @@ import '../util/json.dart';
 import 'agent_run.dart';
 import 'compaction.dart';
 import 'context.dart';
+import 'reply_loop_guard.dart';
 import 'runaway_reminder.dart';
 import 'session.dart';
 import 'session_store.dart';
@@ -87,6 +88,9 @@ class _Answer {
     this.stopDetails,
     this.requestId,
     this.messageId,
+    this.firstWritten,
+    this.loop,
+    this.spoke = false,
   });
 
   final List<Map<String, Object?>> blocks;
@@ -95,7 +99,58 @@ class _Answer {
   final Map<String, Object?> usage;
   final String? requestId;
   final String? messageId;
+
+  /// The line id of the first block of this answer kept in the conversation
+  /// (the answer's lines end the chain from there), if any was.
+  final String? firstWritten;
+
+  /// The loop the answer fell into and was cut off at: its blocks are void
+  /// and gone from the conversation.
+  final ReplyLoopTrip? loop;
+
+  /// Whether the answer said something the agent acts on (text or a tool
+  /// call) before it ended or was cut off.
+  final bool spoke;
 }
+
+/// Whether [answer] is a reply with nothing in it to act on: it ended as the
+/// model's own end of a turn, with no tool call and no text, only thinking or
+/// nothing at all.
+///
+/// An empty reply the API counted (it has tokens: the prompt it read, the
+/// output it made) and that has no thinking either is the model's answer, not
+/// a lost one: Anthropic's Messages API counts every whole reply, and a turn
+/// ending after a tool result with nothing more to say is such a reply, so it
+/// is not asked again. A reply with no tokens counted at all (a relay that
+/// lost the answer) and one that only thought and then said nothing are lost
+/// replies, whatever was counted for them: the user gets nothing from them.
+bool _isEmptyReply(_Answer answer) {
+  if (answer.loop != null) return false;
+  if (answer.stopReason != null &&
+      answer.stopReason != 'end_turn' &&
+      answer.stopReason != 'stop') {
+    return false;
+  }
+  var thought = false;
+  for (final block in answer.blocks) {
+    switch (block['type']) {
+      case 'tool_use':
+        return false;
+      case 'text' when '${block['text'] ?? ''}'.trim().isNotEmpty:
+        return false;
+      case 'thinking' || 'redacted_thinking':
+        thought = true;
+    }
+  }
+  return thought || !_countedUsage(answer.usage);
+}
+
+/// Whether the API counted any token of the reply.
+bool _countedUsage(Map<String, Object?> usage) =>
+    (asInt(usage['input_tokens']) ?? 0) > 0 ||
+    (asInt(usage['output_tokens']) ?? 0) > 0 ||
+    (asInt(usage['cache_read_input_tokens']) ?? 0) > 0 ||
+    (asInt(usage['cache_creation_input_tokens']) ?? 0) > 0;
 
 /// An agent at work: the model asked, its tool calls weighed, run and
 /// answered, until it ends its turn. The main agent's events stream to the
@@ -198,8 +253,10 @@ class AgentLoop {
       }
       if (isMain && !compactedForLength) {
         try {
-          await Compaction(session, mainLoop: this)
-              .autoCompactIfNeeded(store, cancel);
+          await Compaction(
+            session,
+            mainLoop: this,
+          ).autoCompactIfNeeded(store, cancel);
         } on Cancelled {
           return _interrupted(during: false);
         } on ApiError catch (error) {
@@ -247,6 +304,9 @@ class AgentLoop {
           stopReason: 'model_context_window_exceeded',
           requestId: answer.requestId,
         );
+      }
+      if (answer.loop case final trip?) {
+        return _failed(replyLoopMessage(trip), requestId: answer.requestId);
       }
       final calls = [
         for (final block in answer.blocks)
@@ -611,7 +671,7 @@ class AgentLoop {
       attempts++;
       final request = buildRequest();
       try {
-        return await _stream(request, cancel);
+        return await _streamAgain(request, cancel);
       } on ApiError catch (error) {
         // A model the provider does not have (a subagent's `haiku`): the
         // session's own.
@@ -689,10 +749,52 @@ class AgentLoop {
     }
   }
 
+  /// How many times a reply is asked for again for coming back empty.
+  static const _emptyRetries = 2;
+
+  /// How many times a reply is asked for again for thinking in a loop before
+  /// it said anything.
+  static const _loopRetries = 1;
+
+  /// [_stream], asked again when the reply is lost: one that came back empty
+  /// (see [_isEmptyReply]), or whose thinking looped before it said anything
+  /// (what it said is void then, and is gone from the conversation). The
+  /// conversation is as it was before the request, so the same [request]
+  /// asks again. What is not got after the retries is returned as it is.
+  Future<_Answer> _streamAgain(ModelRequest request, CancelToken cancel) async {
+    var emptied = 0;
+    var looped = 0;
+    while (true) {
+      final answer = await _stream(request, cancel);
+      if (cancel.isCancelled) return answer;
+      if (answer.loop != null) {
+        if (answer.spoke || looped >= _loopRetries) return answer;
+        looped++;
+        continue;
+      }
+      if (!_isEmptyReply(answer)) return answer;
+      if (emptied >= _emptyRetries) {
+        session.emitSystem('informational', {
+          'level': 'warning',
+          'content':
+              'The model answered with nothing, even asked again '
+              '$_emptyRetries times.',
+        });
+        return answer;
+      }
+      emptied++;
+      // Its thinking was kept as lines of the conversation: not to stay in
+      // front of the next try.
+      if (answer.firstWritten case final first?) store.rewindTo(first);
+    }
+  }
+
   Future<_Answer> _stream(ModelRequest request, CancelToken cancel) async {
     if (isMain) session.emitSystem('status', {'status': 'requesting'});
     final started = DateTime.now();
     var accumulator = MessageAccumulator();
+    var guard = ReplyLoopGuard();
+    ReplyLoopTrip? loop;
     final written = <String>[];
     final blocks = <Map<String, Object?>>[];
     try {
@@ -713,6 +815,7 @@ class AgentLoop {
           written.clear();
           blocks.clear();
           accumulator = MessageAccumulator();
+          guard = ReplyLoopGuard();
           continue;
         }
         if (isMain) {
@@ -728,6 +831,8 @@ class AgentLoop {
           blocks.add(finished.block);
           written.add(_keepBlock(accumulator, finished.block));
         }
+        loop = guard.feed(event);
+        if (loop != null) break;
       }
     } on Cancelled {
       _countUsage(accumulator, started);
@@ -737,6 +842,20 @@ class AgentLoop {
     if (isMain) {
       session.lastUsage = {...accumulator.usage};
       session.requested = true;
+    }
+    if (loop != null) {
+      // Cut off: what was kept of the looping answer goes with it, so no
+      // broken block stays in the conversation.
+      if (written.isNotEmpty) store.rewindTo(written.first);
+      return _Answer(
+        const [],
+        accumulator.stopReason,
+        accumulator.usage,
+        requestId: accumulator.requestId,
+        messageId: accumulator.id,
+        loop: loop,
+        spoke: guard.spoke,
+      );
     }
     for (final block in blocks) {
       if (block['type'] == 'text') {
@@ -751,6 +870,7 @@ class AgentLoop {
       stopDetails: accumulator.stopDetails,
       requestId: accumulator.requestId,
       messageId: accumulator.id,
+      firstWritten: written.firstOrNull,
     );
   }
 
