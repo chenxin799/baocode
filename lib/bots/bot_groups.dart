@@ -17,6 +17,7 @@ import '../chat/chat_session.dart';
 import '../link/chat_codec.dart';
 import '../workspace/workspace.dart';
 import 'bot.dart';
+import 'bot_folders_io.dart' show DataBotFolders;
 import 'bot_group_prompt.dart';
 import 'bot_life.dart';
 import 'bot_prompt.dart' show botEventMessage;
@@ -62,6 +63,13 @@ class BotGroups extends ChangeNotifier {
   static const recent = 20;
   static const longest = 500;
 
+  /// How many of each group's latest messages stay in memory: more than
+  /// the [recent] the holder is told and the fifty a page of its chat is
+  /// read by, so what is normally read of it is at hand. Its earlier
+  /// messages stay only in its file, read from there when one is needed
+  /// (quoted, its chat rewritten).
+  int kept = 100;
+
   /// How long one may take over its turn before it goes to another.
   Duration stuck = const Duration(minutes: 3);
 
@@ -74,6 +82,19 @@ class BotGroups extends ChangeNotifier {
   List<BotGroup> get groups => List.unmodifiable(_groups);
 
   final Map<String, List<LinkGroupMessage>> _messages = {};
+
+  /// The latest number of each group's messages, kept though its earlier
+  /// ones are not in memory: the next message's number comes from it.
+  final Map<String, int> _lastSeq = {};
+
+  /// Each group's messages not mine since the user last read it, counted
+  /// as they come: past what memory holds, they are still counted.
+  final Map<String, int> _unreadCount = {};
+
+  /// Where each group's messages are in its chat, for those in memory:
+  /// taken again when its chat is rewritten whole.
+  final Map<String, _ChatIndex> _chatIndex = {};
+
   final Map<String, _Room> _rooms = {};
 
   /// The last of each group's messages the user has seen, by its id.
@@ -131,19 +152,23 @@ class BotGroups extends ChangeNotifier {
         if (json case final Map<String, Object?> map) BotGroup.fromJson(map),
     ];
     for (final group in _groups) {
-      final messages = _messages[group.id] = [
-        for (final line in _readText(
-          p.join(_folderOf(group.id), 'messages.jsonl'),
-        ).split('\n'))
-          if (line.trim().isNotEmpty)
-            LinkGroupMessage.fromJson(jsonDecode(line) as Map<String, Object?>),
-      ];
+      final all = _diskMessages(group.id);
+      // Whole while its chat's index is taken, then down to the latest
+      // [kept]: the rest are only in its file.
+      _messages[group.id] = all;
+      final lastSeq = all.lastOrNull?.seq ?? 0;
+      _lastSeq[group.id] = lastSeq;
+      if (_indexOf(group, all) case final index?) {
+        _chatIndex[group.id] = index;
+      }
+      _trim(group.id);
       final room = _room(group.id);
       // What came before this run, theirs to read: not told again.
       for (final member in group.members) {
-        room.told[member] = messages.length;
+        room.told[member] = lastSeq;
       }
-      _seen[group.id] = messages.lastOrNull?.seq ?? 0;
+      _seen[group.id] = lastSeq;
+      _unreadCount[group.id] = 0;
     }
     // The conversations each bot had of its groups, before: its one now.
     for (final group in _groups) {
@@ -195,40 +220,158 @@ class BotGroups extends ChangeNotifier {
     '${const JsonEncoder.withIndent('  ').convert([for (final group in _groups) group.toJson()])}\n',
   );
 
-  /// [group]'s messages kept, and its chat as its bots read it.
-  void _saveMessages(BotGroup group) {
-    final messages = _messages[group.id] ?? const [];
-    _write(
-      p.join(_folderOf(group.id), 'messages.jsonl'),
-      [for (final message in messages) '${jsonEncode(message.toJson())}\n']
-          .join(),
-    );
-    _write(chatFile(group.id), _chat(group).text);
+  /// [group]'s messages on disk, all of them: read when one is needed
+  /// that memory no longer holds, and when its chat is rewritten whole.
+  List<LinkGroupMessage> _diskMessages(String group) => [
+    for (final line in _readText(
+      p.join(_folderOf(group), 'messages.jsonl'),
+    ).split('\n'))
+      if (line.trim().isNotEmpty)
+        LinkGroupMessage.fromJson(jsonDecode(line) as Map<String, Object?>),
+  ];
+
+  /// [bytes] added at [path]'s end, its folder made if needed: appended
+  /// where the folders can append, else written after what is there.
+  void _append(String path, Uint8List bytes) {
+    final folders = bots.folders;
+    if (folders is DataBotFolders) {
+      folders.appendFile(path, bytes);
+    } else {
+      final there = folders.readFile(path) ?? Uint8List(0);
+      folders.writeFile(path, Uint8List.fromList([...there, ...bytes]));
+    }
   }
 
-  /// [group]'s chat as its bots read it, and the line each message starts
-  /// at, by its number.
-  ({String text, Map<int, int> lines}) _chat(BotGroup group) {
+  /// [message] kept: appended to [group]'s file, and after what is in
+  /// its chat; the chat rewritten whole if it is not as its messages
+  /// have it.
+  void _appendMessage(BotGroup group, LinkGroupMessage message) {
+    _append(
+      p.join(_folderOf(group.id), 'messages.jsonl'),
+      Uint8List.fromList(utf8.encode('${jsonEncode(message.toJson())}\n')),
+    );
+    final index = _chatIndex[group.id];
+    if (index == null) {
+      _rewriteChat(group);
+    } else {
+      _append(
+        chatFile(group.id),
+        Uint8List.fromList(utf8.encode(_chatChunk(group, message, index))),
+      );
+    }
+  }
+
+  /// [group]'s messages in memory down to the latest [kept], with their
+  /// places in its chat: the rest are only in its file.
+  void _trim(String group) {
+    final messages = _messages[group];
+    final keep = kept < 0 ? 0 : kept;
+    if (messages == null || messages.length <= keep) return;
+    final gone = messages.sublist(0, messages.length - keep);
+    messages.removeRange(0, gone.length);
+    final lines = _chatIndex[group]?.lines;
+    if (lines != null) {
+      for (final message in gone) {
+        lines.remove(message.seq);
+      }
+    }
+  }
+
+  /// [group]'s index against [all] its messages: it, if its chat on disk
+  /// is the chat of them; else none, and its chat is rewritten whole
+  /// when next needed ([_rewriteChat]).
+  _ChatIndex? _indexOf(BotGroup group, List<LinkGroupMessage> all) {
+    final index = _ChatIndex(group.name);
+    final expected = StringBuffer('# ${group.name}\n');
+    for (final message in all) {
+      expected.write(_chatChunk(group, message, index));
+    }
+    return _readText(chatFile(group.id)) == expected.toString()
+        ? index
+        : null;
+  }
+
+  /// [message] after what is in [group]'s chat, as [_chatFrom] writes
+  /// the whole of it: [index] moved past it.
+  String _chatChunk(
+    BotGroup group,
+    LinkGroupMessage message,
+    _ChatIndex index,
+  ) {
+    final lines = _lines(group, message);
+    index.lines[message.seq] = index.elements + 1;
+    final chunk =
+        '\n## #${message.seq} · ${_nameOf(message.from, group)} · '
+        '${botTimeOf(message.at)}\n'
+        '${[for (final line in lines) '$line\n'].join()}';
+    index.elements += lines.length + 2;
+    index.split += chunk.split('\n').length - 1;
+    return chunk;
+  }
+
+  /// [group]'s chat written whole from its messages on disk, its index
+  /// taken: after it was renamed, and when its chat is not as its
+  /// messages have it.
+  _ChatIndex _rewriteChat(BotGroup group) {
+    final all = _diskMessages(group.id);
+    final bySeq = {for (final message in all) message.seq: message};
+    final (:text, :lines, :elements, :split) = _chatFrom(group, all, bySeq);
+    _write(chatFile(group.id), text);
+    final index = _ChatIndex(group.name)
+      ..lines.addAll(lines)
+      ..elements = elements
+      ..split = split;
+    _chatIndex[group.id] = index;
+    _trim(group.id);
+    return index;
+  }
+
+  /// [group]'s messages kept, and its chat as its bots read it: both
+  /// appended to as they come ([_appendMessage]); only its name may
+  /// have changed since, and then its chat is written whole again.
+  void _saveMessages(BotGroup group) {
+    final index = _chatIndex[group.id];
+    if (index == null || index.name != group.name) _rewriteChat(group);
+  }
+
+  /// [group]'s chat as its bots read it, from [all] its messages: the
+  /// text, the line each message starts at by its number, and where
+  /// its end is.
+  ({String text, Map<int, int> lines, int elements, int split}) _chatFrom(
+    BotGroup group,
+    List<LinkGroupMessage> all,
+    Map<int, LinkGroupMessage> bySeq,
+  ) {
     final out = <String>['# ${group.name}', ''];
     final lines = <int, int>{};
-    for (final message in _messages[group.id] ?? const <LinkGroupMessage>[]) {
+    for (final message in all) {
       lines[message.seq] = out.length + 1;
       out
         ..add(
           '## #${message.seq} · ${_nameOf(message.from, group)} · ${botTimeOf(message.at)}',
         )
-        ..addAll(_lines(group, message))
+        ..addAll(_lines(group, message, lookup: (seq) => bySeq[seq]))
         ..add('');
     }
-    return (text: out.join('\n'), lines: lines);
+    final text = out.join('\n');
+    return (
+      text: text,
+      lines: lines,
+      elements: out.length,
+      split: text.split('\n').length,
+    );
   }
 
   /// [message] as the bots read it: what the user wrote and the pictures
   /// they sent; a bot's messages, its narration in italics; the app's
   /// line in brackets. What a message quotes, a line before it.
-  List<String> _lines(BotGroup group, LinkGroupMessage message) => [
+  List<String> _lines(
+    BotGroup group,
+    LinkGroupMessage message, {
+    LinkGroupMessage? Function(int seq)? lookup,
+  }) => [
     if (message.mine) ...[
-      if (message.ref case final ref?) _quote(group, ref),
+      if (message.ref case final ref?) _quote(group, ref, lookup),
       ...message.text.split('\n'),
     ] else if (message.notice)
       '(${message.text})'
@@ -237,7 +380,7 @@ class BotGroups extends ChangeNotifier {
         if (tag == ChatCodec.botNarrateTag)
           '*${ChatCodec.withoutVoiceCues(text).trim()}*'
         else if (tag == ChatCodec.botSayTag) ...[
-          if (ref != null) _quote(group, ref),
+          if (ref != null) _quote(group, ref, lookup),
           ChatCodec.withoutVoiceCues(text).trim(),
         ],
     for (final image in message.images)
@@ -246,8 +389,12 @@ class BotGroups extends ChangeNotifier {
 
   /// The line before a message quoting [group]'s message [seq]: whose it
   /// is and how it starts.
-  String _quote(BotGroup group, int seq) {
-    final quoted = _message(group.id, seq);
+  String _quote(
+    BotGroup group,
+    int seq, [
+    LinkGroupMessage? Function(int seq)? lookup,
+  ]) {
+    final quoted = lookup?.call(seq) ?? _message(group.id, seq);
     if (quoted == null) return '> re #$seq';
     final text = quotedText(
       quoted,
@@ -271,11 +418,13 @@ class BotGroups extends ChangeNotifier {
     return message.images.isNotEmpty ? picture : '';
   }
 
-  /// [group]'s [seq]th message, if it has it.
+  /// [group]'s [seq]th message, if it has it: in memory if it is there,
+  /// else read from its file.
   LinkGroupMessage? _message(String group, int seq) =>
       (_messages[group] ?? const <LinkGroupMessage>[])
-          .where((m) => m.seq == seq)
-          .firstOrNull;
+              .where((m) => m.seq == seq)
+              .firstOrNull ??
+          _diskMessages(group).where((m) => m.seq == seq).firstOrNull;
 
   static String botTimeOf(DateTime at) {
     String two(int n) => n.toString().padLeft(2, '0');
@@ -296,6 +445,8 @@ class BotGroups extends ChangeNotifier {
 
   BotGroup? byId(String id) => _groups.where((g) => g.id == id).firstOrNull;
 
+  /// [group]'s latest [kept] messages, in order: its earlier ones are
+  /// on disk, read from there when one is needed.
   List<LinkGroupMessage> messages(String group) =>
       List.unmodifiable(_messages[group] ?? const <LinkGroupMessage>[]);
 
@@ -395,9 +546,9 @@ class BotGroups extends ChangeNotifier {
       );
     }
     final room = _room(group.id);
-    final count = _messages[group.id]!.length;
+    final last = _lastSeq[group.id] ?? 0;
     for (final member in kept) {
-      room.told.putIfAbsent(member, () => count);
+      room.told.putIfAbsent(member, () => last);
     }
     _saveGroups();
     _saveMessages(group);
@@ -456,6 +607,9 @@ class BotGroups extends ChangeNotifier {
     _groups.removeWhere((g) => g.id == id);
     _messages.remove(id);
     _seen.remove(id);
+    _lastSeq.remove(id);
+    _unreadCount.remove(id);
+    _chatIndex.remove(id);
     bots.folders.delete(_folderOf(id));
     _saveGroups();
     _writeWorld();
@@ -464,6 +618,8 @@ class BotGroups extends ChangeNotifier {
 
   /// [member] out of [group]: not told of it any more.
   void _leave(String group, String member) {
+    // Its turn here will not end as one: its pictures for it go with it.
+    if (_answering.containsKey((member, group))) _webPictures.remove(member);
     _rooms[group]?.forget(member);
     _answering.remove((member, group));
     final bot = bots.byId(member);
@@ -518,6 +674,8 @@ class BotGroups extends ChangeNotifier {
       );
       for (final gone in group.members.where((m) => !kept.contains(m))) {
         _rooms[group.id]?.forget(gone);
+        // Gone altogether: its pictures for a turn here go with it.
+        _webPictures.remove(gone);
       }
       changed = true;
     }
@@ -527,19 +685,14 @@ class BotGroups extends ChangeNotifier {
   }
 
   /// The user's messages of [group] since they last read it.
-  int unread(String group) {
-    final seen = _seen[group] ?? 0;
-    return [
-      for (final message in _messages[group] ?? const <LinkGroupMessage>[])
-        if (message.seq > seen && !message.mine) message,
-    ].length;
-  }
+  int unread(String group) => _unreadCount[group] ?? 0;
 
   /// The user has read all [group] said.
   void seen(String group) {
-    final last = _messages[group]?.lastOrNull?.seq ?? 0;
+    final last = _lastSeq[group] ?? 0;
     if (_seen[group] == last) return;
     _seen[group] = last;
+    _unreadCount[group] = 0;
     notifyListeners();
   }
 
@@ -739,6 +892,7 @@ class BotGroups extends ChangeNotifier {
     );
     _add(found, message);
     _seen[group] = seq;
+    _unreadCount[group] = 0;
     bots.heardUser();
     _heard(found, message);
     return seq;
@@ -770,13 +924,7 @@ class BotGroups extends ChangeNotifier {
       final ref? => _message(group.id, ref)?.from,
       null => null,
     };
-    final last = (_messages[group.id] ?? const <LinkGroupMessage>[])
-        .lastWhere(
-          (m) => members.contains(m.from),
-          orElse: () =>
-              LinkGroupMessage(seq: 0, at: DateTime(0), from: linkGroupUser),
-        )
-        .from;
+    final last = _lastMemberFrom(group, members);
     final (first, by) = switch ((called, last)) {
       (final called?, _) => (called, _By.called),
       _ when quoted != null && members.contains(quoted) => (quoted, _By.quoted),
@@ -785,6 +933,31 @@ class BotGroups extends ChangeNotifier {
     };
     _room(group.id).left = group.passes == 0 ? unbounded : group.passes;
     _give(group, first, by: by);
+  }
+
+  /// The last of [members] to have said something in [group], or the
+  /// user if none has: in memory if it is there, else in its file.
+  String _lastMemberFrom(BotGroup group, List<String> members) {
+    final tail = _messages[group.id] ?? const <LinkGroupMessage>[];
+    final found = tail.lastWhere(
+      (m) => members.contains(m.from),
+      orElse: () => _none,
+    );
+    if (found.seq > 0 || (tail.firstOrNull?.seq ?? 1) <= 1) return found.from;
+    return _diskMessages(group.id)
+        .lastWhere((m) => members.contains(m.from), orElse: () => _none)
+        .from;
+  }
+
+  /// The user's latest message in [group], if it has one: in memory if
+  /// it is there, else in its file.
+  LinkGroupMessage _lastMine(String group) {
+    final tail = _messages[group] ?? const <LinkGroupMessage>[];
+    final found = tail.lastWhere((m) => m.mine, orElse: () => _none);
+    if (found.seq > 0 || (tail.firstOrNull?.seq ?? 1) <= 1) return found;
+    return _diskMessages(
+      group,
+    ).lastWhere((m) => m.mine, orElse: () => _none);
   }
 
   /// The first of [members] [text] calls on (@its name), if it does.
@@ -827,7 +1000,8 @@ class BotGroups extends ChangeNotifier {
     return (bytes: bytes, type: type);
   }
 
-  int _nextSeq(String group) => (_messages[group]?.lastOrNull?.seq ?? 0) + 1;
+  int _nextSeq(String group) =>
+      (_lastSeq[group] ?? _messages[group]?.lastOrNull?.seq ?? 0) + 1;
 
   /// [images], of message [seq] of [group], kept in its folder: their
   /// names there.
@@ -859,7 +1033,12 @@ class BotGroups extends ChangeNotifier {
 
   void _add(BotGroup group, LinkGroupMessage message) {
     (_messages[group.id] ??= []).add(message);
-    _saveMessages(group);
+    _lastSeq[group.id] = message.seq;
+    if (!message.mine && message.seq > (_seen[group.id] ?? 0)) {
+      _unreadCount[group.id] = (_unreadCount[group.id] ?? 0) + 1;
+    }
+    _appendMessage(group, message);
+    _trim(group.id);
     _live(group, message);
     notifyListeners();
   }
@@ -940,14 +1119,14 @@ class BotGroups extends ChangeNotifier {
       return _instead(found, member, 'is $busy');
     }
     final messages = _messages[group] ?? const <LinkGroupMessage>[];
-    final told = (room.told[member] ?? 0).clamp(0, messages.length);
-    final chat = _chat(found);
-    final total = chat.text.split('\n').length;
+    final told = room.told[member] ?? 0;
+    final chat = _chatIndex[group] ?? _rewriteChat(found);
+    final total = chat.split;
     final shown = messages.skip(
       messages.length > recent ? messages.length - recent : 0,
     );
     final looked = room.looked[member];
-    room.told[member] = messages.length;
+    room.told[member] = _lastSeq[group] ?? 0;
     room.looked[member] = bots.now;
     _answering[(member, group)] = bots.now;
     room.stuck?.cancel();
@@ -985,7 +1164,7 @@ class BotGroups extends ChangeNotifier {
                   '${botTimeOf(message.at)}',
               lines: _lines(found, message),
               lineRange: (from, to),
-              fresh: messages.indexOf(message) >= told,
+              fresh: message.seq > told,
             );
           }(),
       ],
@@ -1161,7 +1340,13 @@ class BotGroups extends ChangeNotifier {
     bool failed = false,
   }) {
     final found = byId(group);
-    if (found == null || !found.members.contains(member)) return;
+    if (found == null || !found.members.contains(member)) {
+      // No turn of its here is ending: its pictures for it do not linger.
+      if (_answering.containsKey((member, group))) {
+        _webPictures.remove(member);
+      }
+      return;
+    }
     final room = _room(group);
     if (room.holder == member) {
       room.stuck?.cancel();
@@ -1199,10 +1384,7 @@ class BotGroups extends ChangeNotifier {
           !_sameName(named, _nameOf(member, found));
       if (room.again) {
         room.again = false;
-        final said = (_messages[group] ?? const <LinkGroupMessage>[]).lastWhere(
-          (m) => m.mine,
-          orElse: () => _none,
-        );
+        final said = _lastMine(group);
         if (said != _none) _start(found, said);
       } else if (to != null && room.left > 0) {
         room.left -= 1;
@@ -1279,6 +1461,10 @@ class BotGroups extends ChangeNotifier {
         next: nextTo(items, group),
         failed: failedIn(items, group),
       );
+    } else {
+      // A turn of a group's is not ending as one: its pictures do not
+      // linger for the next.
+      _webPictures.remove(member);
     }
     _caughtUp(member);
   }
@@ -1330,7 +1516,7 @@ class _Room {
   /// Till it, the one who has it waits ([BotGroup.gap]) before it is told.
   Timer? waiting;
 
-  /// How many of the messages each was shown as new.
+  /// The number of the latest message each was shown as new.
   final Map<String, int> told = {};
 
   /// When each last looked at the group, this run.
@@ -1345,4 +1531,28 @@ class _Room {
       waiting?.cancel();
     }
   }
+}
+
+/// Where a group's messages are in its chat, for those kept in memory:
+/// the line each starts at by its number, where its next is added, and
+/// where its end is ([split]: the chat split at its newlines). Taken
+/// when the chat is written whole, moved past each message appended
+/// to it.
+class _ChatIndex {
+  _ChatIndex(this.name) : split = '# $name\n'.split('\n').length;
+
+  /// The name its chat's first line has: another, and the chat is
+  /// written whole again.
+  final String name;
+
+  /// The line each kept message's heading starts at, by its number,
+  /// counted as when the chat is written whole.
+  final Map<int, int> lines = {};
+
+  /// What its chat is made of so far, in entries: its name line and the
+  /// blank after it, then each message, its lines and a blank.
+  int elements = 2;
+
+  /// Its chat split at its newlines, so far.
+  int split;
 }

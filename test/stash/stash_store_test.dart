@@ -1,5 +1,6 @@
 import 'dart:typed_data';
 
+import 'package:baocode/platform/app_platform.dart';
 import 'package:baocode/stash/stash_disk.dart';
 import 'package:baocode/stash/stash_note.dart';
 import 'package:baocode/stash/stash_settings.dart';
@@ -219,4 +220,271 @@ void main() {
       },
     );
   });
+
+  group('StashStore lazy bodies', () {
+    // A text whose tail (past any head) carries [marker].
+    String bodyWithTail(String first, String marker) =>
+        '$first\n\n${'x' * 6000}\n$marker';
+
+    void putFile(
+      MemoryStashDisk disk,
+      int id,
+      String body, {
+      String title = '',
+      DateTime? created,
+    }) {
+      final note = StashNote(
+        id: id,
+        created: created ?? DateTime(2026, 1, id),
+        title: title,
+        body: body,
+      );
+      disk.files[id] = note.encode();
+      disk.modified[id] = DateTime(2026, 2, 1);
+    }
+
+    test('load reads heads only; ensureBody reads whole, once', () async {
+      final disk = _CountingDisk();
+      putFile(disk, 1, bodyWithTail('first line', 'tailmarker'));
+      final store = StashStore(disk, lazyBodies: true);
+      await store.load();
+      expect(disk.heads, 1);
+      expect(disk.reads, 0);
+      final head = store.byId(1)!;
+      expect(head.body, contains('first line'));
+      expect(head.body, isNot(contains('tailmarker')));
+      expect(store.bodyLoaded(1), isFalse);
+
+      final whole = await store.ensureBody(1);
+      expect(disk.reads, 1);
+      expect(whole!.body, contains('tailmarker'));
+      expect(store.bodyLoaded(1), isTrue);
+      await store.ensureBody(1);
+      expect(disk.reads, 1);
+    });
+
+    test('without a head disk, load keeps only the head', () async {
+      final disk = MemoryStashDisk();
+      putFile(disk, 1, bodyWithTail('first line', 'tailmarker'));
+      final store = StashStore(disk, lazyBodies: true);
+      await store.load();
+      expect(store.byId(1)!.body, isNot(contains('tailmarker')));
+      expect(store.bodyLoaded(1), isFalse);
+      await store.ensureBody(1);
+      expect(store.byId(1)!.body, contains('tailmarker'));
+    });
+
+    test('a head keeps metadata, its first line and a leading card',
+        () async {
+      const url = 'https://github.com/o/r/issues/3';
+      final disk = MemoryStashDisk();
+      putFile(disk, 1, bodyWithTail('Hello head', 'tailmarker'));
+      final card = StashNote(
+        id: 2,
+        created: DateTime(2026, 1, 2),
+        body: '[o/r#3 T]($url "card")\n\n${'x' * 6000}\ntailmarker',
+        pinned: true,
+        project: '/p/two',
+        issues: [const StashIssueLink(url: url)],
+      );
+      disk.files[2] = card.encode();
+      disk.modified[2] = DateTime(2026, 2, 1);
+      final store = StashStore(disk, lazyBodies: true);
+      await store.load();
+      expect(store.byId(1)!.displayTitle, 'Hello head');
+      expect(store.headline(store.byId(1)!), 'Hello head');
+      final second = store.byId(2)!;
+      expect(second.pinned, isTrue);
+      expect(second.project, '/p/two');
+      expect(second.ownIssue, url);
+    });
+
+    test('searchAsync finds deep words as a whole store does, '
+        'without holding them', () async {
+      final disk = _CountingDisk();
+      putFile(
+        disk,
+        1,
+        bodyWithTail('alpha head', 'deepword deepword'),
+        created: DateTime(2026, 1, 1),
+      );
+      putFile(
+        disk,
+        2,
+        'deepword',
+        title: 'Beta',
+        created: DateTime(2026, 1, 2),
+      );
+      final store = StashStore(disk, lazyBodies: true);
+      await store.load();
+      // Synchronous search reads what is held (heads).
+      expect(store.search('deepword').map((n) => n.id), [2]);
+
+      final found = await store.searchAsync('deepword');
+      expect(found.map((n) => n.id), [1, 2]);
+      expect(store.bodyLoaded(1), isFalse);
+      expect(store.byId(1)!.body, isNot(contains('deepword deepword')));
+      // An empty query reads nothing.
+      final reads = disk.reads;
+      expect(
+        (await store.searchAsync('')).map((n) => n.id),
+        store.notes.map((n) => n.id),
+      );
+      expect(disk.reads, reads);
+
+      // The whole-text store agrees, order included.
+      final eagerDisk = MemoryStashDisk()
+        ..files.addAll(disk.files)
+        ..modified.addAll(disk.modified);
+      final eager = StashStore(eagerDisk);
+      await eager.load();
+      expect(eager.search('deepword').map((n) => n.id), [1, 2]);
+    });
+
+    test('update sees the text whole and keeps its tail', () async {
+      final disk = MemoryStashDisk();
+      putFile(disk, 1, bodyWithTail('first line', 'tailmarker'));
+      final store = StashStore(disk, lazyBodies: true);
+      await store.load();
+      String? seen;
+      await store.update(1, (note) {
+        seen = note.body;
+        note.title = 'New';
+      });
+      expect(seen, contains('tailmarker'));
+      final written = StashNote.decode(1, disk.files[1]!);
+      expect(written.title, 'New');
+      expect(written.body, contains('tailmarker'));
+    });
+
+    test('save of a note whose text was not touched keeps its tail',
+        () async {
+      const url = 'https://github.com/o/r/issues/9';
+      final disk = MemoryStashDisk();
+      putFile(disk, 1, bodyWithTail('first line', 'tailmarker'));
+      final store = StashStore(disk, lazyBodies: true);
+      await store.load();
+      final note = store.byId(1)!;
+      note.issues.add(const StashIssueLink(url: url));
+      await store.save(note, touch: false);
+      final written = StashNote.decode(1, disk.files[1]!);
+      expect(written.body, contains('tailmarker'));
+      expect(written.issues.map((link) => link.url), [url]);
+    });
+
+    test('save writes a text changed here as changed', () async {
+      final disk = MemoryStashDisk();
+      putFile(disk, 1, bodyWithTail('first line', 'tailmarker'));
+      final store = StashStore(disk, lazyBodies: true);
+      await store.load();
+      await store.ensureBody(1);
+      final note = store.byId(1)!..body = 'rewritten';
+      await store.save(note, touch: false);
+      expect(StashNote.decode(1, disk.files[1]!).body, 'rewritten');
+    });
+
+    test('merge joins whole texts and forgets the gone ones', () async {
+      final disk = MemoryStashDisk();
+      putFile(disk, 1, bodyWithTail('one', 'tailone'));
+      putFile(disk, 2, bodyWithTail('two', 'tailtwo'));
+      final store = StashStore(disk, lazyBodies: true);
+      await store.load();
+      final merged = await store.merge([2, 1]);
+      expect(merged!.body, contains('tailone'));
+      expect(merged.body, contains('tailtwo'));
+      expect(store.byId(2), same(merged));
+      expect(store.debugReadAtIds, isNot(contains(2)));
+      expect(store.debugWrittenAtIds, isNot(contains(2)));
+    });
+
+    test('delete leaves no remembered keys of the stash', () async {
+      const url = 'https://github.com/o/r/issues/7';
+      final disk = MemoryStashDisk();
+      final one = StashNote(
+        id: 1,
+        created: DateTime(2026, 1, 1),
+        body: bodyWithTail('one ![](1/a.png)', 'tailone'),
+        issue: url,
+      );
+      disk.files[1] = one.encode();
+      disk.modified[1] = DateTime(2026, 2, 1);
+      putFile(disk, 2, 'two ![](2/b.png)');
+      final store = StashStore(disk, lazyBodies: true);
+      await store.load();
+      await store.update(1, (note) => note.pinned = true);
+      expect(store.debugReadAtIds, contains(1));
+      expect(store.debugWrittenAtIds, contains(1));
+      store.pictureText[store.absolute('1/a.png')] = 'one text';
+      store.pictureText[store.absolute('2/b.png')] = 'two text';
+      store.pictureText['/stash/1/stray.png'] = 'stray';
+
+      await store.delete(1);
+
+      expect(store.byId(1), isNull);
+      expect(store.debugReadAtIds, isNot(contains(1)));
+      expect(store.debugWrittenAtIds, isNot(contains(1)));
+      expect(store.debugReadAtIds, contains(2));
+      expect(store.pictureText.containsKey(store.absolute('1/a.png')), isFalse);
+      expect(store.pictureText.containsKey('/stash/1/stray.png'), isFalse);
+      expect(store.pictureText[store.absolute('2/b.png')], 'two text');
+      expect(disk.files.containsKey(1), isFalse);
+      expect(store.ignoredIssues, contains(url));
+    });
+
+    test('discardIfBlank reads whole before calling it blank', () async {
+      final disk = MemoryStashDisk();
+      putFile(disk, 1, '${' ' * 6000}real text');
+      putFile(disk, 2, '   ');
+      final store = StashStore(disk, lazyBodies: true);
+      await store.load();
+      expect(store.byId(1)!.body, isEmpty);
+      await store.discardIfBlank(1);
+      expect(store.byId(1), isNotNull);
+      await store.discardIfBlank(2);
+      expect(store.byId(2), isNull);
+    });
+
+    test('headless keeps heads by default; lazyBodies false reads whole',
+        () async {
+      AppPlatform.debugHeadless = true;
+      addTearDown(() => AppPlatform.debugHeadless = null);
+      final disk = MemoryStashDisk();
+      putFile(disk, 1, bodyWithTail('first line', 'tailmarker'));
+      final headless = StashStore(disk);
+      await headless.load();
+      expect(headless.byId(1)!.body, isNot(contains('tailmarker')));
+
+      final eager = StashStore(disk, lazyBodies: false);
+      await eager.load();
+      expect(eager.byId(1)!.body, contains('tailmarker'));
+      expect(eager.bodyLoaded(1), isTrue);
+    });
+  });
+}
+
+/// A memory disk that serves heads, counting whole reads and head reads.
+class _CountingDisk extends MemoryStashDisk implements StashHeadDisk {
+  int reads = 0;
+  int heads = 0;
+
+  @override
+  Future<String?> read(int id) {
+    reads++;
+    return super.read(id);
+  }
+
+  @override
+  Future<String?> readHead(int id, {int bodyBytes = 4096}) async {
+    heads++;
+    final text = files[id];
+    if (text == null) return null;
+    final flat = text.replaceAll('\r\n', '\n');
+    final end = flat.indexOf('\n---', 4);
+    if (end < 0 || !flat.startsWith('---\n')) {
+      return flat.length <= bodyBytes ? flat : flat.substring(0, bodyBytes);
+    }
+    final afterClose = flat.indexOf('\n', end + 4);
+    final cut = afterClose + 1 + bodyBytes;
+    return cut >= flat.length ? flat : flat.substring(0, cut);
+  }
 }

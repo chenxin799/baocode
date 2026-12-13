@@ -7,6 +7,7 @@ import 'package:path/path.dart' as p;
 
 import '../../ide/ide_hover.dart';
 import '../../ide/ide_quick_input.dart' show IdeKeycap;
+import '../../platform/app_platform.dart';
 import '../../theme/app_theme.dart';
 import '../../theme/codicons.dart';
 import '../../theme/material_file_icons.dart';
@@ -292,26 +293,43 @@ class _MarkdownViewState extends State<MarkdownView> {
   /// scrolled out of the history and back (the minimap scrubbed through
   /// it, back and forth) is not parsed again. Its nodes are only read.
   static final Map<String, List<md.Node>> _parsed = {};
-  static const _parsedKept = 480;
-  static const _parsedMaxChars = 2 * 1024 * 1024;
+
+  /// How many parsed texts, and how many characters of them, are kept:
+  /// headless keeps far fewer (no window scrolls back through them),
+  /// the desktop as before.
+  static int get _parsedKept => AppPlatform.isHeadless ? 32 : 480;
+  static int get _parsedMaxChars =>
+      AppPlatform.isHeadless ? 128 * 1024 : 2 * 1024 * 1024;
   static int _parsedChars = 0;
 
   /// [text] parsed, as lately if it was; kept for later if [keep] (not as a
   /// reply streams in: each would be kept a moment, the others pushed out).
   static List<md.Node> _parse(String text, {required bool keep}) {
-    if (_parsed.remove(text) case final nodes?) return _parsed[text] = nodes;
+    if (_parsed.remove(text) case final nodes?) {
+      _parsed[text] = nodes;
+      _trimParsed();
+      return nodes;
+    }
     final nodes = MarkdownView._document.parse(text);
     if (endsInOpenFence(text)) _markWriting(nodes);
     if (keep && text.length <= _parsedMaxChars ~/ 4) {
       _parsed[text] = nodes;
       _parsedChars += text.length;
-      while (_parsed.length > _parsedKept || _parsedChars > _parsedMaxChars) {
-        final oldest = _parsed.keys.first;
-        _parsed.remove(oldest);
-        _parsedChars -= oldest.length;
-      }
+      _trimParsed();
     }
     return nodes;
+  }
+
+  /// Drops the oldest kept texts until the count and the characters are
+  /// within [_parsedKept] and [_parsedMaxChars]: a text dropped here is
+  /// simply parsed again when it next shows.
+  static void _trimParsed() {
+    while (_parsed.isNotEmpty &&
+        (_parsed.length > _parsedKept || _parsedChars > _parsedMaxChars)) {
+      final oldest = _parsed.keys.first;
+      _parsed.remove(oldest);
+      _parsedChars -= oldest.length;
+    }
   }
 
   Widget _buildBlocks(BuildContext context, _Segment segment) {
@@ -389,6 +407,31 @@ class _MarkdownViewState extends State<MarkdownView> {
       builder: (context, _) => blocks(context),
     );
   }
+}
+
+/// The parse cache's limits and holdings: what a test asserts the
+/// headless tightening against, parses through, and clears between
+/// tests sharing the static cache.
+@visibleForTesting
+int get debugParsedKept => _MarkdownViewState._parsedKept;
+
+@visibleForTesting
+int get debugParsedMaxChars => _MarkdownViewState._parsedMaxChars;
+
+@visibleForTesting
+int get debugParsedCount => _MarkdownViewState._parsed.length;
+
+@visibleForTesting
+int get debugParsedChars => _MarkdownViewState._parsedChars;
+
+@visibleForTesting
+List<md.Node> debugParseMarkdown(String text) =>
+    _MarkdownViewState._parse(text, keep: true);
+
+@visibleForTesting
+void debugClearParsedMarkdown() {
+  _MarkdownViewState._parsed.clear();
+  _MarkdownViewState._parsedChars = 0;
 }
 
 /// [data] cut into segments to parse each on its own, the same blocks as

@@ -126,6 +126,24 @@ class DataBotFolders implements BotFolders {
     }
   }
 
+  /// [bytes] added at [path]'s end, its folder made if needed; what is
+  /// there kept as it was.
+  void appendFile(String path, Uint8List bytes) {
+    if (bytes.isEmpty) return;
+    try {
+      final file = File(path);
+      file.parent.createSync(recursive: true);
+      final raf = file.openSync(mode: FileMode.append);
+      try {
+        raf.writeFromSync(bytes);
+      } finally {
+        raf.closeSync();
+      }
+    } on FileSystemException {
+      // Left as it was.
+    }
+  }
+
   @override
   void deleteFile(String path) {
     try {

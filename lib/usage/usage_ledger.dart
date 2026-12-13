@@ -348,10 +348,40 @@ class UsageLedger extends ChangeNotifier {
   /// Today's days already read whole from [storage] into [_live].
   final Set<String> _liveLoaded = {};
 
+  /// The days held in [_live], and the keys held for them in [_labeled]
+  /// and [_titles]: only today's, once a day has passed. For tests: what
+  /// a day leaves resident is otherwise unseeable.
+  @visibleForTesting
+  ({Set<String> live, Set<String> labeled, Set<String> titles})
+  get residentForTesting => (
+    live: {..._live.keys},
+    labeled: {..._labeled},
+    titles: {..._titles.keys},
+  );
+
+  /// Reads of [_readDays] awaiting [UsageStorage.read]: while one runs it
+  /// holds [_live] lengths taken beforehand, so a day crossing under it
+  /// is dropped only by the next [record] or read.
+  int _inFlightReads = 0;
+
+  /// Drops what only today's calls need: other days in [_live], and their
+  /// `day/...` keys in [_labeled] and [_titles]. Their calls are kept on
+  /// disk by then ([flush] precedes every read of them), so they are read
+  /// back into [_decoded] as they were; [_unwritten] is left, its lines
+  /// yet to be written: [flush] writes them first.
+  void _dropStaleDays(String today) {
+    _live.removeWhere((day, _) => day != today);
+    _liveLoaded.removeWhere((day) => day != today);
+    final prefix = '$today/';
+    _labeled.removeWhere((key) => !key.startsWith(prefix));
+    _titles.removeWhere((key, _) => !key.startsWith(prefix));
+  }
+
   /// Keeps [call], unless calls are not kept; and its [trace], where it
   /// was followed whole.
   void record(UsageCall call, {UsageTrace? trace}) {
     if (!enabled) return;
+    if (_inFlightReads == 0) _dropStaleDays(dayOf(_clock()));
     final day = dayOf(call.at);
     if (trace != null && call.traceId != null) {
       storage.writeTrace(day, trace.id, trace.toJson());
@@ -519,7 +549,11 @@ class UsageLedger extends ChangeNotifier {
 
   Future<List<UsageCall>> _readDays(List<String> days) async {
     final today = dayOf(_clock());
-    _liveLoaded.removeWhere((day) => day != today);
+    if (_inFlightReads == 0) {
+      _dropStaleDays(today);
+    } else {
+      _liveLoaded.removeWhere((day) => day != today);
+    }
     final missing = [
       for (final day in days)
         if (!_decoded.containsKey(day) &&
@@ -532,7 +566,13 @@ class UsageLedger extends ChangeNotifier {
         for (final day in missing)
           if (day == today) day: _live[day]?.length ?? 0,
       };
-      final read = await storage.read(missing);
+      _inFlightReads++;
+      List<UsageCall> read;
+      try {
+        read = await storage.read(missing);
+      } finally {
+        _inFlightReads--;
+      }
       final byDay = <String, List<UsageCall>>{};
       for (final call in read) {
         (byDay[dayOf(call.at)] ??= []).add(call);
