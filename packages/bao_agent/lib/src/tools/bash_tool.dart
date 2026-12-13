@@ -37,6 +37,7 @@ class BashTool extends Tool {
 - Do not use it to read or change files (cat, head, tail, sed, awk, echo): Read, Edit and Write do that better, and the user can follow them. Use it for that only when nothing else will do, or the user asked for it.
 ${_shellNote(session)}- ${_search(session)} Keep a search narrow (a folder, a file type) and its output short (`-l`, `| head`).
 - What a command prints is shown to you, not always to the user: say what matters in your reply.
+- When what a command prints is longer than the limit, the whole of it is kept in a file whose path the result gives, and only its head and tail are shown: read that file with Read (offset and limit) to see the middle.
 - `timeout` is in milliseconds: ${defaultTimeout.inMilliseconds} unless given, at most ${maxTimeout.inMilliseconds} in the foreground.
 - `run_in_background` starts it detached: it runs on across turns, and you are woken when it ends. `timeout` then bounds how long it may run (${defaultBackgroundTimeout.inMilliseconds} unless given, at most ${maxBackgroundTimeout.inMilliseconds}): at that limit it is stopped, and you are told. It needs no `&`.
 
@@ -278,11 +279,26 @@ ${_shellNote(session)}- ${_search(session)} Keep a search narrow (a folder, a fi
     final maxOutput =
         asInt(session.environment['BASH_MAX_OUTPUT_LENGTH']) ??
         defaultMaxOutput;
-    final stdout = _truncate(_trimEnd(running.stdout.toString()), maxOutput);
-    final stderr = _truncate(_trimEnd(running.stderr.toString()), maxOutput);
+    final rawStdout = _trimEnd(running.stdout.toString());
+    final rawStderr = _trimEnd(running.stderr.toString());
+    final stdout = _truncate(rawStdout, maxOutput);
+    final stderr = _truncate(rawStderr, maxOutput);
+    // What did not fit is kept whole in a file the model can read back:
+    // the middle of a long output (where the error usually is) is not
+    // lost, only not shown. The folder is the session's tasks folder,
+    // which Read may read without asking (see AgentSession.internalReadable).
+    String? outputFile;
+    if (rawStdout.length > maxOutput || rawStderr.length > maxOutput) {
+      outputFile = _spillOutput(session, rawStdout, rawStderr);
+    }
     final parts = <String>[
       if (stdout.isNotEmpty) stdout,
       if (stderr.isNotEmpty) stderr,
+      if (outputFile != null)
+        'Full output (${rawStdout.length + rawStderr.length} characters, '
+            '${_lineCount(rawStdout) + _lineCount(rawStderr)} lines) written '
+            'to: $outputFile. Read that file (with offset and limit) to see '
+            'the part not shown above.',
     ];
     var text = parts.join('\n');
     if (timedOut) {
@@ -307,6 +323,7 @@ ${_shellNote(session)}- ${_search(session)} Keep a search narrow (a folder, a fi
         'isImage': false,
         'exitCode': code,
         if (timedOut) 'timedOut': true,
+        'outputFile': ?outputFile,
       },
     );
   }
@@ -392,6 +409,35 @@ ${_shellNote(session)}- ${_search(session)} Keep a search narrow (a folder, a fi
         .allMatches(text.substring(max ~/ 2, text.length - max ~/ 2))
         .length;
     return '$head\n\n... [$dropped lines truncated] ...\n\n$tail';
+  }
+
+  /// How many lines [text] has, for the spill note: the last line counts
+  /// though the output did not end with a newline.
+  static int _lineCount(String text) =>
+      text.isEmpty ? 0 : '\n'.allMatches(text).length + 1;
+
+  /// Writes the whole [stdout] and [stderr] (the first, then the second,
+  /// as they are shown) to a fresh file in the session's tasks folder and
+  /// gives its path; null when the folder cannot be made or written, so
+  /// the result is then the truncated preview alone, as before.
+  static String? _spillOutput(
+    AgentSession session,
+    String stdout,
+    String stderr,
+  ) {
+    try {
+      final dir = Directory(session.tasks.outputDir);
+      dir.createSync(recursive: true);
+      final file = File(p.join(dir.path, 'bash-${randomId(10)}.output'));
+      final body = [
+        if (stdout.isNotEmpty) stdout,
+        if (stderr.isNotEmpty) stderr,
+      ].join('\n');
+      file.writeAsStringSync(body);
+      return file.path;
+    } on FileSystemException {
+      return null;
+    }
   }
 }
 
