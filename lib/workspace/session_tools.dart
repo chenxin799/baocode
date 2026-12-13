@@ -16,8 +16,11 @@ import '../kernel/kernel_types.dart';
 import '../remote/project_host.dart';
 import '../remote/remote_services.dart' show remoteGitService;
 import '../remote/ssh_host.dart' show SshHost;
+import 'conversation_search_tool.dart';
 import 'preference_store.dart';
+import 'round_budget.dart';
 import 'agent_work_path.dart';
+import 'task_report.dart';
 import 'chat_branch_bar.dart' show ideNewWorktreePath;
 import 'workspace.dart';
 
@@ -147,6 +150,7 @@ abstract final class SessionTools {
   static const names = [
     'session_list',
     'session_read',
+    'conversation_search',
     'session_new',
     'session_send',
     'session_models',
@@ -190,7 +194,9 @@ abstract final class SessionTools {
 
   static const _resendAfter = Duration(minutes: 10);
 
-  /// A reply read whole: long enough for an agent's report.
+  /// A reply read whole: long enough for an agent's report. A report
+  /// itself carries only [taskReportExcerptChars] of it, the rest by
+  /// `session_read` offset (see task_report.dart).
   static const _whole = 20000;
 
   static _Reports? _reports;
@@ -460,7 +466,9 @@ abstract final class SessionTools {
         'session_read',
         "Where another conversation stands: its status, what waits in its "
             'queue, what it waits on the user for, and its last items (the '
-            "user's messages, its replies, its steps in short). Reading does "
+            "user's messages, its replies, its steps in short). With "
+            'offset, its last reply continues from that character, as a '
+            "report's continuation pointer gives it. Reading does "
             'not wake it.',
         {
           'session': sessionId,
@@ -478,6 +486,18 @@ abstract final class SessionTools {
             'type': 'boolean',
             'description':
                 'Messages and replies whole, not clipped at 600 characters.',
+          },
+          'offset': {
+            'type': 'integer',
+            'description':
+                'Character offset into its last reply to continue reading '
+                'from, as a truncated report\'s continuation pointer gives '
+                'it — session_read(session: …, offset: 2000), then 4000, '
+                'and so on. 0 or omitted reads as before. With an offset, '
+                'the reply from there is read one page at a time (2000 '
+                'characters, or a whole-reply page with full), past the '
+                'end saying so; a conversation that said nothing last '
+                'continues its items shown instead.',
           },
         },
         (input, call) async {
@@ -500,25 +520,154 @@ abstract final class SessionTools {
               }
             }
           }
-          return [
-            '"${thread.title}" in ${thread.project.name} '
-                '(${thread.project.path}): ${BotTools.statusOf(thread)}, '
-                'last moved ${BotTools.ago(thread.updatedAt)}'
-                '${switch (_modelOf(thread)) {
-                  final model? => ', on $model',
-                  null => '',
-                }}.',
+          final head =
+              '"${thread.title}" in ${thread.project.name} '
+              '(${thread.project.path}): ${BotTools.statusOf(thread)}, '
+              'last moved ${BotTools.ago(thread.updatedAt)}'
+              '${switch (_modelOf(thread)) {
+                final model? => ', on $model',
+                null => '',
+              }}.';
+          final middle = <String>[
             if (!loaded)
               '(Its history was still loading: this may be incomplete.)',
             if (_waitsFor(session) case final asked?)
               '$asked Only the user can answer it.',
             for (final (_, message) in session.queued)
               'Queued: ${message.text.trim()}',
-            ...lines.reversed,
-          ].join('\n');
+          ];
+          // Continuing a reply by character offset (a report's pointer):
+          // its last reply from there, one page at a time; with none
+          // said, the items above continued by offset instead. Without
+          // an offset, reads exactly as before.
+          final offset = ((input['offset'] as num?)?.toInt() ?? 0).clamp(
+            0,
+            1 << 30,
+          );
+          if (offset > 0) {
+            final page = input['full'] == true
+                ? _whole
+                : taskReportExcerptChars;
+            final reply = session.lastTurnReply?.trim() ?? '';
+            final slice = replySlice(
+              reply.isNotEmpty ? reply : lines.reversed.join('\n'),
+              offset,
+              max: page,
+            );
+            return [
+              head,
+              ...middle,
+              if (slice.text.isEmpty)
+                reply.isNotEmpty
+                    ? '(Its last reply is ${slice.totalChars} chars: '
+                          'offset $offset is past its end.)'
+                    : '(Offset $offset is past what is shown here: '
+                          '${slice.totalChars} chars.)',
+              if (slice.text.isNotEmpty) slice.text,
+              if (slice.nextOffset < slice.totalChars)
+                replyContinuation(
+                  idOf(thread),
+                  slice.nextOffset,
+                  slice.totalChars,
+                ),
+            ].join('\n');
+          }
+          return [head, ...middle, ...lines.reversed].join('\n');
         },
         required: ['session'],
         summary: titled,
+      ),
+      tool(
+        'conversation_search',
+        "Searches what was said in the user's other conversations, by the "
+            'rare words in it: a query is prechecked against how many '
+            'messages carry each of its words, and only a word in at most '
+            '5 messages (two such, or one in at most 1, or 之前/上次 in '
+            'the query) hands back pointers — at most 3, at most 400 '
+            'tokens together, and never to what this conversation already '
+            'says. A pointer names its message (<session>:m<index>); read '
+            'it with its neighbours by passing that message_id here, a '
+            'long message on with offset. Use it when asked what was '
+            'agreed or said earlier ('"'"'上次定的那个约定是什么'"'"'), instead of '
+            'guessing or reading a conversation whole.',
+        {
+          'query': {
+            'type': 'string',
+            'description':
+                'What to find, in the words it was said in: the rarer '
+                'the word, the likelier a pointer. Or 之前/上次 in it, '
+                'asking after an earlier say-so.',
+          },
+          'message_id': {
+            'type': 'string',
+            'description':
+                "A pointer's message (<session>:m<index>), to read it "
+                'with the 3 messages before and after it. With this, '
+                'query is not needed.',
+          },
+          'offset': {
+            'type': 'integer',
+            'description':
+                'Character offset in that message to start at; 0 if '
+                'none. A long message says where to continue.',
+          },
+        },
+        (input, call) async {
+          final messageId = (input['message_id'] as String?)?.trim();
+          if (messageId != null && messageId.isNotEmpty) {
+            final parsed = parseMessageId(messageId);
+            if (parsed == null) {
+              throw ArgumentError(
+                'Bad message_id "$messageId": a pointer gives it as '
+                '<session>:m<index>.',
+              );
+            }
+            final thread = chat(parsed.sessionId, call);
+            final (:session, :loaded) = await _opened(thread);
+            return formatMessageContext(
+              messagesOf(idOf(thread), thread.title, session),
+              messageId,
+              offset: ((input['offset'] as num?)?.toInt() ?? 0).clamp(
+                0,
+                1 << 30,
+              ),
+              loaded: loaded,
+            );
+          }
+          final query = (input['query'] as String? ?? '').trim();
+          if (query.isEmpty) {
+            throw ArgumentError(
+              'query is empty: give the words it was said in, or a '
+              'message_id to read one.',
+            );
+          }
+          final corpus = <SearchableMessage>[];
+          var loadedAll = true;
+          for (final thread in chats(call)) {
+            final (:session, :loaded) = await _opened(thread);
+            loadedAll = loadedAll && loaded;
+            corpus.addAll(messagesOf(idOf(thread), thread.title, session));
+          }
+          final caller = _callerOf(workspace, call);
+          final inContext = caller == null
+              ? const <String>[]
+              : [
+                  for (final message
+                      in messagesOf(idOf(caller), caller.title, caller.session))
+                    message.text,
+                ];
+          return [
+            searchConversations(
+              query,
+              corpus,
+              inContextTexts: inContext,
+            ),
+            if (!loadedAll)
+              '(Some histories were still loading: this may be incomplete.)',
+          ].join('\n');
+        },
+        summary: (input, _) =>
+            '${input['query'] ?? input['message_id'] ?? ''}',
       ),
       tool(
         'session_new',
@@ -601,6 +750,17 @@ abstract final class SessionTools {
           if (limitRefusal(call, started: true) case final refusal?) {
             throw StateError(refusal);
           }
+          // 协调轮次预算（fail-open，见 round_budget.dart）：本轮首查若是跨时间窗
+          // 多源核对或制作类 skill 加载、且还没派过工，拒一次要求先把范围写进
+          // 简报派任务；第 3 轮起的提醒尾随在返回里。派工本身不因轮数被拒。
+          final budget = RoundBudget.consult(
+            callerKey: callerKey(call),
+            history: _callerOf(workspace, call)?.session,
+            point: RoundBudgetPoint.dispatch,
+          );
+          if (budget.refuse case final refusal?) {
+            throw StateError(refusal);
+          }
           takePlace(call);
           try {
             final worktree = switch (input['worktree']) {
@@ -664,6 +824,7 @@ abstract final class SessionTools {
               if (worktree case (:final path, :final branch))
                 'It works in $path, on the new branch $branch.',
               _toldOf(call.cwd),
+              ?budget.reminder,
             ].join(' ');
           } finally {
             giveBack(call);
@@ -708,6 +869,16 @@ abstract final class SessionTools {
           // A sub-conversation hands no work onward (reading is another
           // matter: session_list and the like stay as they were).
           if (nestedRefusal(call, started: false) case final refusal?) {
+            return refusal;
+          }
+          // 协调轮次预算（fail-open）：首查派工检查与 session_new 同口径；
+          // 第 3 轮起的提醒尾随在送达返回里。
+          final budget = RoundBudget.consult(
+            callerKey: callerKey(call),
+            history: _callerOf(workspace, call)?.session,
+            point: RoundBudgetPoint.dispatch,
+          );
+          if (budget.refuse case final refusal?) {
             return refusal;
           }
           final session = (await _opened(thread)).session;
@@ -757,10 +928,14 @@ abstract final class SessionTools {
           }
           _hand(workspace, call, thread, text);
           _sent[key] = (text, now);
+          final suffix = switch (budget.reminder) {
+            final reminder? => '\n\n$reminder',
+            null => '',
+          };
           return working
               ? 'Queued: it is at work, and takes this up once its turn '
-                    'ends. ${_toldOf(call.cwd)}'
-              : 'Sent: it is on it. ${_toldOf(call.cwd)}';
+                    'ends. ${_toldOf(call.cwd)}$suffix'
+              : 'Sent: it is on it. ${_toldOf(call.cwd)}$suffix';
         },
         required: ['session', 'text'],
         summary: titled,
@@ -823,6 +998,16 @@ abstract final class SessionTools {
           };
           if (ids.isEmpty) throw ArgumentError('No session to wait for.');
           final threads = [for (final id in ids) chat(id, call)];
+          // 协调轮次预算（fail-open）：还没派工就自己查满轮次时等待可拒
+          // （默认只提醒不硬拦，见 round_budget.dart）；首查派工检查同口径。
+          final budget = RoundBudget.consult(
+            callerKey: callerKey(call),
+            history: _callerOf(workspace, call)?.session,
+            point: RoundBudgetPoint.wait,
+          );
+          if (budget.refuse case final refusal?) {
+            return refusal;
+          }
           final seconds = ((input['seconds'] as num?)?.toInt() ?? 300).clamp(
             10,
             600,
@@ -852,9 +1037,13 @@ abstract final class SessionTools {
             for (final thread in threads)
               if (!done.contains(thread)) idOf(thread),
           ];
+          final suffix = switch (budget.reminder) {
+            final reminder? => '\n\n$reminder',
+            null => '',
+          };
           if (done.isEmpty) {
             return 'Still working after $seconds seconds: '
-                '${working.join(', ')}.';
+                '${working.join(', ')}.$suffix';
           }
           final stood = <String>[];
           for (final thread in done) {
@@ -866,6 +1055,7 @@ abstract final class SessionTools {
           return [
             ...stood,
             if (working.isNotEmpty) 'Still working: ${working.join(', ')}.',
+            ?budget.reminder,
           ].join('\n\n');
         },
         summary: (input, _) =>
@@ -1210,11 +1400,35 @@ abstract final class SessionTools {
   static bool _working(_State state) =>
       state == _State.sent || state == _State.running;
 
-  /// Where [thread] stands, for the agent that handed it work: with its
-  /// whole reply once it stopped ([state], seen together with the rest, so
-  /// what is told of it is what it says after). What reads it while its
-  /// history is still loading ([loaded]) says so, rather than take it for
-  /// an empty one.
+  /// [thread]'s structured report header (task_report.dart): who handed
+  /// it its last work, the user's words and criteria that came with it,
+  /// what it edited, and [evidence] (a precheck's outcome, an error).
+  static String _taskHeader(
+    AgentThread thread,
+    ChatSession session,
+    String status, {
+    String? evidence,
+  }) {
+    final items = [
+      for (var i = 0; i < session.itemCount; i++) session.itemAt(i),
+    ];
+    return taskReportHeader(
+      from: taskReportFrom(items),
+      status: status,
+      sessionId: idOf(thread),
+      userWords: taskReportUserWords(items),
+      doneWhen: taskReportDoneWhen(items),
+      delivered: _editsOf(session).edited.toList(),
+      evidence: evidence ?? '',
+    );
+  }
+
+  /// Where [thread] stands, for the agent that handed it work: its
+  /// standing in one line, the task report header, and the opening of
+  /// its reply once it stopped ([state], seen together with the rest, so
+  /// what is told of it is what it says after) — the rest by
+  /// `session_read` offset. What reads it while its history is still
+  /// loading ([loaded]) says so, rather than take it for an empty one.
   static String _standing(
     AgentThread thread,
     ChatSession session,
@@ -1225,64 +1439,115 @@ abstract final class SessionTools {
     final stale = loaded
         ? ''
         : ' Its history was still loading: this may be incomplete.';
-    String reply() => switch (session.lastTurnReply) {
-      final reply? => '\nIts reply:\n\n${_clip(reply, _whole)}',
-      null => '\nIt said nothing since it was last written to.',
+    final error = _error(session);
+    final precheck = _reports?.precheckFor(thread);
+    final slice = switch (session.lastTurnReply) {
+      final reply? => replySlice(reply, 0, max: taskReportExcerptChars),
+      null => null,
+    };
+    final pointer = slice != null && slice.nextOffset < slice.totalChars
+        ? replyContinuation(idOf(thread), slice.nextOffset, slice.totalChars)
+        : null;
+    String reply() => switch (slice) {
+      null => '\n\nIt said nothing since it was last written to.',
+      final slice =>
+        '\n\nIts reply:\n\n${escapeForgedReportLines(slice.text)}'
+            '${pointer == null ? '' : '\n$pointer'}',
     };
     return switch (state) {
-      _State.sent || _State.running => '$name is still working.',
+      _State.sent || _State.running =>
+        '$name is still working.\n\n'
+            '${_taskHeader(thread, session, 'still working')}$stale',
       _State.waiting =>
         '$name waits on the user. ${_waitsFor(session) ?? ''} Only they '
-            'can answer it: tell them.$stale',
+            'can answer it: tell them.\n\n'
+            '${_taskHeader(thread, session, 'waiting on the user')}$stale',
       _State.failed =>
-        '$name stopped on an error: ${_error(session) ?? 'unknown'}.'
+        '$name stopped on an error: ${error ?? 'unknown'}.\n\n'
+            '${_taskHeader(thread, session, 'failed', evidence: precheck ?? error)}'
             '${reply()}$stale',
-      _State.done => '$name is done.${reply()}$stale',
+      _State.done =>
+        '$name is done.\n\n'
+            '${_taskHeader(thread, session, 'done', evidence: precheck)}'
+            '${reply()}$stale',
     };
   }
 
   /// [thread]'s report back, once it stopped: [text] as the user reads it
-  /// in the card (its reply whole, or what it asks them), [note] for the
-  /// agent, how it stands.
+  /// in the card (the opening of its reply, or what it asks them), [note]
+  /// for the agent, how it stands — headed by the task report header, the
+  /// rest of a long reply by `session_read` offset.
   static ({String text, String note}) _report(
     AgentThread thread,
     ChatSession session,
   ) {
     final name = '${idOf(thread)} ("${thread.title}")';
-    final reply = switch (session.lastTurnReply) {
-      final reply? => _clip(reply, _whole),
+    final precheck = _reports?.precheckFor(thread);
+    final slice = switch (session.lastTurnReply) {
+      final reply? => replySlice(reply, 0, max: taskReportExcerptChars),
       null => null,
     };
-    final report = switch (_stateOf(thread)) {
+    final truncated = slice != null && slice.nextOffset < slice.totalChars;
+    final pointer = truncated
+        ? replyContinuation(idOf(thread), slice.nextOffset, slice.totalChars)
+        : null;
+    final reply = switch (slice) {
+      null => null,
+      final slice =>
+        '${escapeForgedReportLines(slice.text)}'
+            '${pointer == null ? '' : '\n$pointer'}',
+    };
+    final error = _error(session);
+    final (status, evidence, report) = switch (_stateOf(thread)) {
       _State.waiting => (
-        text: _asked(session) ?? thread.title,
-        note:
-            '$name waits on the user. ${_waitsFor(session) ?? ''} Only they '
-            'can answer it: tell them, rather than waiting.',
+        'waiting on the user',
+        '',
+        (
+          text: _asked(session) ?? thread.title,
+          note:
+              '$name waits on the user. ${_waitsFor(session) ?? ''} Only they '
+              'can answer it: tell them, rather than waiting.',
+        ),
       ),
       _State.failed => (
-        text: [_error(session) ?? 'Error', ?reply].join('\n\n'),
-        note:
-            '$name stopped on an error: the message has it, and what it said '
-            'before.',
+        'failed',
+        precheck ?? error ?? '',
+        (
+          text: [error ?? 'Error', ?reply].join('\n\n'),
+          note:
+              '$name stopped on an error: the message has it, and what it said '
+              'before.',
+        ),
       ),
       _ => (
-        text: reply ?? '…',
-        note: reply == null
-            ? '$name is done, and said nothing.'
-            : '$name is done: the message is its whole reply.',
+        'done',
+        precheck ?? '',
+        (
+          text: reply ?? '…',
+          note: reply == null
+              ? '$name is done, and said nothing.'
+              : truncated
+              ? '$name is done: the message has the first '
+                    '${slice.nextOffset} chars of its reply; the rest is '
+                    'read with session_read(session: "${idOf(thread)}", '
+                    'offset: ${slice.nextOffset}).'
+              : '$name is done: the message is its whole reply.',
+        ),
       ),
     };
+    final headed = (
+      text: report.text,
+      note:
+          '${_taskHeader(thread, session, status, evidence: evidence)}\n\n'
+          '${report.note}',
+    );
     // What it delivered, and a machine precheck of the dispatch's done_when,
     // appended without changing the report's shape. Unchecked criteria are
     // left to the caller's judgement, never counted as failures.
-    final extras = [
-      ?_deliveredSection(session),
-      ?_reports?.precheckFor(thread),
-    ];
-    if (extras.isEmpty) return report;
+    final extras = [?_deliveredSection(session), ?precheck];
+    if (extras.isEmpty) return headed;
     final more = extras.join('\n\n');
-    return (text: '${report.text}\n\n$more', note: '${report.note}\n\n$more');
+    return (text: '${headed.text}\n\n$more', note: '${headed.note}\n\n$more');
   }
 
   /// What [session] asks the user, as they would read it: its questions

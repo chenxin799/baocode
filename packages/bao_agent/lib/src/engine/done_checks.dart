@@ -211,6 +211,89 @@ String? matchDeliverable(String file, List<String> delivered) {
 
 String _megabytes(int bytes) => '${(bytes / 1024 / 1024).toStringAsFixed(1)} MB';
 
+String _size(int bytes) => bytes >= 1024 * 1024
+    ? _megabytes(bytes)
+    : '${(bytes / 1024).toStringAsFixed(1)} KB';
+
+/// How much delivery a report carries, by its file count and total bytes:
+/// a light delivery is settled by its scope and the machine conclusions
+/// alone, a heavy one is where a reader samples instead of trusting.
+enum DeliveryTier {
+  light('light'),
+  standard('standard'),
+  heavy('heavy');
+
+  const DeliveryTier(this.label);
+
+  final String label;
+}
+
+/// A delivery at or over this many bytes is heavy, however few files it has.
+const int heavyDeliveryBytes = 200 * 1024;
+
+/// At or over this many files, a delivery totalling at least
+/// [heavyDeliveryManyFilesBytes] is likewise heavy.
+const int heavyDeliveryFileCount = 20;
+
+/// The byte floor of the many-files heavy rule; below it (and below
+/// [heavyDeliveryFileCount] files) a delivery is light.
+const int heavyDeliveryManyFilesBytes = 100 * 1024;
+
+/// The tier of a delivery of [fileCount] files totalling [totalBytes]:
+/// heavy at [heavyDeliveryBytes] or more, or at least
+/// [heavyDeliveryFileCount] files totalling at least
+/// [heavyDeliveryManyFilesBytes]; light below both the many-files count
+/// and that byte floor; standard in between.
+DeliveryTier deliveryTierFor({
+  required int fileCount,
+  required int totalBytes,
+}) {
+  if (totalBytes >= heavyDeliveryBytes ||
+      (fileCount >= heavyDeliveryFileCount &&
+          totalBytes >= heavyDeliveryManyFilesBytes)) {
+    return DeliveryTier.heavy;
+  }
+  if (fileCount < heavyDeliveryFileCount &&
+      totalBytes < heavyDeliveryManyFilesBytes) {
+    return DeliveryTier.light;
+  }
+  return DeliveryTier.standard;
+}
+
+/// The size of a delivery: how many files, how many bytes, and the tier
+/// that puts it in. Callers that know what was delivered (the files a
+/// check resolved against, the files an agent edited) pass one to
+/// [precheckSection] so the report states its scope and tier.
+class DeliveryScope {
+  const DeliveryScope({required this.fileCount, required this.totalBytes});
+
+  final int fileCount;
+  final int totalBytes;
+
+  DeliveryTier get tier =>
+      deliveryTierFor(fileCount: fileCount, totalBytes: totalBytes);
+
+  /// The files at [paths] that exist under [cwd] (relative paths resolve
+  /// against it), counted and sized; missing paths count for nothing.
+  factory DeliveryScope.ofDeliveredFiles(List<String> paths, String cwd) {
+    var files = 0;
+    var bytes = 0;
+    for (final path in paths) {
+      final name = p.isAbsolute(path)
+          ? path
+          : p.normalize(p.join(cwd, path));
+      if (FileSystemEntity.typeSync(name) != FileSystemEntityType.file) {
+        continue;
+      }
+      files++;
+      bytes += File(name).statSync().size;
+    }
+    return DeliveryScope(fileCount: files, totalBytes: bytes);
+  }
+
+  String describe() => '$fileCount file(s), ${_size(totalBytes)}';
+}
+
 class _Large {
   const _Large(this.bytes);
   final int bytes;
@@ -319,16 +402,55 @@ List<DoneCheckResult> runDoneChecks(
 /// The machine-precheck section appended to a dispatch report. Null when
 /// there are no machine-checkable criteria, so calls without `done_when` keep
 /// their old report unchanged.
-String? precheckSection(List<DoneCheckResult> results) {
+///
+/// A criterion the machine actually checked (passed or failed, not
+/// unchecked) is marked machine-checked: it is settled and needs no further
+/// judgement. Unchecked criteria are left to the reader, as before. When
+/// [scope] is given, the header states the delivery's scope and tier — a
+/// light delivery gets its scope and these machine conclusions only — and
+/// the section closes with the machine conclusion counts.
+String? precheckSection(
+  List<DoneCheckResult> results, {
+  DeliveryScope? scope,
+}) {
   if (results.isEmpty) return null;
   final lines = [
     for (final result in results)
       '- ${result.criterion}: ${switch (result.unchecked) {
         true => 'unchecked（${result.detail}）',
-        false when result.passed => 'passed',
-        false => 'failed（${result.detail}）',
+        false when result.passed =>
+          'passed (machine-checked; do not re-judge)',
+        false =>
+          'failed（${result.detail}） (machine-checked; do not re-judge)',
       }}',
   ];
-  return 'Machine precheck (unchecked means the file could not be read; judge '
-      'those yourself, they are not failures):\n${lines.join('\n')}';
+  final header = scope == null
+      ? 'Machine precheck (unchecked means the file could not be read; judge '
+            'those yourself, they are not failures):'
+      : _precheckHeader(scope);
+  final checked = results.where((result) => !result.unchecked).length;
+  final passed = results
+      .where((result) => !result.unchecked && result.passed)
+      .length;
+  final conclusion = scope == null
+      ? ''
+      : '\nMachine conclusion: $checked checked ($passed passed, '
+            '${checked - passed} failed), ${results.length - checked} unchecked.';
+  return '$header\n${lines.join('\n')}$conclusion';
+}
+
+/// The precheck header for a known delivery: its tier and scope first, so
+/// a light delivery is read as scope plus machine conclusions only.
+String _precheckHeader(DeliveryScope scope) {
+  final settled =
+      'machine-checked items are settled and need no further judgement; '
+      'unchecked items are yours to judge, they are not failures';
+  return switch (scope.tier) {
+    DeliveryTier.light =>
+      'Machine precheck (light delivery: ${scope.describe()}; scope and '
+          'machine conclusions only — $settled):',
+    final tier =>
+      'Machine precheck (${tier.label} delivery: ${scope.describe()}; '
+          '$settled):',
+  };
 }
