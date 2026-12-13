@@ -7,6 +7,8 @@ import 'package:flutter/material.dart';
 import 'package:path/path.dart' as p;
 
 import '../../base/step_clock.dart';
+import '../../platform/app_platform.dart';
+import '../../platform/memory_budget.dart';
 import '../../theme/app_theme.dart';
 import '../chat_models.dart';
 import '../side_panel/file_link.dart';
@@ -652,6 +654,56 @@ abstract final class ChatFileImageCache {
   /// Past this an image is not read to be shown inline in a message.
   static const maxBytes = 20 << 20;
 
+  /// How many reads are kept at most, whichever their size.
+  static const _maxEntries = 24;
+
+  /// Total bytes of loaded images kept at most: headless, the image
+  /// cache's own budget ([MemoryBudget.imageCacheBytes]), so the bytes
+  /// held here go when the engine's cache goes; on the desktop, 0 (no
+  /// total limit: [_maxEntries] alone bounds it, as before).
+  static int get totalBytesBudget =>
+      debugTotalBytesBudget ??
+      (AppPlatform.isHeadless ? MemoryBudget.imageCacheBytes : 0);
+
+  /// Sets [totalBytesBudget] in a test, whatever the mode.
+  @visibleForTesting
+  static int? debugTotalBytesBudget;
+
+  /// Bytes of the loaded images kept now, and how many reads.
+  @visibleForTesting
+  static int get debugCachedBytes => _loadedBytes();
+
+  @visibleForTesting
+  static int get debugCachedCount => _read.length;
+
+  static int _loadedBytes() => _read.values.fold(
+    0,
+    (bytes, read) => bytes + (read.image?.bytes.length ?? 0),
+  );
+
+  /// Drops the oldest loaded reads until what is kept fits
+  /// [totalBytesBudget]. A read still loading keeps its place till its
+  /// bytes land, then is counted (and trimmed) here. Dropping a read
+  /// does not notify its watchers: a widget showing it still holds it
+  /// (see [_MarkdownImageState]), and the next read of its path reads
+  /// the file again.
+  static void _trimToBudget() {
+    final budget = totalBytesBudget;
+    if (budget <= 0) return;
+    var bytes = _loadedBytes();
+    while (bytes > budget) {
+      ChatFileImageKey? oldest;
+      for (final entry in _read.entries) {
+        if (entry.value.image != null) {
+          oldest = entry.key;
+          break;
+        }
+      }
+      if (oldest == null) return;
+      bytes -= _read.remove(oldest)!.image!.bytes.length;
+    }
+  }
+
   /// On hosts without [FileOpenScope.fileStamp] (e.g. remote SSH projects),
   /// wait this long before re-reading a cached image in the background so
   /// repeated references in one message or quick scrolls do not fan out reads.
@@ -693,14 +745,23 @@ abstract final class ChatFileImageCache {
       // one (e.g. file was still being written).
       if (cached != null && (!cached.done || cached.image != null)) {
         _read.remove(key);
-        return _read[key] = cached;
+        final hit = _read[key] = cached;
+        _trimToBudget();
+        return hit;
       }
       if (cached != null) _read.remove(key);
     } else {
       _read.remove(key);
     }
-    if (_read.length >= 24) _read.remove(_read.keys.first);
-    return _read[key] = ChatFileImageRead(files, path, maxBytes: maxBytes);
+    if (_read.length >= _maxEntries) _read.remove(_read.keys.first);
+    final read = _read[key] = ChatFileImageRead(
+      files,
+      path,
+      maxBytes: maxBytes,
+      onLoaded: _trimToBudget,
+    );
+    _trimToBudget();
+    return read;
   }
 
   /// Checks whether a cached image changed on disk (e.g. a screenshot
@@ -816,8 +877,9 @@ abstract final class ChatFileImageCache {
     required Object? stamp,
   }) {
     _read.remove(key);
-    if (_read.length >= 24) _read.remove(_read.keys.first);
+    if (_read.length >= _maxEntries) _read.remove(_read.keys.first);
     _read[key] = ChatFileImageRead.loaded(image, stamp: stamp);
+    _trimToBudget();
     _notify(key);
   }
 
@@ -956,20 +1018,29 @@ class _MarkdownImageState extends State<MarkdownImage> {
 /// could not be), with [stamp] captured when read so overwrites at the same
 /// path can be detected.
 class ChatFileImageRead {
-  ChatFileImageRead(FileOpenScope files, String path, {required int maxBytes}) {
+  ChatFileImageRead(
+    FileOpenScope files,
+    String path, {
+    required int maxBytes,
+    this._onLoaded,
+  }) {
     future = _load(files, path, maxBytes: maxBytes);
   }
 
   ChatFileImageRead.loaded(ImageAttachment this.image, {this.stamp})
     : done = true,
       completedAt = DateTime.now(),
-      future = SynchronousFuture(image);
+      future = SynchronousFuture(image),
+      _onLoaded = null;
 
   late final Future<ImageAttachment?> future;
   ImageAttachment? image;
   Object? stamp;
   bool done = false;
   DateTime? completedAt;
+
+  /// Called once this read lands, so the cache can count its bytes.
+  final void Function()? _onLoaded;
 
   Future<ImageAttachment?> _load(
     FileOpenScope files,
@@ -989,6 +1060,7 @@ class ChatFileImageRead {
     } finally {
       done = true;
       completedAt = DateTime.now();
+      _onLoaded?.call();
     }
   }
 }
