@@ -75,6 +75,14 @@ void main() {
     expect(Directory(live).existsSync(), isTrue);
   });
 
+  test('appendFile adds at the end, making its folder if needed', () {
+    final path = p.join(folders.root!, 'mia', 'notes', 'log.txt');
+    folders.appendFile(path, Uint8List.fromList([1, 2, 3]));
+    folders.appendFile(path, Uint8List.fromList([4]));
+    expect(folders.readFile(path), [1, 2, 3, 4]);
+    expect(File(path).readAsBytesSync(), [1, 2, 3, 4]);
+  });
+
   test('delete on a missing folder is a safe no-op', () async {
     folders.delete(p.join(folders.root!, 'does-not-exist'));
     await DataBotFolders.drainPendingDeletes();

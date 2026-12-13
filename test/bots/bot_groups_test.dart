@@ -558,4 +558,109 @@ void main() {
       isEmpty,
     );
   });
+
+  test('only the latest kept in memory: earlier on disk, quoted from '
+      'there, their chat whole, numbers continuing after a restart', () {
+    groups.kept = 5;
+    final group = groups.save(name: 'g', members: [mia.id, leo.id]);
+    for (var i = 1; i <= 12; i++) {
+      groups.say(group.id, mia.id, 'm$i');
+    }
+    // In memory: the latest five. On disk and in its chat: all twelve.
+    expect(groups.messages(group.id).map((m) => m.seq), [8, 9, 10, 11, 12]);
+    final keptOnDisk = utf8.decode(
+      folders.files['/bots/groups/${group.id}/messages.jsonl']!,
+    );
+    expect(keptOnDisk.split('\n').where((l) => l.isNotEmpty), hasLength(12));
+    final chat = utf8.decode(folders.files[groups.chatFile(group.id)]!);
+    expect(chat, contains('## #1 · Mia · '));
+    expect(chat, contains('## #12 · Mia · '));
+    // Quoting one no longer in memory: read from disk.
+    groups.send(group.id, text: '还记得吗', ref: 2);
+    expect(holder(group), mia.id);
+    expect(told.last.$2, contains('> re #2 · Mia: m2'));
+    // Appended to, not rewritten: what was there stands at its head.
+    final after = utf8.decode(
+      folders.files['/bots/groups/${group.id}/messages.jsonl']!,
+    );
+    expect(after, startsWith(keptOnDisk));
+    expect(after.split('\n').where((l) => l.isNotEmpty), hasLength(13));
+    // There again: the latest five, and the next number after them.
+    final again = BotGroups(bots)..kept = 5
+      ..start();
+    addTearDown(again.dispose);
+    expect(again.messages(group.id).map((m) => m.seq), [9, 10, 11, 12, 13]);
+    again.tell = (group, member, note) {};
+    expect(again.send(group.id, text: '继续'), 14);
+    expect(
+      utf8.decode(folders.files['/bots/groups/${group.id}/messages.jsonl']!)
+          .split('\n')
+          .where((l) => l.isNotEmpty),
+      hasLength(14),
+    );
+    expect(
+      utf8.decode(folders.files[groups.chatFile(group.id)]!),
+      contains('## #14 · 用户 · '),
+    );
+  });
+
+  test('unread counted past what memory holds, until read', () {
+    groups.kept = 3;
+    final group = groups.save(name: 'g', members: [mia.id, leo.id]);
+    for (var i = 1; i <= 5; i++) {
+      groups.say(group.id, mia.id, '$i');
+    }
+    expect(groups.messages(group.id), hasLength(3));
+    expect(groups.unread(group.id), 5);
+    groups.seen(group.id);
+    expect(groups.unread(group.id), 0);
+    groups.say(group.id, mia.id, '又');
+    expect(groups.unread(group.id), 1);
+    groups.send(group.id, text: '在吗');
+    expect(groups.unread(group.id), 0);
+  });
+
+  test('renamed: its chat written whole under the new name, all of it', () {
+    groups.kept = 3;
+    final group = groups.save(name: '旧', members: [mia.id, leo.id]);
+    for (var i = 1; i <= 5; i++) {
+      groups.say(group.id, mia.id, '$i');
+    }
+    groups.save(id: group.id, name: '新', members: [mia.id, leo.id]);
+    final chat = utf8.decode(folders.files[groups.chatFile(group.id)]!);
+    expect(chat, startsWith('# 新\n'));
+    expect(chat, contains('## #1 · Mia · '));
+    expect(chat, contains('## #5 · Mia · '));
+  });
+
+  test('pictures of a turn that does not end as one do not linger', () {
+    final png = Uint8List.fromList([137, 80, 78, 71, 13, 10, 26, 10, 1, 2]);
+    final made = ImageAttachment(bytes: png, mediaType: 'image/png');
+    final group = groups.save(name: 'g', members: [mia.id, leo.id]);
+    // Sent in its turn, and with its reply: there.
+    groups.send(group.id, text: '@Mia 发张图');
+    groups.sentPicture(mia.id, made);
+    groups.turnEnded(group.id, mia.id, '<bot_say>这张</bot_say>');
+    expect(groups.messages(group.id).last.images, ['2-1.png']);
+    // Sent in its turn, and it leaves the group before answering: gone.
+    groups.send(group.id, text: '@Mia 又来');
+    groups.sentPicture(mia.id, made);
+    groups.save(id: group.id, name: 'g', members: [leo.id]);
+    groups.save(id: group.id, name: 'g', members: [mia.id, leo.id]);
+    groups.turnEnded(group.id, mia.id, '<bot_say>在</bot_say>');
+    expect(groups.messages(group.id).last.images, isEmpty);
+  });
+
+  test('pictures of a deleted group’s turn do not linger either', () {
+    final png = Uint8List.fromList([137, 80, 78, 71, 13, 10, 26, 10, 1, 2]);
+    final made = ImageAttachment(bytes: png, mediaType: 'image/png');
+    final group = groups.save(name: 'g', members: [mia.id, leo.id]);
+    groups.send(group.id, text: '@Mia 发张图');
+    groups.sentPicture(mia.id, made);
+    groups.delete(group.id);
+    final other = groups.save(name: 'h', members: [mia.id, leo.id]);
+    groups.send(other.id, text: '@Mia 在吗');
+    groups.turnEnded(other.id, mia.id, '<bot_say>嗯</bot_say>');
+    expect(groups.messages(other.id).last.images, isEmpty);
+  });
 }
