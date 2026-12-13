@@ -17,6 +17,7 @@ import '../remote/project_host.dart';
 import '../remote/remote_services.dart' show remoteGitService;
 import '../remote/ssh_host.dart' show SshHost;
 import 'preference_store.dart';
+import 'round_budget.dart';
 import 'agent_work_path.dart';
 import 'chat_branch_bar.dart' show ideNewWorktreePath;
 import 'workspace.dart';
@@ -601,6 +602,17 @@ abstract final class SessionTools {
           if (limitRefusal(call, started: true) case final refusal?) {
             throw StateError(refusal);
           }
+          // 协调轮次预算（fail-open，见 round_budget.dart）：本轮首查若是跨时间窗
+          // 多源核对或制作类 skill 加载、且还没派过工，拒一次要求先把范围写进
+          // 简报派任务；第 3 轮起的提醒尾随在返回里。派工本身不因轮数被拒。
+          final budget = RoundBudget.consult(
+            callerKey: callerKey(call),
+            history: _callerOf(workspace, call)?.session,
+            point: RoundBudgetPoint.dispatch,
+          );
+          if (budget.refuse case final refusal?) {
+            throw StateError(refusal);
+          }
           takePlace(call);
           try {
             final worktree = switch (input['worktree']) {
@@ -664,6 +676,7 @@ abstract final class SessionTools {
               if (worktree case (:final path, :final branch))
                 'It works in $path, on the new branch $branch.',
               _toldOf(call.cwd),
+              ?budget.reminder,
             ].join(' ');
           } finally {
             giveBack(call);
@@ -708,6 +721,16 @@ abstract final class SessionTools {
           // A sub-conversation hands no work onward (reading is another
           // matter: session_list and the like stay as they were).
           if (nestedRefusal(call, started: false) case final refusal?) {
+            return refusal;
+          }
+          // 协调轮次预算（fail-open）：首查派工检查与 session_new 同口径；
+          // 第 3 轮起的提醒尾随在送达返回里。
+          final budget = RoundBudget.consult(
+            callerKey: callerKey(call),
+            history: _callerOf(workspace, call)?.session,
+            point: RoundBudgetPoint.dispatch,
+          );
+          if (budget.refuse case final refusal?) {
             return refusal;
           }
           final session = (await _opened(thread)).session;
@@ -757,10 +780,14 @@ abstract final class SessionTools {
           }
           _hand(workspace, call, thread, text);
           _sent[key] = (text, now);
+          final suffix = switch (budget.reminder) {
+            final reminder? => '\n\n$reminder',
+            null => '',
+          };
           return working
               ? 'Queued: it is at work, and takes this up once its turn '
-                    'ends. ${_toldOf(call.cwd)}'
-              : 'Sent: it is on it. ${_toldOf(call.cwd)}';
+                    'ends. ${_toldOf(call.cwd)}$suffix'
+              : 'Sent: it is on it. ${_toldOf(call.cwd)}$suffix';
         },
         required: ['session', 'text'],
         summary: titled,
@@ -823,6 +850,16 @@ abstract final class SessionTools {
           };
           if (ids.isEmpty) throw ArgumentError('No session to wait for.');
           final threads = [for (final id in ids) chat(id, call)];
+          // 协调轮次预算（fail-open）：还没派工就自己查满轮次时等待可拒
+          // （默认只提醒不硬拦，见 round_budget.dart）；首查派工检查同口径。
+          final budget = RoundBudget.consult(
+            callerKey: callerKey(call),
+            history: _callerOf(workspace, call)?.session,
+            point: RoundBudgetPoint.wait,
+          );
+          if (budget.refuse case final refusal?) {
+            return refusal;
+          }
           final seconds = ((input['seconds'] as num?)?.toInt() ?? 300).clamp(
             10,
             600,
@@ -852,9 +889,13 @@ abstract final class SessionTools {
             for (final thread in threads)
               if (!done.contains(thread)) idOf(thread),
           ];
+          final suffix = switch (budget.reminder) {
+            final reminder? => '\n\n$reminder',
+            null => '',
+          };
           if (done.isEmpty) {
             return 'Still working after $seconds seconds: '
-                '${working.join(', ')}.';
+                '${working.join(', ')}.$suffix';
           }
           final stood = <String>[];
           for (final thread in done) {
@@ -866,6 +907,7 @@ abstract final class SessionTools {
           return [
             ...stood,
             if (working.isNotEmpty) 'Still working: ${working.join(', ')}.',
+            ?budget.reminder,
           ].join('\n\n');
         },
         summary: (input, _) =>
