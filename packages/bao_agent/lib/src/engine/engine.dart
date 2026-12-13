@@ -1525,13 +1525,22 @@ class AgentEngine {
 
   Future<String> _modelCommand(String args) async {
     if (args.isEmpty) return 'Model: ${session.resolvedModel}';
+    _modelSwitchNote = null;
     if (await _switchModel(args) case final refused?) return refused;
-    return 'Model set to ${session.resolvedModel}';
+    final note = _modelSwitchNote;
+    _modelSwitchNote = null;
+    return 'Model set to ${session.resolvedModel}'
+        '${note == null ? '' : '\n$note'}';
   }
+
+  /// Set by [_switchModel] when the switch changes what the next request
+  /// is built on; read once by [_modelCommand] and not kept in history.
+  String? _modelSwitchNote;
 
   /// Switches to [model], unless a PreModelSwitch hook says not to: then
   /// why. The PostModelSwitch hooks are told.
   Future<String?> _switchModel(String model) async {
+    _modelSwitchNote = null;
     final from = session.resolvedModel;
     final to = session.catalog.resolve(model);
     if (session.hooks.has(HookEvent.preModelSwitch)) {
@@ -1552,8 +1561,31 @@ class AgentEngine {
         'from_model': from,
         'to_model': session.resolvedModel,
       }, query: session.resolvedModel);
+      _modelSwitchNote = _switchNote(from);
     }
     return null;
+  }
+
+  /// What a switch from [from] costs the next request, when it costs
+  /// anything: a new model's prefix is built afresh, and a long history
+  /// over the new model's waterline is trimmed on the request copy
+  /// (unless its signed prefix forbids request-side edits, in which
+  /// case compaction owns the history).
+  String? _switchNote(String from) {
+    final toInfo = session.modelInfo;
+    final fromInfo = session.catalog.info(from);
+    final overWaterline =
+        estimateTokens(session.store.apiMessages()) >
+        toInfo.contextWindow * 0.65;
+    final crossModel = !toInfo.thinkingCompatibleWith(fromInfo);
+    if (!crossModel && !overWaterline) return null;
+    final trimmed =
+        overWaterline && !toInfo.thinkingPrefixBinding
+        ? ' Earlier images and long tool outputs will be trimmed from '
+              'the request to fit the new context window.'
+        : '';
+    return 'Note: the prompt cache will be recomputed for the new model '
+        'on the next request.$trimmed';
   }
 
   static const _effortLevels = ['low', 'medium', 'high', 'xhigh', 'max'];
@@ -1564,8 +1596,11 @@ class AgentEngine {
       return 'Effort: ${_effortShown ?? 'the model\'s own'}';
     }
     if (level == 'auto') {
+      final before = session.effort;
       session.effort = null;
-      return 'Effort set to auto: ${_effortShown ?? 'the model\'s own'}';
+      final shown = _effortShown;
+      final note = before != null && shown != before ? _effortNote() : '';
+      return 'Effort set to auto: ${shown ?? 'the model\'s own'}$note';
     }
     if (!_effortLevels.contains(level)) {
       return 'Unknown effort "$args": one of ${_effortLevels.join(', ')}, '
@@ -1575,9 +1610,17 @@ class AgentEngine {
     if (info.known && !info.supportsEffort) {
       return '${session.resolvedModel} has no effort setting.';
     }
+    final before = session.effort;
     session.effort = level;
-    return 'Effort set to $level';
+    return 'Effort set to $level${before == level ? '' : _effortNote()}';
   }
+
+  /// Appended to an effort change that actually changes the level: the
+  /// next request's prefix is built afresh, cache included. Not kept in
+  /// the history, so it never reaches the model.
+  String _effortNote() =>
+      '\nNote: the prompt cache will be recomputed on the next request, '
+      'as the effort level changed.';
 
   /// Writes [key] to the user's settings (null removes it), and reads the
   /// settings again.

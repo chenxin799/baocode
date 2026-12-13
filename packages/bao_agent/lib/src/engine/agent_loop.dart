@@ -16,6 +16,7 @@ import '../util/json.dart';
 import 'agent_run.dart';
 import 'compaction.dart';
 import 'context.dart';
+import 'outbound_projection.dart';
 import 'reply_loop_guard.dart';
 import 'runaway_reminder.dart';
 import 'session.dart';
@@ -428,8 +429,29 @@ class AgentLoop {
   RequestPrefix projectPrefix({List<Map<String, Object?>>? messages}) {
     final info = session.catalog.info(model);
     final inline = _systemMessages;
-    final conversation =
-        messages ?? toApiMessages(store.chain, systemNotes: inline);
+    final List<Map<String, Object?>> built;
+    List<String?>? sources;
+    if (messages == null) {
+      final tracked = toApiMessagesWithSources(
+        store.chain,
+        systemNotes: inline,
+      );
+      built = tracked.messages;
+      sources = tracked.sourceModels;
+    } else {
+      built = messages;
+    }
+    // A request copy, shaped for this model; the stored chain is never
+    // touched, and an already-shaped copy passes through unchanged (see
+    // projectOutboundMessages). A caller-supplied [messages] carries no
+    // per-message makers, so its thinking is judged by the target alone.
+    final conversation = projectOutboundMessages(
+      built,
+      target: info,
+      catalog: session.catalog,
+      messageSourceModelIds: sources,
+      environment: session.environment,
+    );
     final cache = !_truthy(session.environment['DISABLE_PROMPT_CACHING']);
     final maxTokens = _maxTokens(info);
     final settings = _thinking(info, maxTokens);
