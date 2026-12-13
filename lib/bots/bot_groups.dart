@@ -450,6 +450,40 @@ class BotGroups extends ChangeNotifier {
   List<LinkGroupMessage> messages(String group) =>
       List.unmodifiable(_messages[group] ?? const <LinkGroupMessage>[]);
 
+  /// The latest [count] of [group]'s messages before [before] (its
+  /// latest when it is none), in order, and whether earlier ones
+  /// remain: from what memory kept when that reaches the page, else
+  /// read from its file (its kept tail joined in by number, in case
+  /// one is not there yet), so a page older than the kept tail is
+  /// still to be had and the boundary is not a false end.
+  ({List<LinkGroupMessage> page, bool more}) messagesPage(
+    String group, {
+    int? before,
+    int count = 50,
+  }) {
+    final want = count < 0 ? 0 : count;
+    final tail = _messages[group] ?? const <LinkGroupMessage>[];
+    final inTail = [
+      for (final message in tail)
+        if (before == null || message.seq < before) message,
+    ];
+    final List<LinkGroupMessage> all;
+    if (inTail.length > want || _root == null) {
+      all = inTail;
+    } else {
+      final bySeq = <int, LinkGroupMessage>{
+        for (final message in _diskMessages(group)) message.seq: message,
+        for (final message in tail) message.seq: message,
+      };
+      all = [
+        for (final seq in bySeq.keys.toList()..sort())
+          if (before == null || seq < before) bySeq[seq]!,
+      ];
+    }
+    final from = all.length > want ? all.length - want : 0;
+    return (page: List.unmodifiable(all.skip(from)), more: from > 0);
+  }
+
   /// [id]'s group changed as given, or a new one (no [id]): of the bots
   /// [members] names, those there are; its conversation passed on at most
   /// [passes] times (0, unbounded; none, as it was), each bot handed it

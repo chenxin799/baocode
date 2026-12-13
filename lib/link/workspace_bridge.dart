@@ -483,22 +483,25 @@ class WorkspaceBridge {
       } ??
       (throw LinkRemoteException(LinkErrors.notFound, 'No group $id'));
 
-  /// [group]'s messages, [count] at most, before the [before]th if given.
+  /// [group]'s messages, [count] at most, before the [before]th if given:
+  /// read from disk when older than what memory kept (see
+  /// [BotGroups.messagesPage]), so earlier pages and [more] stay right
+  /// past the kept tail, not only within it.
   Map<String, Object?> _groupPage(
     BotGroup group, {
     int? before,
     int count = 50,
   }) {
-    final all = [
-      for (final message in _groups().messages(group.id))
-        if (before == null || message.seq < before) message,
-    ];
-    final from = all.length > count ? all.length - count : 0;
+    final (:page, :more) = _groups().messagesPage(
+      group.id,
+      before: before,
+      count: count,
+    );
     return {
       'messages': [
-        for (final message in all.skip(from)) ?_wired(message)?.toJson(),
+        for (final message in page) ?_wired(message)?.toJson(),
       ],
-      'more': from > 0,
+      'more': more,
     };
   }
 

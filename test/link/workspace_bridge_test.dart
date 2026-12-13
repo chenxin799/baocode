@@ -951,6 +951,96 @@ void main() {
     expect(withBots.state().groups, isEmpty);
   });
 
+  test('a group: pages older than what memory kept come from disk, and '
+      'more ends at the first message, not at the kept tail', () async {
+    final workspace = Workspace();
+    addTearDown(workspace.dispose);
+    final bots = Bots(workspace: workspace, folders: MemoryBotFolders());
+    await bots.start();
+    addTearDown(bots.dispose);
+    bots.groups.tell = (_, _, _) {};
+    bots.groups.kept = 5;
+    final mia = bots.save(name: 'Mia', identity: '', abilities: {});
+    final (_, desktop) = await peers();
+    final bridge = WorkspaceBridge(
+      workspace: workspace,
+      peer: desktop,
+      device: () => const DeviceInfo(name: 'Mac', kind: 'mac', system: 'macOS'),
+      bots: bots,
+    )..start();
+    addTearDown(bridge.dispose);
+    final made = LinkGroup.fromJson(
+      ((await bridge.handle(LinkMethods.saveGroup, {
+                'name': 'g',
+                'members': ['assistant', mia.id],
+              }))!
+              as Map)['group']
+          as Map<String, Object?>,
+    );
+    for (var i = 1; i <= 12; i++) {
+      bots.groups.say(made.id, mia.id, 'm$i');
+    }
+    // Memory holds only the latest five; the file holds all twelve.
+    expect(
+      bots.groups.messages(made.id).map((m) => m.seq),
+      [8, 9, 10, 11, 12],
+    );
+
+    List<int> seqsOf(Map<dynamic, dynamic> page) => [
+      for (final m in page['messages'] as List)
+        LinkGroupMessage.fromJson(m as Map<String, Object?>).seq,
+    ];
+    // Opened a page at a time: the latest five, and more before them.
+    final opened =
+        (await bridge.handle(LinkMethods.openGroup, {
+              'group': made.id,
+              'count': 5,
+            }))!
+            as Map;
+    expect(seqsOf(opened), [8, 9, 10, 11, 12]);
+    expect(opened['more'], isTrue);
+    // The page before the kept tail: from disk, though none of it is in
+    // memory, and more before it still.
+    final earlier =
+        (await bridge.handle(LinkMethods.earlierGroup, {
+              'group': made.id,
+              'before': 8,
+              'count': 5,
+            }))!
+            as Map;
+    expect(seqsOf(earlier), [3, 4, 5, 6, 7]);
+    expect(earlier['more'], isTrue);
+    // The first page: what is left of it, and no more past it.
+    final first =
+        (await bridge.handle(LinkMethods.earlierGroup, {
+              'group': made.id,
+              'before': 3,
+              'count': 5,
+            }))!
+            as Map;
+    expect(seqsOf(first), [1, 2]);
+    expect(first['more'], isFalse);
+    // Before the first there is nothing, and it says so.
+    final none =
+        (await bridge.handle(LinkMethods.earlierGroup, {
+              'group': made.id,
+              'before': 1,
+              'count': 5,
+            }))!
+            as Map;
+    expect(none['messages'], isEmpty);
+    expect(none['more'], isFalse);
+    // Opened whole: all twelve, from disk and tail together.
+    final whole =
+        (await bridge.handle(LinkMethods.openGroup, {
+              'group': made.id,
+              'count': 50,
+            }))!
+            as Map;
+    expect(seqsOf(whole), [for (var i = 1; i <= 12; i++) i]);
+    expect(whole['more'], isFalse);
+  });
+
   test('a group\'s bot messages reach the phone with no bare or escaped bot '
       'tag and no placeholder for keeping quiet', () async {
     final workspace = Workspace();
