@@ -42,16 +42,17 @@ const Map<String, Object?> _doneWhenSchema = {
             'properties': {
               'kind': {
                 'type': 'string',
-                'enum': [
-                  'file_exists',
-                  'contains',
-                  'not_contains',
-                  'heading',
-                ],
+                'enum': ['file_exists', 'contains', 'not_contains', 'heading'],
               },
               'file': {'type': 'string'},
-              'all': {'type': 'array', 'items': {'type': 'string'}},
-              'any': {'type': 'array', 'items': {'type': 'string'}},
+              'all': {
+                'type': 'array',
+                'items': {'type': 'string'},
+              },
+              'any': {
+                'type': 'array',
+                'items': {'type': 'string'},
+              },
             },
             'required': ['kind', 'file'],
             'additionalProperties': false,
@@ -78,6 +79,43 @@ abstract final class SessionToolsSetting {
 
   /// The setting as it is now; main() points it at settings.json.
   static bool Function() current = () => true;
+
+  /// The most conversations one conversation hands work to that run at
+  /// once (`chat.sessionMaxConcurrent`): starting or resuming past it is
+  /// refused with the count, until one finishes.
+  static const maxConcurrentKey = 'chat.sessionMaxConcurrent';
+
+  /// The limit when unset or not positive.
+  static const defaultMaxConcurrent = 4;
+
+  /// The limit [setting] names: a positive integer (or its text), else
+  /// the default.
+  static int limitOf(Object? setting) {
+    final value = switch (setting) {
+      final int number => number,
+      final num number => number.toInt(),
+      final String text => int.tryParse(text.trim()),
+      _ => null,
+    };
+    return value != null && value > 0 ? value : defaultMaxConcurrent;
+  }
+
+  /// The limit as it is now; main() points it at settings.json. A
+  /// non-positive value stands for the default.
+  static int Function() maxConcurrent = () => defaultMaxConcurrent;
+
+  /// Whether a conversation that is itself a sub-conversation (started
+  /// from another by `session_new`, or asked beside it) may itself hand
+  /// work on (`chat.allowNestedSubagents`): off unless set true, for a
+  /// bot's legitimate multi-level delegation.
+  static const nestedKey = 'chat.allowNestedSubagents';
+
+  /// On only when set to true.
+  static bool nestedOf(Object? setting) => setting == true;
+
+  /// Whether nested handing-on is allowed now; main() points it at
+  /// settings.json.
+  static bool Function() nestedCurrent = () => false;
 }
 
 /// The bots, as the session tools see them: a bot looking after the user's
@@ -125,7 +163,11 @@ abstract final class SessionTools {
       "Coordinating the user's other agent conversations, when they ask "
       'you to (session_* tools): session_new starts one on a task, in a '
       'project of theirs (worktree: on a branch of its own, for work beside '
-      'others in one repository); session_send hands one more work. Each '
+      'others in one repository); session_send hands one more work. Only a '
+      'few conversations you handed work to run at once: past the limit a '
+      'new one (or a resumed one) is refused with the count (active/limit) '
+      'until one finishes, and a conversation started from another cannot '
+      'hand work onward itself. Each '
       'you start or write to reports back by itself, in a message to you, '
       'once it is done, fails or waits on the user, with its whole reply: '
       'hand out the work, go on with your own, and take up each report as '
@@ -140,6 +182,11 @@ abstract final class SessionTools {
   /// Keyed by the asking conversation (or where one with none works),
   /// pruned as they age out.
   static final Map<(String, String), (String, DateTime)> _sent = {};
+
+  /// Places taken between admission and handing over (a worktree being
+  /// made, say), by the caller asking: counted with those at work, so
+  /// dispatches at once cannot pass together.
+  static final Map<String, int> _pending = {};
 
   static const _resendAfter = Duration(minutes: 10);
 
@@ -176,6 +223,7 @@ abstract final class SessionTools {
     _reports = null;
     _bots = null;
     _sent.clear();
+    _pending.clear();
   }
 
   /// A project's agent's with the setting on; a bot's whatever it says
@@ -220,6 +268,83 @@ abstract final class SessionTools {
     Set<AgentThread> mine(ClaudeSdkCall call) => _botAt(call.cwd) == null
         ? _reports?.mine[call.sessionId] ?? const {}
         : _bots!.handedBy(call.cwd);
+
+    /// Who asks, for places taken but not handed over yet: the bot in
+    /// [call]'s folder, else its conversation (or the folder, lacking one).
+    String callerKey(ClaudeSdkCall call) => _botAt(call.cwd) != null
+        ? 'bot:${call.cwd}'
+        : 'caller:${call.sessionId ?? call.cwd}';
+
+    /// Takes a place for [call], held until handed over (see [_pending]).
+    void takePlace(ClaudeSdkCall call) {
+      final key = callerKey(call);
+      _pending[key] = (_pending[key] ?? 0) + 1;
+    }
+
+    /// Gives back a place [takePlace] took for [call].
+    void giveBack(ClaudeSdkCall call) {
+      final key = callerKey(call);
+      final left = (_pending[key] ?? 1) - 1;
+      if (left > 0) {
+        _pending[key] = left;
+      } else {
+        _pending.remove(key);
+      }
+    }
+
+    /// Whether [thread] holds one of its asker's places: at work, with
+    /// work queued behind its turn, or waiting on the user.
+    bool occupies(AgentThread thread) {
+      final state = _stateOf(thread);
+      return _working(state) || state == _State.waiting;
+    }
+
+    /// Those handed work by [call] is counted by: the ones it started or
+    /// wrote to, and the sub-conversations listed under it.
+    Set<AgentThread> handedSet(ClaudeSdkCall call) => {
+      ...mine(call),
+      if (_callerOf(workspace, call) case final caller?)
+        ...workspace.asidesOf(caller),
+    };
+
+    /// How many places [call]'s handed conversations hold now, with no
+    /// place taken but not handed over.
+    int activeHanded(ClaudeSdkCall call) =>
+        handedSet(call).where(occupies).length +
+        (_pending[callerKey(call)] ?? 0);
+
+    /// Why [call] may not hand work on: it is itself a sub-conversation
+    /// (started from another, or asked beside it), and nested handing-on
+    /// is off. Null when it may: a top-level conversation, no
+    /// conversation asking (a bot by folder), or the switch on.
+    String? nestedRefusal(ClaudeSdkCall call, {required bool started}) {
+      if (SessionToolsSetting.nestedCurrent()) return null;
+      final caller = _callerOf(workspace, call);
+      if (caller == null || workspace.parentOf(caller) == null) return null;
+      return started
+          ? 'Not started: nested delegation is off. This conversation is '
+                'itself a sub-conversation, so it cannot start another: '
+                'do the work itself, or hand it back to the conversation '
+                'above it.'
+          : 'Not delivered: nested delegation is off. This conversation '
+                'is itself a sub-conversation, so it cannot hand work on: '
+                'do the work itself, or hand it back to the conversation '
+                'above it.';
+    }
+
+    /// Why [call] may not take another place: too many of those it handed
+    /// work to are at work already, with the count. Null when it may.
+    String? limitRefusal(ClaudeSdkCall call, {required bool started}) {
+      final limit = SessionToolsSetting.maxConcurrent();
+      final effective = limit > 0
+          ? limit
+          : SessionToolsSetting.defaultMaxConcurrent;
+      final active = activeHanded(call);
+      if (active < effective) return null;
+      return '${started ? 'Not started' : 'Not delivered'}: too many '
+          'conversations handed work are at work (active '
+          '$active/$effective). Wait for one to finish, then try again.';
+    }
 
     /// The project [name] names (its name or folder); the asking agent's
     /// own for none, a project's agent's.
@@ -403,7 +528,10 @@ abstract final class SessionTools {
             "(session_models lists them) or else the user's default for new "
             'conversations. It reports back to you by '
             'itself once it is done, fails or waits on the user. Only for '
-            'work the user has you hand out. Its report is evidence for you, '
+            'work the user has you hand out. Only a few run at once for one '
+            'conversation: past the limit it is refused with the count '
+            '(active/limit), and a conversation started from another '
+            'cannot start one itself. Its report is evidence for you, '
             'not a finished answer for the user: verify important claims or '
             'changes yourself (session_changes shows which files it edited, '
             'session_read reads its full history), then integrate the result '
@@ -462,67 +590,84 @@ abstract final class SessionTools {
             ),
             _ => null,
           };
-          final worktree = switch (input['worktree']) {
-            final String branch when branch.trim().isNotEmpty =>
-              await _newWorktree(workspace, project, branch.trim()),
-            _ => null,
-          };
-          final thread = workspace.startAgent(project);
-          final session = thread.session;
-          if (model != null) {
-            _select(session.models, model.id);
+          // Admission, before anything is made: a sub-conversation hands
+          // no work onward, and too many at work already refuse the new
+          // one with the count. The place is taken here, before the
+          // worktree's await, and given back once handed over (the new
+          // conversation is counted among the asker's by then).
+          if (nestedRefusal(call, started: true) case final refusal?) {
+            throw StateError(refusal);
           }
-          // A bot's leave (all, with no one at the computer) not passed on:
-          // the user's default for new conversations.
-          if (_botAt(call.cwd) == null) {
-            if (caller?.session.selected(KernelChoiceKind.permission)
-                case final permission?) {
-              _select(session.permissions, permission);
+          if (limitRefusal(call, started: true) case final refusal?) {
+            throw StateError(refusal);
+          }
+          takePlace(call);
+          try {
+            final worktree = switch (input['worktree']) {
+              final String branch when branch.trim().isNotEmpty =>
+                await _newWorktree(workspace, project, branch.trim()),
+              _ => null,
+            };
+            final thread = workspace.startAgent(project);
+            final session = thread.session;
+            if (model != null) {
+              _select(session.models, model.id);
             }
-            if (caller != null && !workspace.isAppFolder(caller.project.path)) {
-              workspace.attachChild(thread, caller);
+            // A bot's leave (all, with no one at the computer) not passed on:
+            // the user's default for new conversations.
+            if (_botAt(call.cwd) == null) {
+              if (caller?.session.selected(KernelChoiceKind.permission)
+                  case final permission?) {
+                _select(session.permissions, permission);
+              }
+              if (caller != null &&
+                  !workspace.isAppFolder(caller.project.path)) {
+                workspace.attachChild(thread, caller);
+              }
             }
+            if (input['title'] case final String title
+                when title.trim().isNotEmpty) {
+              workspace.rename(thread, title.trim());
+            }
+            // Acceptance criteria and the user's own words go to the worker so
+            // it can aim at them; the machine precheck goes into its report.
+            final handed = <String>[
+              switch (worktree) {
+                (:final path, :final branch) =>
+                  'Work in $path (branch $branch, a worktree made for this '
+                      'task): read and edit the files and run the commands '
+                      'there.\n\n$text',
+                null => text,
+              },
+              if (userWords case final words?)
+                '<system-reminder>The user\'s words, quoted verbatim: '
+                    '$words</system-reminder>',
+              if (doneWhen.isNotEmpty)
+                '<system-reminder>Acceptance criteria (a machine precheck of '
+                    'the checkable ones is appended to your report; it never '
+                    'judges success):\n'
+                    '${doneWhen.map((c) => '- ${c.text}').join('\n')}'
+                    '</system-reminder>',
+            ].join('\n\n');
+            _hand(workspace, call, thread, handed);
+            _reports?.rememberPrecheck(
+              thread,
+              doneWhen,
+              worktree?.path ?? call.cwd,
+            );
+            return [
+              'Started: ${idOf(thread)} in ${project.name}'
+                  '${switch (_modelOf(thread)) {
+                    final model? => ', on $model',
+                    null => '',
+                  }}.',
+              if (worktree case (:final path, :final branch))
+                'It works in $path, on the new branch $branch.',
+              _toldOf(call.cwd),
+            ].join(' ');
+          } finally {
+            giveBack(call);
           }
-          if (input['title'] case final String title
-              when title.trim().isNotEmpty) {
-            workspace.rename(thread, title.trim());
-          }
-          // Acceptance criteria and the user's own words go to the worker so
-          // it can aim at them; the machine precheck goes into its report.
-          final handed = <String>[
-            switch (worktree) {
-              (:final path, :final branch) =>
-                'Work in $path (branch $branch, a worktree made for this '
-                    'task): read and edit the files and run the commands '
-                    'there.\n\n$text',
-              null => text,
-            },
-            if (userWords case final words?)
-              '<system-reminder>The user\'s words, quoted verbatim: '
-                  '$words</system-reminder>',
-            if (doneWhen.isNotEmpty)
-              '<system-reminder>Acceptance criteria (a machine precheck of '
-                  'the checkable ones is appended to your report; it never '
-                  'judges success):\n'
-                  '${doneWhen.map((c) => '- ${c.text}').join('\n')}'
-                  '</system-reminder>',
-          ].join('\n\n');
-          _hand(workspace, call, thread, handed);
-          _reports?.rememberPrecheck(
-            thread,
-            doneWhen,
-            worktree?.path ?? call.cwd,
-          );
-          return [
-            'Started: ${idOf(thread)} in ${project.name}'
-                '${switch (_modelOf(thread)) {
-                  final model? => ', on $model',
-                  null => '',
-                }}.',
-            if (worktree case (:final path, :final branch))
-              'It works in $path, on the new branch $branch.',
-            _toldOf(call.cwd),
-          ].join(' ');
         },
         required: ['text'],
         summary: (input, _) => '${input['title'] ?? input['project'] ?? ''}',
@@ -560,6 +705,11 @@ abstract final class SessionTools {
           final thread = chat(input['session'], call);
           final text = (input['text'] as String? ?? '').trim();
           if (text.isEmpty) throw ArgumentError('text is empty');
+          // A sub-conversation hands no work onward (reading is another
+          // matter: session_list and the like stay as they were).
+          if (nestedRefusal(call, started: false) case final refusal?) {
+            return refusal;
+          }
           final session = (await _opened(thread)).session;
           if (_waitsFor(session) case final asked?) {
             return 'Not delivered: it waits on the user. $asked Only they '
@@ -576,8 +726,7 @@ abstract final class SessionTools {
           );
           if (input['force'] != true) {
             if (_sent[key] case (final last, final at)
-                when last == text &&
-                    now.difference(at) < _resendAfter) {
+                when last == text && now.difference(at) < _resendAfter) {
               return 'Not delivered: the same message was sent to it '
                   '${BotTools.ago(at)}.';
             }
@@ -586,6 +735,12 @@ abstract final class SessionTools {
             return 'Not delivered: it is at work and takes no message '
                 'until its turn ends. Try again then (session_wait).';
           }
+          // Resuming it (or first handing it work) takes a place, counted
+          // like a new conversation's; one already counted, with this
+          // queued behind its turn, takes none.
+          final counted = handedSet(call).contains(thread) && occupies(thread);
+          final refusal = counted ? null : limitRefusal(call, started: false);
+          if (refusal != null) return refusal;
           final working = session.isStreaming;
           if (input['model'] case final String name
               when name.trim().isNotEmpty) {
@@ -677,17 +832,13 @@ abstract final class SessionTools {
           unawaited(call.cancelled?.then((_) => cancelled = true));
           // One snapshot, read again while waiting: who is done, and what
           // is told of each, is what it says after.
-          var states = {
-            for (final thread in threads) thread: _stateOf(thread),
-          };
+          var states = {for (final thread in threads) thread: _stateOf(thread)};
           Future<void> wait() async {
             while (!cancelled &&
                 states.values.every(_working) &&
                 DateTime.now().isBefore(until)) {
               await Future<void>.delayed(const Duration(milliseconds: 500));
-              states = {
-                for (final thread in threads) thread: _stateOf(thread),
-              };
+              states = {for (final thread in threads) thread: _stateOf(thread)};
             }
           }
 
@@ -1131,10 +1282,7 @@ abstract final class SessionTools {
     ];
     if (extras.isEmpty) return report;
     final more = extras.join('\n\n');
-    return (
-      text: '${report.text}\n\n$more',
-      note: '${report.note}\n\n$more',
-    );
+    return (text: '${report.text}\n\n$more', note: '${report.note}\n\n$more');
   }
 
   /// What [session] asks the user, as they would read it: its questions
@@ -1279,7 +1427,7 @@ class _Reports {
   /// paths resolve against. Kept only for the lifetime of this controller:
   /// a restart has no machine precheck to add, and the report is unchanged.
   final Map<AgentThread, ({List<DoneCriterion> criteria, String cwd})>
-      _prechecks = Map.identity();
+  _prechecks = Map.identity();
 
   void rememberPrecheck(
     AgentThread thread,

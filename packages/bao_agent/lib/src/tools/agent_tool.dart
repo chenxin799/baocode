@@ -20,6 +20,12 @@ import '../util/json.dart';
 import 'file_state.dart';
 import 'tool.dart';
 
+/// Who counts against the subagent concurrency limit right now: [active]
+/// of [limit] hold a place (at work, starting one, or queued), [running]
+/// of them at work and [queued] waiting theirs. A resumed agent counts
+/// again, and a queued one from when it queued.
+typedef SubagentSnapshot = ({int active, int running, int queued, int limit});
+
 /// Starts a subagent on a task of its own: it works with its own context
 /// and tools, in the background unless asked not to, and answers with its
 /// report.
@@ -44,7 +50,8 @@ When the task fits a kind of agent; when there is work to run side by side; or w
 - To go on with an agent from before, with all it had, send it a message (SendMessage, to its agentId); a new call starts a new one.
 - A kind's model, effort and tools are its definition's (`.claude/agents/*.md`) unless set here.
 - `isolation: "worktree"` gives it a git worktree of its own; one it leaves unchanged is removed.
-- It runs in the background unless `run_in_background` is false, and you are told when it is done. Set false only when your very next step needs its answer and there is nothing else to do meanwhile. Never make up what an agent still at work found: its notice comes by itself, not from you; asked meanwhile, say it is still running.''';
+- It runs in the background unless `run_in_background` is false, and you are told when it is done. Set false only when your very next step needs its answer and there is nothing else to do meanwhile. Never make up what an agent still at work found: its notice comes by itself, not from you; asked meanwhile, say it is still running.
+- Only so many subagents run at once (by default 4; `subagentMaxConcurrent` in settings): a background launch past that waits its turn, while a foreground one is refused with how many are active (active/limit) — wait for one to finish, or launch it in the background. Resuming an agent (SendMessage to a finished one) counts against the limit too, and waits or is refused the same way.''';
 
   @override
   Map<String, Object?> get inputSchema => const {
@@ -121,8 +128,14 @@ When the task fits a kind of agent; when there is work to run side by side; or w
                       ],
                     },
                     'file': {'type': 'string'},
-                    'all': {'type': 'array', 'items': {'type': 'string'}},
-                    'any': {'type': 'array', 'items': {'type': 'string'}},
+                    'all': {
+                      'type': 'array',
+                      'items': {'type': 'string'},
+                    },
+                    'any': {
+                      'type': 'array',
+                      'items': {'type': 'string'},
+                    },
                   },
                   'required': ['kind', 'file'],
                   'additionalProperties': false,
@@ -246,6 +259,93 @@ When the task fits a kind of agent; when there is work to run side by side; or w
     return session.catalog.resolve(alias);
   }
 
+  /// The most subagents at work at once by default:
+  /// `subagentMaxConcurrent` in the session's settings overrides it.
+  static const defaultMaxConcurrent = 4;
+
+  /// The concurrency limit [setting] names: a positive integer (or its
+  /// text), else the default.
+  static int limitOfValue(Object? setting) {
+    final value = switch (setting) {
+      final int number => number,
+      final num number => number.toInt(),
+      final String text => int.tryParse(text.trim()),
+      _ => null,
+    };
+    return value != null && value > 0 ? value : defaultMaxConcurrent;
+  }
+
+  /// The limit in effect for [session].
+  static int limitFor(AgentSession session) =>
+      limitOfValue(session.settings['subagentMaxConcurrent']);
+
+  /// The subagents of [session] counted against its limit, now.
+  static SubagentSnapshot snapshotFor(AgentSession session) {
+    var active = 0;
+    var running = 0;
+    var queued = 0;
+    for (final job in session.subagents.values) {
+      if (!job.holdsSlot) continue;
+      active++;
+      if (job.running) running++;
+      if (job.queued) queued++;
+    }
+    return (
+      active: active,
+      running: running,
+      queued: queued,
+      limit: limitFor(session),
+    );
+  }
+
+  /// What a call past the limit is refused with: the count, so the caller
+  /// knows when to try again.
+  static String _limitText(
+    SubagentSnapshot snapshot, {
+    required bool background,
+    String refused = 'Not started',
+  }) =>
+      '$refused: too many subagents at work (active '
+      '${snapshot.active}/${snapshot.limit}: ${snapshot.running} running, '
+      '${snapshot.queued} queued). Wait for one to finish and try again'
+      '${background ? '' : ', or have it run in the background'}.';
+
+  static Map<String, Object?> _limitResult(SubagentSnapshot snapshot) => {
+    'status': 'rejected',
+    'reason': 'subagent_limit',
+    'active': snapshot.active,
+    'running': snapshot.running,
+    'queued': snapshot.queued,
+    'limit': snapshot.limit,
+  };
+
+  /// Starts queued subagents while places are free, oldest first: the
+  /// place a finishing agent frees is the next one's.
+  static void _pumpQueue(AgentSession session) {
+    while (true) {
+      final snapshot = snapshotFor(session);
+      if (snapshot.active - snapshot.queued >= snapshot.limit) return;
+      SubagentJob? next;
+      for (final job in session.subagents.values) {
+        if (job.queued) {
+          next = job;
+          break;
+        }
+      }
+      if (next == null) return;
+      final job = next;
+      final task = job._queuedTask;
+      final text = job._queuedText;
+      if (task == null || text == null) {
+        job
+          ..queued = false
+          ..holdsSlot = false;
+        continue;
+      }
+      unawaited(job.start(task, text));
+    }
+  }
+
   @override
   Future<ToolOutput> call(
     Map<String, Object?> input,
@@ -258,17 +358,28 @@ When the task fits a kind of agent; when there is work to run side by side; or w
         : _definition(session, type) ?? _general(session);
     final description = asText(input['description']) ?? agent.name;
     final isolation = asText(input['isolation']) ?? agent.isolation;
-    Worktree? worktree;
-    if (isolation == 'worktree') {
-      try {
-        worktree = await Worktrees.create(
-          context.cwd,
-          session.commandEnvironment,
-          name: 'agent-${randomId(8)}',
-          baseRef: Worktrees.baseRefSetting(session.settings['worktree']),
+    // One started by a subagent works in the foreground: its report goes
+    // back to that subagent, not to the main agent later.
+    final background =
+        context.run.isMain &&
+        input['run_in_background'] != false &&
+        !_truthy(session.environment['CLAUDE_CODE_DISABLE_BACKGROUND_TASKS']);
+    // Admission, before anything is made and before any await: counting
+    // and taking a place happen together (the job made below holds its
+    // place from its making), so calls at once cannot pass together.
+    // Past the limit a background launch queues for the next free place;
+    // a foreground one is refused with the count, rather than wait on
+    // agents its caller may itself be waiting on.
+    final snapshot = snapshotFor(session);
+    var queue = false;
+    if (snapshot.active - snapshot.queued >= snapshot.limit) {
+      if (background && snapshot.queued < snapshot.limit) {
+        queue = true;
+      } else {
+        return ToolOutput.error(
+          _limitText(snapshot, background: background),
+          result: _limitResult(snapshot),
         );
-      } on WorktreeError catch (error) {
-        return ToolOutput.error('No worktree for the agent: $error');
       }
     }
     final job = SubagentJob(
@@ -281,7 +392,6 @@ When the task fits a kind of agent; when there is work to run side by side; or w
       effort: asText(input['effort']) ?? agent.effort,
       toolUseId: context.toolUseId,
       parentReads: context.run.readFiles,
-      worktree: worktree,
       doneWhen: input.containsKey('done_when')
           ? parseDoneWhen(input['done_when'])
           : const [],
@@ -289,12 +399,20 @@ When the task fits a kind of agent; when there is work to run side by side; or w
       checkCwd: context.cwd,
       userWords: asText(input['user_words']),
     );
-    // One started by a subagent works in the foreground: its report goes
-    // back to that subagent, not to the main agent later.
-    final background =
-        context.run.isMain &&
-        input['run_in_background'] != false &&
-        !_truthy(session.environment['CLAUDE_CODE_DISABLE_BACKGROUND_TASKS']);
+    if (isolation == 'worktree') {
+      try {
+        job.worktree = await Worktrees.create(
+          context.cwd,
+          session.commandEnvironment,
+          name: 'agent-${randomId(8)}',
+          baseRef: Worktrees.baseRefSetting(session.settings['worktree']),
+        );
+      } on WorktreeError catch (error) {
+        job.holdsSlot = false;
+        session.subagents.remove(job.agentId);
+        return ToolOutput.error('No worktree for the agent: $error');
+      }
+    }
     final task = session.tasks.registerAgent(
       description: description,
       agentId: job.agentId,
@@ -309,6 +427,10 @@ When the task fits a kind of agent; when there is work to run side by side; or w
         if (!task.backgrounded) task.cancel.cancel('interrupted');
       }),
     );
+    if (queue) {
+      job.enqueue(task, job.prompt);
+      return launched(job, task, queued: true);
+    }
     final done = job.start(task, job.prompt);
     if (!background) {
       final outcome = await Future.any<Object?>([
@@ -331,25 +453,42 @@ When the task fits a kind of agent; when there is work to run side by side; or w
     SubagentJob job,
     BackgroundTask task, {
     bool resumed = false,
-  }) => ToolOutput(
-    '${resumed ? 'The agent took up your message and is at work again' : 'The agent is at work in the background'}; '
-    'you will be told when it is done.\n'
-    'agentId: ${job.agentId} (for you, not the user: send it a message with '
-    'SendMessage to tell it more, or to have it go on once done)\n'
-    'Leave its work to it: keep off the files and questions it is on. Do '
-    'something else, or tell the user briefly what you started and stop '
-    'there.\n'
-    'Its report will be written to: ${task.outputFile}',
-    result: {
-      'status': 'async_launched',
-      'agentId': job.agentId,
-      'description': job.description,
-      'prompt': job.prompt,
-      'outputFile': task.outputFile,
-      'resolvedModel': job.model,
-      if (job.worktree case final worktree?) ...Worktrees.toJson(worktree),
-    },
-  );
+    bool queued = false,
+  }) {
+    // A resume queued by `send` arrives here with only `resumed` set.
+    final waiting = queued || job.queued;
+    final snapshot = waiting ? snapshotFor(job.session) : null;
+    return ToolOutput(
+      '${waiting
+          ? 'The agent is queued behind the subagents at work and starts when one finishes'
+          : resumed
+          ? 'The agent took up your message and is at work again'
+          : 'The agent is at work in the background'}; '
+      'you will be told when it is done.\n'
+      'agentId: ${job.agentId} (for you, not the user: send it a message with '
+      'SendMessage to tell it more, or to have it go on once done)\n'
+      '${snapshot == null ? '' : 'Subagents at work: active ${snapshot.active}/${snapshot.limit} (${snapshot.running} running, ${snapshot.queued} queued).\n'}'
+      'Leave its work to it: keep off the files and questions it is on. Do '
+      'something else, or tell the user briefly what you started and stop '
+      'there.\n'
+      'Its report will be written to: ${task.outputFile}',
+      result: {
+        'status': 'async_launched',
+        'agentId': job.agentId,
+        'description': job.description,
+        'prompt': job.prompt,
+        'outputFile': task.outputFile,
+        'resolvedModel': job.model,
+        if (snapshot case final snapshot?) ...{
+          'queued': true,
+          'active': snapshot.active,
+          'running': snapshot.running,
+          'limit': snapshot.limit,
+        },
+        if (job.worktree case final worktree?) ...Worktrees.toJson(worktree),
+      },
+    );
+  }
 }
 
 /// How a subagent's work came out.
@@ -383,8 +522,9 @@ class SubagentOutcome {
     // caller's judgement. Calls without done_when keep their old report.
     final checks = runDoneChecks(job.doneWhen, job.checkCwd);
     final precheck = precheckSection(checks);
-    final checkResults =
-        precheck == null ? null : [for (final check in checks) check.toJson()];
+    final checkResults = precheck == null
+        ? null
+        : [for (final check in checks) check.toJson()];
     final precheckFields = <String, Object>{
       'done_when_precheck': ?precheck,
       'done_when_results': ?checkResults,
@@ -476,6 +616,24 @@ class SubagentJob {
   /// Whether it is at work now.
   bool running = false;
 
+  /// Whether it counts against the subagent concurrency limit now: from
+  /// when it was made (or resumed) until its work ends, at work, starting
+  /// or [queued]. Counted with the rest in `AgentTool.snapshotFor`.
+  bool holdsSlot = true;
+
+  /// Whether it waits for a free place, its [task] and [text] held until
+  /// one frees (see [enqueue]).
+  bool queued = false;
+  BackgroundTask? _queuedTask;
+  String? _queuedText;
+
+  /// Waits for a place: [task] runs [text] once it is its turn.
+  void enqueue(BackgroundTask task, String text) {
+    queued = true;
+    _queuedTask = task;
+    _queuedText = text;
+  }
+
   /// How its last piece of work ended (`completed`, `failed`, `stopped`),
   /// or `running`.
   String status = 'running';
@@ -516,6 +674,10 @@ class SubagentJob {
   /// end, [task] kept up to date.
   Future<SubagentOutcome> start(BackgroundTask task, String text) async {
     running = true;
+    queued = false;
+    _queuedTask = null;
+    _queuedText = null;
+    holdsSlot = true;
     status = 'running';
     final started = DateTime.now();
     final store = _storeFor();
@@ -593,6 +755,7 @@ class SubagentJob {
       );
     }
     running = false;
+    holdsSlot = false;
     status = switch (result.reason) {
       'end_turn' || 'max_turns' || 'stopped' => 'completed',
       'interrupted' => 'stopped',
@@ -622,6 +785,8 @@ class SubagentJob {
       'stopped' => TaskStatus.killed,
       _ => TaskStatus.failed,
     }, result: body);
+    // The place this one held is free: the next queued agent takes it.
+    AgentTool._pumpQueue(session);
     return SubagentOutcome(
       result,
       DateTime.now().difference(started),
@@ -663,21 +828,53 @@ class SubagentJob {
   }
 
   /// Gives it [message] from [from]: taken up between its tool calls while
-  /// it works, else it goes back to work on it, in the background. Returns
-  /// its task when it went back to work.
+  /// it works (no new place: it holds one already), else it goes back to
+  /// work on it, in the background. Going back counts against the
+  /// concurrency limit like a fresh start: past it, it queues for a free
+  /// place, and past the queue it is refused with the count. Returns its
+  /// task when it went back to work (or waits to).
   BackgroundTask? send(String message, String from) {
     final text = '<agent-message from="$from">\n$message\n</agent-message>';
     if (running) {
       inbox.add(text);
       return null;
     }
+    if (queued) {
+      inbox.add(text);
+      return _queuedTask;
+    }
+    if (holdsSlot) {
+      // Starting (its worktree being made): its inbox is taken up between
+      // its tool calls like a running agent's.
+      inbox.add(text);
+      return null;
+    }
+    final snapshot = AgentTool.snapshotFor(session);
+    final queue =
+        snapshot.active - snapshot.queued >= snapshot.limit &&
+        snapshot.queued < snapshot.limit;
+    if (snapshot.active - snapshot.queued >= snapshot.limit && !queue) {
+      throw ToolFailure(
+        AgentTool._limitText(
+          snapshot,
+          background: true,
+          refused: 'Not resumed',
+        ),
+        result: AgentTool._limitResult(snapshot),
+      );
+    }
+    holdsSlot = true;
     final task = session.tasks.registerAgent(
       description: description,
       agentId: agentId,
       toolUseId: toolUseId,
       agentType: agent.name,
     );
-    unawaited(start(task, text));
+    if (queue) {
+      enqueue(task, text);
+    } else {
+      unawaited(start(task, text));
+    }
     return task;
   }
 }
