@@ -98,7 +98,8 @@ const goalCheckSystem =
     'plain evidence, answer "inconclusive", never "met". Be strict.';
 
 String goalCheckPrompt(String condition, String conversation) =>
-    'The goal:\n$condition\n\nThe conversation (most recent last):\n\n'
+    'The goal:\n$condition\n\nThe evidence, a brief of the conversation '
+    '(most recent last):\n\n'
     '$conversation\n\nIs the goal met?';
 
 /// Has auto mode's classifier judge an action.

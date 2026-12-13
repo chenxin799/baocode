@@ -9,6 +9,7 @@ import 'dart:convert';
 
 import 'package:crypto/crypto.dart' as crypto;
 
+import '../config/extensions.dart';
 import '../hooks/hooks.dart';
 import '../prompts/task_prompts.dart';
 import '../util/cancel.dart';
@@ -228,3 +229,135 @@ class QuickQueryGoalVerifier implements GoalVerifierPort {
     return parseVerifierVerdict(answer);
   }
 }
+
+/// Runs [agent] on [prompt] to its end, under [cancel], within [maxTurns]
+/// requests, and returns its last message. A failed run throws.
+typedef VerifierAgentRun = Future<String> Function({
+  required AgentDefinition agent,
+  required String prompt,
+  required CancelToken cancel,
+  required int maxTurns,
+});
+
+/// [GoalVerifierPort] by the built-in read-only `verifier` agent: it is
+/// handed the evidence brief and may look at the project with tools that
+/// only read before it answers, within [maxTurns] and [timeout]. Its last
+/// message must hold one strict verdict object; a timeout, an error, an
+/// agent that is not read-only or an answer that does not parse is
+/// `inconclusive`, never a pass.
+class SubagentGoalVerifier implements GoalVerifierPort {
+  SubagentGoalVerifier(
+    this.run, {
+    this.timeout = const Duration(minutes: 3),
+    this.maxTurns = 20,
+    AgentDefinition? agent,
+  }) : agent = agent ?? readOnlyVerifier;
+
+  final VerifierAgentRun run;
+  final Duration timeout;
+  final int maxTurns;
+  final AgentDefinition agent;
+
+  /// What a verifier may never use, as the built-in definition denies it.
+  static const requiredDenied = ['Edit', 'Write', 'NotebookEdit', 'Agent'];
+
+  /// The built-in `verifier`, told to end with the verdict object the goal
+  /// takes in place of its report's `VERDICT:` line.
+  static AgentDefinition get readOnlyVerifier {
+    final base = builtInAgents.firstWhere((a) => a.name == 'verifier');
+    return AgentDefinition(
+      name: base.name,
+      description: base.description,
+      source: base.source,
+      model: base.model,
+      tools: base.tools,
+      disallowedTools: base.disallowedTools,
+      permissionMode: base.permissionMode,
+      color: base.color,
+      skills: base.skills,
+      effort: base.effort,
+      isolation: base.isolation,
+      prompt: '${base.prompt}\n\n$goalVerifierAddendum',
+    );
+  }
+
+  /// Whether [agent] cannot write: its denied tools cover [requiredDenied],
+  /// and it names no writing tool among its own.
+  static bool isReadOnly(AgentDefinition agent) {
+    if (!requiredDenied.every(agent.disallowedTools.contains)) return false;
+    final tools = agent.tools;
+    return tools == null ||
+        tools.every(
+          (tool) => !const ['Edit', 'Write', 'NotebookEdit'].contains(tool),
+        );
+  }
+
+  @override
+  Future<VerifierVerdict> verify(
+    String condition,
+    String evidence, {
+    CancelToken? cancel,
+  }) async {
+    if (condition.trim().isEmpty) {
+      return const VerifierVerdict.inconclusive(
+        'No goal to verify.',
+        code: 'no_goal',
+      );
+    }
+    if (evidence.trim().isEmpty) {
+      return const VerifierVerdict.inconclusive(
+        'There is no evidence to verify against.',
+        code: 'empty_evidence',
+      );
+    }
+    if (!isReadOnly(agent)) {
+      return const VerifierVerdict.inconclusive(
+        'The verifier agent is not read-only.',
+        code: 'verifier_error',
+      );
+    }
+    final own = CancelToken(cancel);
+    final timer = Timer(timeout, () => own.cancel('timed out'));
+    final String answer;
+    try {
+      answer = await run(
+        agent: agent,
+        prompt: subagentGoalPrompt(condition, evidence),
+        cancel: own,
+        maxTurns: maxTurns,
+      );
+    } on Cancelled {
+      if (cancel?.isCancelled ?? false) rethrow;
+      return const VerifierVerdict.inconclusive(
+        'The verifier did not answer in time.',
+        code: 'timeout',
+      );
+    } on Object catch (error) {
+      return VerifierVerdict.inconclusive(
+        'The verifier failed: $error',
+        code: 'verifier_error',
+      );
+    } finally {
+      timer.cancel();
+    }
+    return parseVerifierVerdict(answer);
+  }
+}
+
+/// What the goal's verifier agent is told besides its own role.
+const goalVerifierAddendum =
+    'You are checking whether a coding agent has met the goal its user set. '
+    'You may look at the project with the tools you have, which only read; '
+    'change nothing. Your last message must be one JSON object only, with '
+    'no other text and not your usual report: '
+    '{"verdict": "met", "reason": "the evidence that proves it"} when the '
+    'goal is met; {"verdict": "not_met", "reason": "what is still missing", '
+    '"gaps": ["each missing thing"]} when it is not; or '
+    '{"verdict": "inconclusive", "reason": "why you cannot tell"}. A "met" '
+    'verdict needs a reason naming evidence you saw; without plain '
+    'evidence, answer "inconclusive", never "met". Be strict.';
+
+String subagentGoalPrompt(String condition, String evidence) =>
+    'The goal:\n$condition\n\nThe evidence brief of the agent\'s work (its '
+    'own claims are not proof; check them against the project):\n\n'
+    '$evidence\n\nIs the goal met? Answer with the JSON verdict object only.';

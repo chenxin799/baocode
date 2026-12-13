@@ -38,6 +38,7 @@ class Harness {
     String? coreSystemPrompt,
     String? appendSystemPrompt,
     GoalVerifierPort? goalVerifier,
+    int? maxTurns,
   }) async {
     final root =
         from?.root ??
@@ -74,6 +75,7 @@ class Harness {
         systemPrompt: systemPrompt,
         coreSystemPrompt: coreSystemPrompt,
         appendSystemPrompt: appendSystemPrompt,
+        maxTurns: maxTurns,
         environment: {
           'HOME': root,
           'PATH': Platform.environment['PATH'] ?? '/usr/bin:/bin',

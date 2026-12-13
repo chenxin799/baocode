@@ -13,6 +13,7 @@ import '../config/settings.dart';
 import '../hooks/hooks.dart';
 import '../prompts/system_prompt.dart';
 import '../prompts/task_prompts.dart';
+import '../tools/agent_tool.dart';
 import '../tools/file_state.dart';
 import '../tools/pdf_info.dart';
 import '../tools/read_tool.dart';
@@ -21,8 +22,10 @@ import '../util/cancel.dart';
 import '../util/ids.dart';
 import '../util/json.dart';
 import 'agent_loop.dart';
+import 'agent_run.dart';
 import 'compaction.dart';
 import 'context.dart';
+import 'evidence_brief.dart';
 import 'goal_verifier.dart';
 import 'session.dart';
 import 'session_store.dart';
@@ -1867,10 +1870,59 @@ class AgentEngine {
   static const _repeatedNotMetLimit = 5;
   static const _repeatedInconclusiveLimit = 5;
 
-  /// The verifier that settles goals, injected or the small-model errand
-  /// over the session's `quickQuery`.
+  /// Set to `subagent` to have goals checked by the read-only `verifier`
+  /// agent instead of the small-model errand.
+  static const goalVerifierEnv = 'BAOCODE_GOAL_VERIFIER';
+
+  /// The verifier that settles goals: the injected one; else, when
+  /// [goalVerifierEnv] says `subagent`, the read-only `verifier` agent; else
+  /// the small-model errand over the session's `quickQuery`.
   GoalVerifierPort get _goalVerifier =>
       _injectedGoalVerifier ??
+      (session.environment[goalVerifierEnv]?.trim().toLowerCase() == 'subagent'
+          ? SubagentGoalVerifier(_runVerifierAgent)
+          : _quickGoalVerifier);
+
+  /// Runs [agent] quietly, in don't-ask mode so that nothing but what its
+  /// read-only tools may do goes through, and returns its last message.
+  Future<String> _runVerifierAgent({
+    required AgentDefinition agent,
+    required String prompt,
+    required CancelToken cancel,
+    required int maxTurns,
+  }) async {
+    final model = AgentTool.modelFor(session, agent, null);
+    final run = AgentRun(
+      session: session,
+      agentId: 'goal-${randomHex(4)}',
+      agentType: agent.name,
+      modeOverride: agent.permissionMode ?? 'dontAsk',
+    )..quiet = true;
+    final store = SessionStore(sessionId: session.sessionId, cwd: session.cwd);
+    store.append({
+      'type': 'user',
+      'message': {'role': 'user', 'content': prompt},
+      'isSidechain': true,
+      'parentUuid': null,
+    });
+    final tools = session.toolbox.forAgent(agent);
+    final result = await AgentLoop(
+      session: session,
+      run: run,
+      store: store,
+      tools: tools,
+      prompt: session.context.agent(agent, model, tools),
+      model: model,
+      maxTurns: maxTurns,
+    ).runTurn(cancel);
+    if (result.reason == 'interrupted') throw Cancelled(cancel.reason);
+    if (result.reason == 'error') {
+      throw StateError(result.error ?? 'the verifier agent failed');
+    }
+    return result.lastText;
+  }
+
+  GoalVerifierPort get _quickGoalVerifier =>
       QuickQueryGoalVerifier(
         ({
           required String system,
@@ -1956,7 +2008,7 @@ class AgentEngine {
     session.resetGoalCircuitBreaker();
   }
 
-  /// Runs the verifier on the transcript; a failing verifier is
+  /// Runs the verifier on a bounded brief of the work; a failing verifier is
   /// inconclusive, never a pass and never an error that ends the turn as if
   /// the goal were done. Cancellation propagates.
   Future<VerifierVerdict> _verdictFor(
@@ -1964,9 +2016,13 @@ class AgentEngine {
     CancelToken cancel,
   ) async {
     try {
+      final brief = EvidenceBrief.fromMessages(
+        condition,
+        session.store.apiMessages(),
+      );
       return await _goalVerifier.verify(
         condition,
-        transcriptText(session.store.apiMessages(), maxChars: 40000),
+        brief.render(),
         cancel: cancel,
       );
     } on Cancelled {
