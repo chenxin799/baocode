@@ -838,7 +838,7 @@ class AgentLoop {
 
   Future<_Answer> _stream(ModelRequest request, CancelToken cancel) async {
     if (isMain) session.emitSystem('status', {'status': 'requesting'});
-    final started = DateTime.now();
+    var started = DateTime.now();
     var accumulator = MessageAccumulator();
     var guard = ReplyLoopGuard();
     ReplyLoopTrip? loop;
@@ -857,6 +857,11 @@ class AgentLoop {
         }),
       )) {
         if (event['type'] == 'stream_restart') {
+          // The cut-off attempt was still billed: count its usage before
+          // its accumulator is thrown away, and time the next attempt
+          // from here so this segment is not counted twice.
+          _countUsage(accumulator, started);
+          started = DateTime.now();
           // What was kept of the answer cut off is gone with it.
           if (written.isNotEmpty) store.rewindTo(written.first);
           written.clear();

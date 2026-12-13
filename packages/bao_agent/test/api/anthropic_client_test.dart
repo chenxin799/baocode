@@ -209,6 +209,153 @@ void main() {
     },
   );
 
+  test('deterministic refusals are never retried, however dressed', () async {
+    // (status, type, message): auth, quota/billing, every 4xx but
+    // 408/429, too-long and a gateway content verdict — several carrying
+    // the transient words (timeout, overloaded) that used to talk the
+    // client into retrying them.
+    const cases = [
+      (400, 'timeout_error', 'request timeout; overloaded; try again'),
+      (401, 'api_error', 'invalid x-api-key'),
+      (403, 'permission_error', 'permission denied after a timeout'),
+      (402, 'billing_error', 'billing_error: insufficient_quota'),
+      (413, 'api_error', 'request too large; overloaded'),
+      (409, 'api_error', 'conflict; overloaded, timeout'),
+      (400, 'overloaded_error', 'prompt is too long: 300000 tokens'),
+      (429, 'insufficient_quota', 'quota exceeded'),
+      (500, 'content_error', 'content_error: blocked by policy'),
+      (503, 'api_error', 'content_error from upstream moderation'),
+      (500, 'authentication_error', 'invalid x-api-key'),
+    ];
+    for (final (status, type, message) in cases) {
+      final before = api.headers.length;
+      api.troubles.add(
+        HttpTrouble(status, type: type, message: message),
+      );
+      final error = await client()
+          .stream(request)
+          .drain<void>()
+          .then<ApiError?>((_) => null, onError: (Object e) => e as ApiError);
+      expect(error, isNotNull, reason: '$status $type');
+      expect(error!.retryable, isFalse, reason: '$status $type: $message');
+      expect(api.headers, hasLength(before + 1), reason: '$status $type');
+    }
+  });
+
+  test('transient refusals are still retried', () async {
+    api.troubles.addAll([
+      const HttpTrouble(
+        408,
+        type: 'api_error',
+        message: 'request timeout',
+        headers: {'retry-after-ms': '1'},
+      ),
+      const HttpTrouble(
+        503,
+        type: 'overloaded_error',
+        message: 'overloaded; timeout',
+        headers: {'retry-after-ms': '1'},
+      ),
+      const HttpTrouble(
+        500,
+        type: 'api_error',
+        message: 'internal error',
+        headers: {'retry-after-ms': '1'},
+      ),
+    ]);
+    api.model.script.add(Reply.text('finally'));
+    final retries = <RetryInfo>[];
+    final events = await client()
+        .stream(request, onRetry: retries.add)
+        .toList();
+    expect(events.last['type'], 'message_stop');
+    expect(retries.map((r) => r.status), [408, 503, 500]);
+    expect(api.headers, hasLength(4));
+  });
+
+  test(
+    'x-should-retry: true still overrides a deterministic refusal',
+    () async {
+      api.troubles.add(
+        const HttpTrouble(
+          400,
+          type: 'invalid_request_error',
+          message: 'prompt is too long',
+          headers: {'x-should-retry': 'true', 'retry-after-ms': '1'},
+        ),
+      );
+      api.model.script.add(Reply.text('finally'));
+      final events = await client().stream(request).toList();
+      expect(events.last['type'], 'message_stop');
+      expect(api.headers, hasLength(2));
+    },
+  );
+
+  test('a content verdict in the stream is not retried either', () async {
+    api.troubles.add(const StreamTrouble('content_error'));
+    final error = await client()
+        .stream(request)
+        .drain<void>()
+        .then<ApiError?>((_) => null, onError: (Object e) => e as ApiError);
+    expect(error!.type, 'content_error');
+    expect(error.retryable, isFalse);
+    expect(api.headers, hasLength(1));
+  });
+
+  test('a refusal cooldown longer than the backoff is waited out', () async {
+    api.troubles.add(
+      const HttpTrouble(
+        503,
+        type: 'api_error',
+        message: 'cooling down after refusal, retry after 1s',
+      ),
+    );
+    api.model.script.add(Reply.text('finally'));
+    final retries = <RetryInfo>[];
+    final events = await client()
+        .stream(request, onRetry: retries.add)
+        .toList();
+    expect(events.last['type'], 'message_stop');
+    // First backoff is half a second; the cooldown asks for a second.
+    expect(retries.single.delay, const Duration(seconds: 1));
+  });
+
+  test('a backoff longer than the refusal cooldown wins', () async {
+    api.troubles.addAll([
+      const HttpTrouble(503, headers: {'retry-after-ms': '0'}),
+      const HttpTrouble(503, headers: {'retry-after-ms': '0'}),
+      const HttpTrouble(
+        503,
+        type: 'api_error',
+        message: 'cooling down after refusal. Retry after 1s.',
+      ),
+    ]);
+    api.model.script.add(Reply.text('finally'));
+    final retries = <RetryInfo>[];
+    final events = await client()
+        .stream(request, onRetry: retries.add)
+        .toList();
+    expect(events.last['type'], 'message_stop');
+    // Third attempt: the backoff alone is two seconds and more.
+    expect(retries.last.delay, greaterThanOrEqualTo(const Duration(seconds: 2)));
+    expect(retries.last.delay, lessThan(const Duration(seconds: 3)));
+  });
+
+  test('a refusal cooldown longer than Retry-After is waited out', () async {
+    api.troubles.add(
+      const HttpTrouble(
+        503,
+        type: 'api_error',
+        message: 'cooling down after refusal, retry after 1s',
+        headers: {'retry-after-ms': '10'},
+      ),
+    );
+    api.model.script.add(Reply.text('finally'));
+    final retries = <RetryInfo>[];
+    await client().stream(request, onRetry: retries.add).drain<void>();
+    expect(retries.single.delay, const Duration(seconds: 1));
+  });
+
   test('an error mid-answer, or a dropped connection: started over', () async {
     api.troubles.addAll([const StreamTrouble('overloaded_error'), const Cut()]);
     api.model.script.add(Reply.text('whole'));

@@ -176,7 +176,11 @@ class AnthropicClient implements ModelClient {
       } on ApiError catch (error) {
         if (!error.retryable || attempt >= config.maxRetries) rethrow;
         attempt++;
-        final delay = _delay(attempt, error.retryAfter);
+        final delay = _delay(
+          attempt,
+          error.retryAfter,
+          _refusalCooldown(error.message),
+        );
         onRetry?.call(
           RetryInfo(
             attempt: attempt,
@@ -197,14 +201,57 @@ class AnthropicClient implements ModelClient {
 
   /// How long to wait before attempt [attempt]: what the API said, else
   /// doubling from half a second up to half a minute, with some jitter.
-  static Duration _delay(int attempt, Duration? retryAfter) {
+  /// A refusal [cooldown] the body named ("retry after Ns") is waited out
+  /// in full when it is the longer of the two.
+  static Duration _delay(
+    int attempt,
+    Duration? retryAfter, [
+    Duration? cooldown,
+  ]) {
+    final Duration base;
     if (retryAfter != null && retryAfter <= const Duration(minutes: 5)) {
-      return retryAfter;
+      base = retryAfter;
+    } else {
+      final backoff = 500 * math.pow(2, attempt - 1);
+      final capped = math.min(backoff, 32000).toInt();
+      final jitter = math.Random().nextInt(math.max(1, capped ~/ 4));
+      base = Duration(milliseconds: capped + jitter);
     }
-    final base = 500 * math.pow(2, attempt - 1);
-    final capped = math.min(base, 32000).toInt();
-    final jitter = math.Random().nextInt(math.max(1, capped ~/ 4));
-    return Duration(milliseconds: capped + jitter);
+    return cooldown != null && cooldown > base ? cooldown : base;
+  }
+
+  static final _refusalCooldownPattern = RegExp(
+    r'cooling down after refusal[^.]*?retry after\s*(\d+(?:\.\d+)?)\s*'
+    r'(milliseconds?|ms|seconds?|sec|minutes?|min|s|m)?',
+    caseSensitive: false,
+  );
+
+  static final _retryAfterPattern = RegExp(
+    r'retry after\s*(\d+(?:\.\d+)?)\s*'
+    r'(milliseconds?|ms|seconds?|sec|minutes?|min|s|m)?',
+    caseSensitive: false,
+  );
+
+  /// The wait a refusal cooldown in [message] asks for ("cooling down
+  /// after refusal… retry after Ns"), or null when it asks for none.
+  static Duration? _refusalCooldown(String message) {
+    final match =
+        _refusalCooldownPattern.firstMatch(message) ??
+        (message.toLowerCase().contains('cooling down') &&
+                message.toLowerCase().contains('refusal')
+            ? _retryAfterPattern.firstMatch(message)
+            : null);
+    if (match == null) return null;
+    final value = double.tryParse(match.group(1)!);
+    if (value == null) return null;
+    final unit = (match.group(2) ?? 's').toLowerCase();
+    if (unit == 'ms' || unit.startsWith('milli')) {
+      return Duration(milliseconds: value.round());
+    }
+    if (unit == 'm' || unit.startsWith('min')) {
+      return Duration(milliseconds: (value * 60000).round());
+    }
+    return Duration(milliseconds: (value * 1000).round());
   }
 
   Stream<Map<String, Object?>> _once(
@@ -271,7 +318,9 @@ class AnthropicClient implements ModelClient {
             throw ApiError(
               message,
               type: kind,
-              retryable: _retryableType(kind),
+              retryable:
+                  !_deterministicRefusal(null, kind, message) &&
+                  _retryableType(kind),
               requestId: requestId,
             );
           }
@@ -326,6 +375,53 @@ class AnthropicClient implements ModelClient {
       type == 'rate_limit_error' ||
       type == 'timeout_error';
 
+  /// Error types no retry can fix: the key is refused, the quota is gone,
+  /// the request itself is wrong or too long, or a gateway's content
+  /// verdict on it is final. Retrying one only spends the same answer
+  /// again, however it is dressed — a 4xx whose body talks of timeouts
+  /// and overload is still a refusal, not a stall.
+  static const _deterministicTypes = {
+    'authentication_error',
+    'permission_error',
+    'billing_error',
+    'insufficient_quota',
+    'quota_exceeded',
+    'invalid_request_error',
+    'not_found_error',
+    'request_too_large',
+    'content_error',
+  };
+
+  /// Whether a refusal is deterministic, from its [status] (when it came
+  /// as an HTTP answer), its error [type] and what its body [message]
+  /// actually says. The caller still honours an explicit `x-should-retry`
+  /// header over this.
+  static bool _deterministicRefusal(
+    int? status,
+    String? type,
+    String message,
+  ) {
+    if (type != null && _deterministicTypes.contains(type)) return true;
+    if (status != null &&
+        status >= 400 &&
+        status < 500 &&
+        status != 408 &&
+        status != 429) {
+      return true;
+    }
+    final lower = message.toLowerCase();
+    return lower.contains('content_error') ||
+        lower.contains('insufficient_quota') ||
+        lower.contains('quota exceeded') ||
+        lower.contains('billing_error') ||
+        lower.contains('prompt is too long') ||
+        lower.contains('too many tokens') ||
+        lower.contains('context length') ||
+        lower.contains('context window') ||
+        lower.contains('request_too_large') ||
+        lower.contains('request too large');
+  }
+
   static Future<String> _readBody(HttpClientResponse response) async {
     try {
       return await response
@@ -367,15 +463,18 @@ class AnthropicClient implements ModelClient {
       },
     };
     final shouldRetry = headers.value('x-should-retry');
+    // The header says so either way; without it a deterministic refusal
+    // (auth, quota, a 4xx other than 408/429, too long, a content verdict)
+    // is never retried, whatever transient words its body carries.
     final retryable = switch (shouldRetry) {
       'true' => true,
       'false' => false,
       _ =>
-        status == 408 ||
-            status == 409 ||
-            status == 429 ||
-            status >= 500 ||
-            (type != null && _retryableType(type)),
+        !_deterministicRefusal(status, type, message) &&
+            (status == 408 ||
+                status == 429 ||
+                status >= 500 ||
+                (type != null && _retryableType(type))),
     };
     return ApiError(
       message,
