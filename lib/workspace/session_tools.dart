@@ -785,17 +785,7 @@ abstract final class SessionTools {
         (input, call) async {
           final thread = chat(input['session'], call);
           final (:session, :loaded) = await _opened(thread);
-          final pending = {
-            for (final change in session.fileChanges) change.path: change,
-          };
-          final edited = <String>{
-            for (var i = 0; i < session.itemCount; i++)
-              if (session.itemAt(i)
-                  case ToolCallItem(kind: ToolKind.edit, :final path?)
-                  when path.isNotEmpty)
-                path,
-            ...pending.keys,
-          };
+          final (:edited, :pending) = _editsOf(session);
           final at = agentWorkPathOf(session);
           return [
             if (edited.isEmpty)
@@ -818,6 +808,51 @@ abstract final class SessionTools {
         summary: titled,
       ),
     ];
+  }
+
+  /// The files [session] edited, in the order it did: those its edit tool
+  /// calls name, then those with changes the user has not kept or undone
+  /// ([pending], by path). What `session_changes`, a report's deliverables
+  /// and the precheck's delivered files all go by.
+  static ({Set<String> edited, Map<String, FileChange> pending}) _editsOf(
+    ChatSession session,
+  ) {
+    final pending = {
+      for (final change in session.fileChanges) change.path: change,
+    };
+    return (
+      edited: editedPaths([
+        for (var i = 0; i < session.itemCount; i++) session.itemAt(i),
+      ], pending.keys),
+      pending: pending,
+    );
+  }
+
+  /// The files edited: those [items]' edit tool calls name, then
+  /// [changedPaths], each once.
+  @visibleForTesting
+  static Set<String> editedPaths(
+    Iterable<ChatItem> items,
+    Iterable<String> changedPaths,
+  ) => <String>{
+    for (final item in items)
+      if (item case ToolCallItem(kind: ToolKind.edit, :final path?)
+          when path.isNotEmpty)
+        path,
+    ...changedPaths,
+  };
+
+  /// A report's list of the files [session] edited; null when it edited
+  /// none.
+  static String? _deliveredSection(ChatSession session) {
+    final edited = _editsOf(session).edited;
+    if (edited.isEmpty) return null;
+    const shown = 50;
+    return [
+      'Delivered files (what it edited):',
+      for (final path in edited.take(shown)) '- $path',
+      if (edited.length > shown) '- … and ${edited.length - shown} more',
+    ].join('\n');
   }
 
   /// [text] to [thread] from the agent asking: as another agent's message,
@@ -1087,14 +1122,18 @@ abstract final class SessionTools {
             : '$name is done: the message is its whole reply.',
       ),
     };
-    // A machine precheck of the dispatch's done_when, appended without
-    // changing the report's shape. Unchecked criteria are left to the
-    // caller's judgement, never counted as failures.
-    final precheck = _reports?.precheckFor(thread);
-    if (precheck == null) return report;
+    // What it delivered, and a machine precheck of the dispatch's done_when,
+    // appended without changing the report's shape. Unchecked criteria are
+    // left to the caller's judgement, never counted as failures.
+    final extras = [
+      ?_deliveredSection(session),
+      ?_reports?.precheckFor(thread),
+    ];
+    if (extras.isEmpty) return report;
+    final more = extras.join('\n\n');
     return (
-      text: '${report.text}\n\n$precheck',
-      note: '${report.note}\n\n$precheck',
+      text: '${report.text}\n\n$more',
+      note: '${report.note}\n\n$more',
     );
   }
 
@@ -1255,7 +1294,19 @@ class _Reports {
   String? precheckFor(AgentThread thread) {
     final kept = _prechecks[thread];
     if (kept == null) return null;
-    return precheckSection(runDoneChecks(kept.criteria, kept.cwd));
+    // The files it edited, as the folder the checks resolve against sees
+    // them, so a check naming one finds it. A conversation that edited none
+    // has nothing to match against: its checks read the files as named.
+    final edited = SessionTools._editsOf(thread.session).edited;
+    final delivered = edited.isEmpty
+        ? null
+        : {
+            for (final path in edited)
+              p.normalize(p.isAbsolute(path) ? path : p.join(kept.cwd, path)),
+          }.toList();
+    return precheckSection(
+      runDoneChecks(kept.criteria, kept.cwd, delivered: delivered),
+    );
   }
 
   Future<void> _load() async {
