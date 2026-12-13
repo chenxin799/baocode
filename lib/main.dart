@@ -545,6 +545,12 @@ void followSettingsFiles(SettingsFiles files) {
   SessionToolsSetting.current = () => SessionToolsSetting.enabled(
     files.settings[SessionToolsSetting.settingKey],
   );
+  SessionToolsSetting.maxConcurrent = () => SessionToolsSetting.limitOf(
+    files.settings[SessionToolsSetting.maxConcurrentKey],
+  );
+  SessionToolsSetting.nestedCurrent = () => SessionToolsSetting.nestedOf(
+    files.settings[SessionToolsSetting.nestedKey],
+  );
   PromptSuggestions.current = () =>
       PromptSuggestions.enabled(files.settings[PromptSuggestions.settingKey]);
   // The composer's Polish button, shown or not as it changes.
