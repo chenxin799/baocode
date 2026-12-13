@@ -82,4 +82,98 @@ void main() {
     expect(reminders().length, 1, reason: 'no carry-over into the next turn');
     expect(h.lastResult['result'], 'second');
   });
+
+  test('A/B batches alternating: one reminder, tools still run', () async {
+    h = await Harness.start(files: {'a.txt': 'A', 'b.txt': 'B'});
+    // Six alternating batches: check a.txt, edit b.txt, check a.txt, ...
+    final aPath = p.join(h.cwd, 'a.txt');
+    h.model.script.addAll([
+      for (var i = 0; i < 3; i++) ...[
+        Reply.tool('Read', {'file_path': aPath}),
+        Reply.tool('Bash', {
+          'command': 'echo ping',
+          'description': 'do real work',
+        }),
+      ],
+      Reply.text('done'),
+    ]);
+    await h.turn('go');
+    expect(h.toolResults.length, 6);
+    expect(h.lastResult['result'], 'done');
+    final notes = reminders();
+    expect(notes, isNotEmpty, reason: 'a repeated pattern warns the model');
+    expect(notes.length, lessThanOrEqualTo(1), reason: 'one per turn');
+    final text = jsonEncode(notes.first);
+    expect(text, contains('Runaway check'));
+    expect(text.toLowerCase(), contains('do not save'));
+  });
+
+  test('polling the same task: reminder, but the tool still runs', () async {
+    h = await Harness.start();
+    // TaskOutput is not offered by this build, so the call fails — the same
+    // way every time. The progress streak is what crosses.
+    h.model.script.addAll([
+      for (var i = 0; i < 3; i++)
+        Reply.tool('TaskOutput', {'task_id': 't1', 'i': i}),
+      Reply.text('done'),
+    ]);
+    await h.turn('go');
+    expect(h.toolResults.length, 3);
+    expect(h.permissionRequests, isEmpty);
+    expect(h.lastResult['result'], 'done');
+    final notes = reminders();
+    expect(notes.length, 1);
+    final text = jsonEncode(notes.single);
+    expect(text, contains('Runaway check'));
+    expect(
+      text.contains('same progress') ||
+          text.contains('wait or status check') ||
+          text.contains('same kind of error'),
+      isTrue,
+    );
+    expect(text.toLowerCase(), contains('do not save'));
+  });
+
+  test('Bash wait commands that pile up remind once', () async {
+    h = await Harness.start();
+    h.model.script.addAll([
+      for (var i = 0; i < 3; i++)
+        Reply.tool('Bash', {'command': 'sleep 1', 'description': 'wait'}),
+      Reply.text('done'),
+    ]);
+    await h.turn('go');
+    expect(h.toolResults.length, 3);
+    expect(h.lastResult['result'], 'done');
+    final notes = reminders();
+    expect(notes.length, 1);
+    final text = jsonEncode(notes.single).toLowerCase();
+    expect(text, contains('do not save'));
+    expect(
+      text.contains('wait or status check') ||
+          text.contains('same progress') ||
+          text.contains('same tool'),
+      isTrue,
+    );
+  });
+
+  test('unchanged tool output repeats: one reminder, nothing blocked',
+      () async {
+    h = await Harness.start(files: {'keep.txt': 'same'});
+    h.model.script.addAll([
+      for (var i = 0; i < 3; i++)
+        Reply.tool('Bash', {
+          'command': 'wc -c keep.txt',
+          'description': 'check file size',
+        }),
+      Reply.text('done'),
+    ]);
+    await h.turn('go');
+    expect(h.toolResults.length, 3);
+    expect(h.lastResult['result'], 'done');
+    final notes = reminders();
+    expect(notes.length, 1);
+    expect(jsonEncode(notes.single), contains('Runaway check'));
+    expect(jsonEncode(notes.single).toLowerCase(), contains('do not save'));
+  });
+
 }

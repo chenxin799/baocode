@@ -1065,6 +1065,12 @@ class AgentLoop {
   /// Runs [calls]: those that may run together at once, the others in
   /// turn. Returns whether a hook stopped the turn.
   Future<bool> _runCalls(List<_Call> calls, CancelToken cancel) async {
+    // What the whole model answer asked for, so the runaway check can see a
+    // batch alternating with another (`A -> B -> A -> B`).
+    final batchKey = [
+      for (final call in calls)
+        '${call.name}\u0000${actionFingerprint(call.input)}',
+    ].join('\u0000');
     final groups = <List<_Call>>[];
     var groupSafe = false;
     for (final call in calls) {
@@ -1082,10 +1088,13 @@ class AgentLoop {
     for (final group in groups) {
       if (cancel.isCancelled) break;
       if (group.length == 1) {
-        if (await _runCall(group.single, cancel)) stopped = true;
+        if (await _runCall(group.single, cancel, batchKey: batchKey)) {
+          stopped = true;
+        }
       } else {
         final results = await Future.wait([
-          for (final call in group) _runCall(call, cancel),
+          for (final call in group)
+            _runCall(call, cancel, batchKey: batchKey),
         ]);
         if (results.any((r) => r)) stopped = true;
       }
@@ -1114,7 +1123,11 @@ class AgentLoop {
 
   /// Runs one call, from its checks to its answer. Returns whether a hook
   /// stopped the turn.
-  Future<bool> _runCall(_Call call, CancelToken cancel) async {
+  Future<bool> _runCall(
+    _Call call,
+    CancelToken cancel, {
+    String? batchKey,
+  }) async {
     final tool = tools.find(call.name);
     final context = ToolContext(
       session: session,
@@ -1192,8 +1205,15 @@ class AgentLoop {
     call.done = true;
     _appendResult(call, output);
     final reminder = _runaway.observe(
-      actionKey: '${tool?.name ?? call.name}\x00${actionFingerprint(call.input)}',
-      errorFamily: output.isError ? errorFamily(output.text) : null,
+      RunawayObservation(
+        actionKey: '${tool?.name ?? call.name}\x00${actionFingerprint(call.input)}',
+        toolName: tool?.name ?? call.name,
+        input: call.input,
+        outputText: output.text,
+        isError: output.isError,
+        errorFamily: output.isError ? errorFamily(output.text) : null,
+        batchKey: batchKey,
+      ),
     );
     if (reminder != null) _appendUser(reminder, meta: true);
     return stop;
