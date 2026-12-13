@@ -20,6 +20,7 @@ import '../kernel/kernel_registry.dart';
 import '../kernel/kernel_types.dart';
 import '../l10n/l10n.dart';
 import '../models/model_providers.dart';
+import '../platform/app_platform.dart';
 import '../theme/workbench_theme.dart' show ColorThemeStorage;
 import '../remote/remote_location.dart';
 import '../remote/ssh_host.dart' show SshHostState, SshHosts;
@@ -166,6 +167,17 @@ class AgentThread {
   /// session after that is said elsewhere. Null while it runs.
   DateTime? _quietSince;
 
+  /// When its conversation was last opened here (see `Workspace._listen`):
+  /// with [updatedAt], how recently it was last active, for the idle
+  /// closing's most-recently-used order.
+  DateTime? _lastOpenedAt;
+
+  /// Whether it was unread when its session was closed idle (see
+  /// `Workspace._closeIdle`), while its conversation is closed: null
+  /// when it was not closed idle, or its conversation has been opened
+  /// again and the seen baseline aligned (see `Workspace._listen`).
+  bool? _wasUnreadOnClose;
+
   /// Its session's id: none for a new agent until its first message.
   String? get id => (isOpen ? session.sessionId : null) ?? record?.id;
   String? get _id => id;
@@ -237,10 +249,24 @@ class AgentThread {
   /// The last turn end the user has seen (see [ChatSession.lastTurnEndSeq]).
   int _seenSeq;
 
-  /// A turn ended since the user last looked.
-  bool get unread => (_session?.lastTurnEndSeq ?? 0) > _seenSeq;
+  /// A turn ended since the user last looked. Closed idle, whether it
+  /// was unread then ([_wasUnreadOnClose]) is what is shown.
+  bool get unread {
+    final session = _session;
+    if (session != null) return session.lastTurnEndSeq > _seenSeq;
+    return _wasUnreadOnClose ?? _seenSeq < 0;
+  }
 
-  void _markSeen() => _seenSeq = _session?.lastTurnEndSeq ?? 0;
+  void _markSeen() {
+    final session = _session;
+    if (session != null) {
+      _seenSeq = session.lastTurnEndSeq;
+    } else {
+      // Looked at while closed: the unread kept from its closing goes.
+      _wasUnreadOnClose = false;
+      _seenSeq = 0;
+    }
+  }
 
   KernelDescriptor get kernel => _session?.kernel ?? _kernel;
 
@@ -334,6 +360,7 @@ class Workspace extends ChangeNotifier implements ColorThemeStorage {
     this.workspaceDirectories = const ProjectWorkspaceDirectories(),
     ResumeAfterReset? resumes,
     this.welcome,
+    DateTime Function()? clock,
   }) : _projects = [...projects],
        resumes = resumes ?? ResumeAfterReset.current,
        icons = icons ?? IconLibrary(),
@@ -341,7 +368,8 @@ class Workspace extends ChangeNotifier implements ColorThemeStorage {
        kernels = kernels ?? KernelRegistry.all,
        _preferredKernel = (kernels ?? KernelRegistry.all).first,
        _store = preferences,
-       _draftStore = drafts {
+       _draftStore = drafts,
+       _clock = clock ?? DateTime.now {
     this.icons
       ..onRemoved = _forgetIconImage
       ..addListener(notifyListeners);
@@ -362,6 +390,10 @@ class Workspace extends ChangeNotifier implements ColorThemeStorage {
   /// The strings of the app's language, for the titles given here: they
   /// are kept with the session, so are in the language of when given.
   final AppLocalizations Function() l10n;
+
+  /// The time, as the idle closing has it: when each conversation was
+  /// opened and went quiet. The wall clock, unless given under test.
+  final DateTime Function() _clock;
 
   /// What a new user is set up with, the first time: a folder to work in
   /// and the demo conversation there (see [_welcomeNew]). None, nothing.
@@ -1194,6 +1226,7 @@ class Workspace extends ChangeNotifier implements ColorThemeStorage {
     _windowFolders = shown;
     _chatWindowShown = chat;
     added.forEach(_ensureIdeChat);
+    _scheduleIdleClose();
     if (_markShownSeen() || added.isNotEmpty) notifyListeners();
   }
 
@@ -1203,6 +1236,7 @@ class Workspace extends ChangeNotifier implements ColorThemeStorage {
 
   void showAgentWindows(Iterable<AgentThread> threads) {
     _windowAgents = threads.toSet();
+    _scheduleIdleClose();
     if (_markShownSeen()) notifyListeners();
   }
 
@@ -1500,6 +1534,7 @@ class Workspace extends ChangeNotifier implements ColorThemeStorage {
     if (_layout == layout) return;
     _layout = layout;
     _markShownSeen();
+    _scheduleIdleClose();
     _save();
     notifyListeners();
   }
@@ -3627,11 +3662,45 @@ class Workspace extends ChangeNotifier implements ColorThemeStorage {
     // Named while closed: its CLI keeps the name once running.
     if (_names[thread.record?.id] case final name?) thread.session.rename(name);
     _followDraft(thread);
-    thread._quietSince = DateTime.now();
+    thread._quietSince = _clock();
+    thread._lastOpenedAt = thread._quietSince;
     void listener() => _sync(thread);
     _listeners[thread] = listener;
     thread.session.addListener(listener);
     _snapshots[thread] = thread._snapshot;
+    _alignSeenAfterIdleClose(thread);
+    _scheduleIdleClose();
+  }
+
+  /// A conversation closed idle and opened again (see [_closeIdle]): once
+  /// its history is read, [AgentThread._seenSeq] is aligned to the turn
+  /// ends the reading reached, which the conversation closed idle left
+  /// counting its own. Unread when it closed, it stays unread (`-1`,
+  /// below every seq), unless it has been looked at since; read, it is
+  /// seen to the last turn end read, so turn ends replayed below the
+  /// count it closed with do not read as unseen.
+  void _alignSeenAfterIdleClose(AgentThread thread) {
+    if (thread._wasUnreadOnClose == null) return;
+    final session = thread.session;
+    void align() {
+      if (session.loadingHistory) return;
+      session.removeListener(align);
+      if (!identical(thread._session, session)) return;
+      final wasUnread = thread._wasUnreadOnClose;
+      thread._wasUnreadOnClose = null;
+      thread._seenSeq =
+          (wasUnread ?? false) && !(_windowActive && isShown(thread))
+          ? -1
+          : session.lastTurnEndSeq;
+      if (_snapshots[thread] case final before?
+          when before != thread._snapshot) {
+        _snapshots[thread] = thread._snapshot;
+        notifyListeners();
+      }
+    }
+
+    session.addListener(align);
+    align();
   }
 
   /// Keeps the sidebar current as the agent works: names a new agent after
@@ -3645,7 +3714,7 @@ class Workspace extends ChangeNotifier implements ColorThemeStorage {
       thread._quietSince = null;
       thread._goneOnElsewhere = false;
     } else {
-      thread._quietSince ??= DateTime.now();
+      thread._quietSince ??= _clock();
     }
     // Renamed in Claude Code (/rename): named so here too. A backend's own
     // automatic title (e.g. Antigravity) yields to the auxiliary titler.
@@ -3756,11 +3825,176 @@ class Workspace extends ChangeNotifier implements ColorThemeStorage {
       }
     }
     if (before != null && before.status != snapshot.status) {
-      thread.updatedAt = DateTime.now();
+      thread.updatedAt = _clock();
     }
     if (changed) _save();
     _snapshots[thread] = snapshot;
+    _scheduleIdleClose();
     notifyListeners();
+  }
+
+  // --- Closing idle conversations -------------------------------------------
+  //
+  // A conversation opened here stays in memory (its transcript, its
+  // kernel) until it is deleted, however long it has been idle: with
+  // hundreds kept, that alone is the heap. Idle ones past a small
+  // most-recently-used keep are closed entirely (see [_closeIdle]) and
+  // read anew when next opened, as [reload] reads one anew. Headless
+  // far fewer are kept, and for less long: there is no window to look
+  // at them in, and reopening on a phone's ask is the same read.
+
+  /// How many of the most recently opened or active conversations stay
+  /// open, besides those shown: headless, and with a window.
+  static const _idleKeptHeadless = 2;
+  static const _idleKeptHeaded = 8;
+
+  /// How long a conversation beyond the keep must have been quiet
+  /// ([AgentThread._quietSince]) before it is closed: headless, and
+  /// with a window.
+  static const _idleAfterHeadless = Duration(minutes: 3);
+  static const _idleAfterHeaded = Duration(minutes: 10);
+
+  /// The one-shot wake-up for the next idle closing, set to when the
+  /// earliest conversation beyond the keep comes due: none while there
+  /// is none to close, so an idle app (headless above all) is not woken
+  /// on a cadence to check.
+  Timer? _idleTimer;
+
+  /// The session ids a paired phone is following, by source: what
+  /// [WorkspaceBridge] registers its opened and followed ids as (see
+  /// [registerPhoneFollowedIds]). A conversation among them is never
+  /// closed idle: the phone is reading it as it comes.
+  final Set<Set<String> Function()> _phoneFollowedIds = {};
+
+  /// Registers [ids], the session ids a phone is now following, as
+  /// never to be closed idle; unregistered as they stop being so.
+  void registerPhoneFollowedIds(Set<String> Function() ids) =>
+      _phoneFollowedIds.add(ids);
+
+  /// Drops [ids] registered by [registerPhoneFollowedIds].
+  void unregisterPhoneFollowedIds(Set<String> Function() ids) =>
+      _phoneFollowedIds.remove(ids);
+
+  /// Whether a phone is following [thread]'s conversation now.
+  bool _phoneProtected(AgentThread thread) {
+    if (_phoneFollowedIds.isEmpty) return false;
+    final ids = {?thread.id, ?thread.record?.id};
+    return _phoneFollowedIds.any((of) => of().any(ids.contains));
+  }
+
+  /// Whether [thread]'s open conversation must stay open, idle or not:
+  /// a new agent with nothing kept of it yet, one of the app's own
+  /// folders (a bot's, which would be read anew at once it is written
+  /// to), one shown, one a phone follows, or one with anything going
+  /// on ([ChatSession.canCloseWhenIdle]).
+  bool _idleExcluded(AgentThread thread) {
+    if (thread.record == null) return true;
+    if (isAppFolder(thread.project.path)) return true;
+    if (isShown(thread)) return true;
+    if (_phoneProtected(thread)) return true;
+    final session = thread._session;
+    return session == null || !session.canCloseWhenIdle;
+  }
+
+  /// When [thread] was last active: its last turn's end, or when its
+  /// conversation was last opened here, whichever is later.
+  static DateTime _recencyOf(AgentThread thread) {
+    final opened = thread._lastOpenedAt;
+    return opened != null && opened.isAfter(thread.updatedAt)
+        ? opened
+        : thread.updatedAt;
+  }
+
+  /// The open conversations not shown, most recently active first:
+  /// those past the keep are the ones idle closing considers.
+  List<AgentThread> _idleRanked() {
+    final ranked = [
+      for (final thread in threads)
+        if (thread.isOpen && !isShown(thread)) thread,
+    ]..sort((a, b) => _recencyOf(b).compareTo(_recencyOf(a)));
+    return ranked;
+  }
+
+  /// Closes [thread]'s conversation idle, as [reload] closes one to
+  /// read it anew, but leaving it closed: its draft kept, whether it
+  /// was unread noted for when it opens again ([_alignSeenAfterIdleClose]),
+  /// its listener and snapshot taken off, its session stopped and
+  /// disposed. The thread itself stays listed, with its marks and
+  /// record; listening to this workspace, whoever holds its session
+  /// (the bots, a phone's bridge, the workbench) drops it as closed.
+  void _closeIdle(AgentThread thread) {
+    final was = thread._session;
+    if (was == null) return;
+    // What is typed and not yet saved is kept, as [reload] keeps it.
+    if (was.draft.content != null) _draftChanged(thread);
+    thread._wasUnreadOnClose = thread.unread;
+    if (_listeners.remove(thread) case final listener?) {
+      was.removeListener(listener);
+    }
+    _snapshots.remove(thread);
+    thread._session = null;
+    thread._quietSince = null;
+    was
+      ..stop()
+      ..dispose();
+    notifyListeners();
+  }
+
+  /// Closes every conversation beyond the keep that has been quiet for
+  /// the idle span, and sets the next one's wake-up (see
+  /// [_scheduleIdleClose]).
+  void _pruneIdleSessions({DateTime? now}) {
+    if (_disposed) return;
+    final at = now ?? _clock();
+    final headless = AppPlatform.isHeadless;
+    final keep = headless ? _idleKeptHeadless : _idleKeptHeaded;
+    final idleFor = headless ? _idleAfterHeadless : _idleAfterHeaded;
+    for (final thread in _idleRanked().skip(keep)) {
+      final quiet = thread._quietSince;
+      if (quiet == null || at.difference(quiet) < idleFor) continue;
+      if (_idleExcluded(thread)) continue;
+      _closeIdle(thread);
+    }
+    _scheduleIdleClose(at);
+  }
+
+  /// [_pruneIdleSessions] now, at [now] rather than the clock's time:
+  /// under test, where minutes are not waited out.
+  @visibleForTesting
+  void pruneIdleSessions({DateTime? now}) => _pruneIdleSessions(now: now);
+
+  /// Whether an idle closing is set to wake this workspace: false while
+  /// nothing is beyond the keep and due, which is most of an idle
+  /// app's life (see [_scheduleIdleClose]).
+  @visibleForTesting
+  bool get hasIdleCloseTimer => _idleTimer?.isActive ?? false;
+
+  /// Sets [_idleTimer] to when the earliest conversation beyond the
+  /// keep comes due, from [AgentThread._quietSince]: a single one-shot
+  /// wake-up, replaced as conversations open, go quiet or are shown,
+  /// and none at all while there is nothing to close.
+  void _scheduleIdleClose([DateTime? now]) {
+    _idleTimer?.cancel();
+    _idleTimer = null;
+    if (_disposed) return;
+    final at = now ?? _clock();
+    final headless = AppPlatform.isHeadless;
+    final keep = headless ? _idleKeptHeadless : _idleKeptHeaded;
+    final idleFor = headless ? _idleAfterHeadless : _idleAfterHeaded;
+    DateTime? due;
+    for (final thread in _idleRanked().skip(keep)) {
+      if (_idleExcluded(thread)) continue;
+      final quiet = thread._quietSince;
+      if (quiet == null) continue;
+      final comesDue = quiet.add(idleFor);
+      if (due == null || comesDue.isBefore(due)) due = comesDue;
+    }
+    if (due == null) return;
+    final wait = due.difference(at);
+    _idleTimer = Timer(wait.isNegative ? Duration.zero : wait, () {
+      _idleTimer = null;
+      _pruneIdleSessions();
+    });
   }
 
   /// Whether the window is in front: what ends in view while it is not
@@ -4014,6 +4248,7 @@ class Workspace extends ChangeNotifier implements ColorThemeStorage {
       }
     }
     _selected = thread;
+    _scheduleIdleClose();
   }
 
   /// The pane showing an agent of [project]: the focused one if it does,
@@ -4168,7 +4403,7 @@ class Workspace extends ChangeNotifier implements ColorThemeStorage {
     final thread = AgentThread._(
       project: project,
       kernel: kernel,
-      updatedAt: DateTime.now(),
+      updatedAt: _clock(),
       open: () => ChatSession(
         kernel: kernel,
         kernels: kernels,
@@ -5001,6 +5236,8 @@ class Workspace extends ChangeNotifier implements ColorThemeStorage {
   @override
   void dispose() {
     _disposed = true;
+    _idleTimer?.cancel();
+    _idleTimer = null;
     // Not done, then: nothing of them changed (see [_later]).
     for (final timer in _waiting) {
       timer.cancel();

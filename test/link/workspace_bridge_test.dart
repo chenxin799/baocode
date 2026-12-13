@@ -400,6 +400,25 @@ void main() {
     expect(earlier, isNotNull);
   });
 
+  test('a conversation gone is dropped from the followed', () async {
+    await workspace.refresh();
+    final kept = workspace.threads.firstWhere(
+      (thread) => thread.record?.id == 'k',
+    );
+    final keptId = WorkspaceBridge.idOf(kept);
+    await bridge.handle(LinkMethods.open, {'session': keptId});
+    await settle();
+
+    workspace.delete(kept);
+    await settle();
+    // Its follow went with it: holding it would hold the disposed
+    // session, and its transcript with it, for the bridge's life.
+    expect(
+      bridge.handle(LinkMethods.earlier, {'session': keptId}),
+      throwsA(isA<LinkRemoteException>()),
+    );
+  });
+
   test('a message from the phone tells the agent so, unseen', () async {
     await bridge.handle(LinkMethods.send, {'session': id, 'text': 'go'});
     await settle();

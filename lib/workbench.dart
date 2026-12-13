@@ -4536,8 +4536,23 @@ class _WorkbenchState extends State<Workbench> implements WindowDelegate {
   /// Where each conversation's agent works, told as it moves.
   final Map<ChatSession, AgentWorkPath> _agentWorkPaths = Map.identity();
 
-  AgentWorkPath _agentWorkPathOf(AgentThread thread) =>
-      _agentWorkPaths[thread.session] ??= AgentWorkPath(thread.session);
+  AgentWorkPath _agentWorkPathOf(AgentThread thread) {
+    final session = thread.session;
+    // A conversation closed since (read anew, deleted, or closed idle)
+    // is no thread's open session any more: its path goes with it, its
+    // listener on the closed session taken off ([AgentWorkPath.dispose])
+    // rather than holding the session, and its transcript, for good.
+    final open = {
+      for (final other in _workspace.threads)
+        if (other.isOpen) other.session,
+    };
+    _agentWorkPaths.removeWhere((closed, path) {
+      if (open.contains(closed)) return false;
+      path.dispose();
+      return true;
+    });
+    return _agentWorkPaths[session] ??= AgentWorkPath(session);
+  }
 
   /// What changes which worktree [thread]'s repositories show: where its
   /// agent works, the worktree picked, and the worktrees read.

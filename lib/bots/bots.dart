@@ -157,6 +157,11 @@ class Bots extends ChangeNotifier implements ClaudeSdkGate, SessionToolsBots {
   /// its messages (not only of its turns' ends): what it was at last.
   final Map<ChatSession, VoidCallback> _followed = {};
 
+  /// How many conversations are followed now: under test, for the
+  /// closed ones [_follow] drops.
+  @visibleForTesting
+  int get followedCount => _followed.length;
+
   Future<void> start() async {
     final root = folders.root;
     if (root == null || _started) return;
@@ -1632,6 +1637,14 @@ class Bots extends ChangeNotifier implements ClaudeSdkGate, SessionToolsBots {
   /// Follows each bot's conversation open: tells, as it changes, when a
   /// message comes or it starts or stops writing ([typing]).
   void _follow() {
+    // A conversation closed since (read anew, deleted, or closed idle):
+    // its session is no longer any thread's, and following it would
+    // hold the closed session, and its transcript with it, for good.
+    _followed.removeWhere((session, listener) {
+      if (_sessionOf(session)) return false;
+      session.removeListener(listener);
+      return true;
+    });
     for (final bot in _bots) {
       final thread = threadOf(bot);
       if (thread == null || !thread.isOpen) continue;
