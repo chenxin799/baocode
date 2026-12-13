@@ -717,6 +717,48 @@ void main() {
     expect(tool, contains('Its report comes to you, not the user'));
   });
 
+  test('core instructions carry the artifact completion contract', () {
+    final lower = coreInstructions(productName: 'BaoCode').toLowerCase();
+    // Scope is limited to artifacts, explicitly excluding code work.
+    expect(lower, contains('artifact'));
+    expect(
+      lower.contains('not a code change') || lower.contains('other artifact'),
+      isTrue,
+    );
+    // 1. Acceptance checklist before starting.
+    expect(
+      lower.contains('acceptance checklist') || lower.contains('checklist'),
+      isTrue,
+    );
+    // 2. One coherent design direction, working version early, refine from
+    //    real execution/render checks.
+    expect(
+      lower.contains('design direction') || lower.contains('one coherent'),
+      isTrue,
+    );
+    expect(
+      lower.contains('onto disk early') || lower.contains('working version'),
+      isTrue,
+    );
+    // 3. Preserve literal requirements, format and supplied template.
+    expect(
+      lower.contains('supplied template') || lower.contains('original format'),
+      isTrue,
+    );
+    // 4. Valid deliverable before collateral improvements.
+    expect(lower, contains('collateral'));
+    // 5. Functionality first, then visuals; at most two render rounds.
+    expect(
+      lower.contains('functionality first') ||
+          lower.contains('validate functionality'),
+      isTrue,
+    );
+    expect(
+      lower.contains('two render') || lower.contains('two render-and-inspect'),
+      isTrue,
+    );
+  });
+
   test('attributionReminder explicitly forbids trailers when empty', () {
     final disabled = attributionReminder(commit: '', pr: '');
     expect(disabled, contains('Do not add any Co-Authored-By trailer'));
