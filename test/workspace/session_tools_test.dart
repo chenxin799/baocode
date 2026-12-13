@@ -406,6 +406,34 @@ void main() {
     expect(fromAgents(boss).single.$2, isNot(contains('Machine precheck')));
   });
 
+  test('cross-session handoff descriptions carry the evidence/verify clause',
+      () async {
+    final tools = await ClaudeSdkTools.handle({
+      'jsonrpc': '2.0',
+      'id': 1,
+      'method': 'tools/list',
+    }, ClaudeSdkCall(cwd: app));
+    final listed = ((tools['result'] as Map)['tools'] as List).cast<Map>();
+    String descriptionOf(String name) => listed
+        .firstWhere((tool) => tool['name'] == name)['description'] as String;
+
+    final newDescription = descriptionOf('session_new');
+    final sendDescription = descriptionOf('session_send');
+
+    // Loose: a wording tweak must not break these, only dropping the idea.
+    for (final description in [newDescription, sendDescription]) {
+      final lower = description.toLowerCase();
+      expect(lower, contains('evidence'),
+          reason: 'handoff report must be framed as evidence');
+      expect(lower.contains('verify') || lower.contains('check'),
+          isTrue,
+          reason: 'handoff report must tell the caller to verify claims');
+    }
+    // Existing descriptions not regressed.
+    expect(newDescription, contains('Only for work the user has you hand out.'));
+    expect(sendDescription, contains('Only what the user has you hand on.'));
+  });
+
   test('session_new refuses an incomplete check and names what is missing',
       () async {
     final boss = await lead();

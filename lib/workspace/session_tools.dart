@@ -403,7 +403,11 @@ abstract final class SessionTools {
             "(session_models lists them) or else the user's default for new "
             'conversations. It reports back to you by '
             'itself once it is done, fails or waits on the user. Only for '
-            'work the user has you hand out.',
+            'work the user has you hand out. Its report is evidence for you, '
+            'not a finished answer for the user: verify important claims or '
+            'changes yourself (session_changes shows which files it edited, '
+            'session_read reads its full history), then integrate the result '
+            'and tell the user in your own words.',
         {
           'text': {'type': 'string', 'description': 'The task, in full.'},
           'project': {
@@ -533,7 +537,9 @@ abstract final class SessionTools {
             'on the user (they decide that), nor the same message twice '
             'unless forced. '
             'With [model], it goes on on that model (as the user would pick '
-            'it). Only what the user has you hand on.',
+            'it). Only what the user has you hand on. Treat its report as '
+            'evidence, not the user\'s answer: verify important claims or '
+            'changes yourself before passing them on.',
         {
           'session': sessionId,
           'text': {'type': 'string'},
