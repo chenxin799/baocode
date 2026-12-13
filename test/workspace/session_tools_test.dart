@@ -477,6 +477,81 @@ void main() {
     expect(report, contains('has greeting: passed'));
   });
 
+  test('a report lists the files the child edited, with no done_when too, '
+      'and session_changes names the same', () async {
+    final boss = await lead();
+    final file = p.join(app, 'out.txt');
+    final answer = await call('session_new', {
+      'text': 'write it (quick) (edit:$file)',
+      'title': 'Writer',
+    }, from: boss.id);
+    final thread = started(answer);
+    await until(() => fromAgents(boss).isNotEmpty);
+    final report = fromAgents(boss).single.$2;
+    expect(report, startsWith(_quickReply));
+    expect(report, endsWith('Delivered files (what it edited):\n- $file'));
+    expect(report, isNot(contains('Machine precheck')));
+    expect(
+      await call('session_changes', {
+        'session': SessionTools.idOf(thread),
+      }, from: boss.id),
+      'The files it edited:\n$file',
+    );
+  });
+
+  test('a done_when check is matched against the files the child edited: '
+      'one edited passes, one not edited is a gap', () async {
+    File(p.join(app, 'done.txt')).writeAsStringSync('hello world');
+    File(p.join(app, 'other.txt')).writeAsStringSync('hello world');
+    final boss = await lead();
+    await call('session_new', {
+      'text': 'write it (quick) (edit:${p.join(app, 'done.txt')})',
+      'title': 'Writer',
+      'done_when': [
+        {
+          'text': 'done is there',
+          'check': {'kind': 'contains', 'file': 'done.txt', 'all': ['hello']},
+        },
+        {
+          'text': 'other is there',
+          'check': {'kind': 'file_exists', 'file': 'other.txt'},
+        },
+      ],
+    }, from: boss.id);
+    await until(() => fromAgents(boss).isNotEmpty);
+    final report = fromAgents(boss).single.$2;
+    expect(report, contains('Delivered files (what it edited):'));
+    expect(report, contains('done is there: passed'));
+    // It exists on disk, but the child did not deliver it.
+    expect(report, contains('other is there: unchecked'));
+    expect(report, contains('交付文件里没有 other.txt'));
+    expect(
+      report.indexOf('Delivered files'),
+      lessThan(report.indexOf('Machine precheck')),
+    );
+  });
+
+  test('editedPaths takes edit calls then changes, each once', () {
+    expect(
+      SessionTools.editedPaths(
+        const [
+          ToolCallItem(kind: ToolKind.edit, target: 'a', path: '/w/a.dart'),
+          ToolCallItem(kind: ToolKind.read, target: 'r', path: '/w/r.dart'),
+          ToolCallItem(kind: ToolKind.edit, target: 'e', path: ''),
+          ToolCallItem(kind: ToolKind.edit, target: 'a', path: '/w/a.dart'),
+        ],
+        ['/w/b.dart', '/w/a.dart'],
+      ).toList(),
+      ['/w/a.dart', '/w/b.dart'],
+    );
+    // Changes alone, as an edit made by a subagent leaves them.
+    expect(
+      SessionTools.editedPaths(const [], ['/w/c.dart']).toList(),
+      ['/w/c.dart'],
+    );
+    expect(SessionTools.editedPaths(const [], const []), isEmpty);
+  });
+
   test('one waiting on the user says what for; not written to then; '
       'stopped by the lead, not reported', () async {
     final boss = await lead(permission: 'default');
@@ -916,7 +991,8 @@ class _GatedCatalog implements SessionCatalog {
 
 /// The mock's, each launch under a session id of its own. A message with
 /// "(quick)" in it is answered at once, [_quickReply]; one with "(ask)",
-/// with a question for the user at once: not the mock's long run.
+/// with a question for the user at once: not the mock's long run. With
+/// "(edit:PATH)" too, a quick turn calls the edit tool on PATH first.
 class _OwnSession implements ClaudeCodeTransport {
   _OwnSession(this._inner, this._id) {
     _inner.messages.listen(_out.add, onDone: _out.close);
@@ -1001,6 +1077,28 @@ class _OwnSession implements ClaudeCodeTransport {
           },
         });
         return;
+      }
+      if (RegExp(r'\(edit:([^)]+)\)').firstMatch(text) case final edit?) {
+        _emit({
+          'type': 'assistant',
+          'message': {
+            'id': 'msg_e${++_count}',
+            'role': 'assistant',
+            'content': [
+              {
+                'type': 'tool_use',
+                'id': 'toolu_e$_count',
+                'name': 'Edit',
+                'input': {
+                  'file_path': edit[1],
+                  'old_string': 'a',
+                  'new_string': 'b',
+                },
+              },
+            ],
+          },
+          'parent_tool_use_id': null,
+        });
       }
       Timer(const Duration(milliseconds: 100), () {
         if (!_running) return;
