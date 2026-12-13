@@ -244,11 +244,18 @@ class AgentLoop {
   Future<LoopResult> runTurn(CancelToken cancel) async {
     var stopHookActive = false;
     var compactedForLength = false;
+    var wrappedUp = false;
     _endsTurn = false;
     _runaway.reset();
     while (true) {
       if (cancel.isCancelled) return _interrupted(during: false);
       if (maxTurns != null && _requests >= maxTurns!) {
+        // Stopped by the limit in the middle of the work: one last request,
+        // without tools, so the user is told where it stands.
+        if (!wrappedUp && _endedInToolCalls()) {
+          wrappedUp = true;
+          return _wrapUp(cancel);
+        }
         return _result('max_turns');
       }
       if (isMain && !compactedForLength) {
@@ -348,6 +355,46 @@ class AgentLoop {
   }
 
   // --- Asking the model --------------------------------------------------------
+
+  /// What the model is told when the turn limit stops it mid-work.
+  static const _wrapUpNote =
+      'The turn limit has been reached, so you cannot use any more tools. '
+      'Do not call tools or change any file. Using only the results so far, '
+      'say briefly what is done, what is not done yet, and what the next '
+      'step would be.';
+
+  /// Whether the last thing the model did was call tools (not give the
+  /// user words): the turn limit has cut its work off.
+  bool _endedInToolCalls() {
+    for (final message in store.apiMessages().reversed) {
+      if (message['role'] != 'assistant') continue;
+      return asList(message['content']).any(
+        (block) => asMap(block)['type'] == 'tool_use',
+      );
+    }
+    return false;
+  }
+
+  /// The one request after the turn limit: no tools, asking for a summary
+  /// of where the work stands. A failed request leaves the turn ending as
+  /// `max_turns` all the same; cancelling it interrupts the turn.
+  Future<LoopResult> _wrapUp(CancelToken cancel) async {
+    _appendUser(_wrapUpNote, meta: true);
+    final built = buildRequest();
+    final request = built.copyWith(
+      body: {...built.body, 'tools': const <Object?>[]},
+    );
+    try {
+      await _stream(request, cancel);
+    } on Cancelled {
+      return _interrupted(during: false);
+    } on ApiError {
+      // Ends as `max_turns` without the summary.
+    } on MissingCredentials {
+      // Likewise.
+    }
+    return _result('max_turns');
+  }
 
   /// Whether the conversation holds system messages (the context, what is
   /// left of the budget): Anthropic's own API, which takes them.
