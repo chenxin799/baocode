@@ -3,6 +3,7 @@ import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 
+import '../platform/app_platform.dart';
 import 'magpie.dart';
 import 'magpie_stub.dart' if (dart.library.io) 'magpie_io.dart' as platform;
 import 'model_provider.dart';
@@ -61,12 +62,18 @@ class MagpieFollow extends ChangeNotifier {
   Timer? _timer;
 
   /// Gets the models now, if an upstream follows magpie, and every
-  /// [interval] after.
+  /// [interval] after (headless: only the ones asked for).
   void start() {
     _timer?.cancel();
-    _timer = Timer.periodic(interval, (_) {
-      if (provider != null) unawaited(sync());
-    });
+    _timer = null;
+    // Headless the sync at start (and any asked for later, as Settings
+    // asks) stands, but no timer wakes every [interval] for a window
+    // no one sees.
+    if (!AppPlatform.isHeadless) {
+      _timer = Timer.periodic(interval, (_) {
+        if (provider != null) unawaited(sync());
+      });
+    }
     if (provider != null) unawaited(sync());
   }
 

@@ -793,6 +793,11 @@ UpdateController? _startUpdates(SettingsFiles files) {
     mode: () => UpdateMode.parse(files.settings[UpdateMode.settingKey]),
     settingsChanges: files.settings,
     store: GlobalUpdateStore(files.storage),
+    // Headless no window shows an update: look again in a day, not every
+    // five minutes (the first check and Settings' manual one stand).
+    checkInterval: AppPlatform.isHeadless
+        ? UpdateService.headlessCheckInterval
+        : const Duration(minutes: 5),
   )..start();
   return UpdateController(
     service: service,

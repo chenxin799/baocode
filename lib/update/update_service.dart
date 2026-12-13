@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 
+import '../platform/app_platform.dart';
 import 'update_manifest.dart';
 import 'update_settings.dart';
 import 'version.dart';
@@ -190,6 +191,9 @@ class UpdateOffer {
 /// installed as the app quits: at launch ([firstCheckDelay] after [start])
 /// and every [checkInterval] while `update.mode` is `default`; only when
 /// asked ([check]) while it is `manual`; never while it is `none`.
+/// Headless [checkInterval] is a day by default ([headlessCheckInterval]):
+/// no window is there to tell of an update, while the first check and
+/// the ones asked for stand.
 ///
 /// What it finds by itself, once downloaded, it tells of on [offers] (once
 /// a run per version; each time when the update is mandatory), unless the
@@ -206,8 +210,13 @@ class UpdateService extends ChangeNotifier {
     UpdateStore? store,
     DateTime Function()? now,
     this.firstCheckDelay = const Duration(seconds: 10),
-    this.checkInterval = const Duration(minutes: 5),
-  }) : manifestUrl = manifestUrl ?? Uri.parse(defaultManifestUrl),
+    Duration? checkInterval,
+  }) : checkInterval =
+           checkInterval ??
+           (AppPlatform.isHeadless
+               ? headlessCheckInterval
+               : const Duration(minutes: 5)),
+       manifestUrl = manifestUrl ?? Uri.parse(defaultManifestUrl),
        _mode = mode ?? (() => UpdateMode.defaultMode),
        store = store ?? MemoryUpdateStore(),
        _now = now ?? DateTime.now;
@@ -227,7 +236,13 @@ class UpdateService extends ChangeNotifier {
   /// settings.json: a change of `update.mode` starts or stops the checks.
   final Listenable? settingsChanges;
 
+  /// How often the service looks by itself while headless.
+  static const headlessCheckInterval = Duration(hours: 24);
+
   final Duration firstCheckDelay;
+
+  /// Every [checkInterval] while `update.mode` is `default`: five
+  /// minutes, or [headlessCheckInterval] while headless unless given.
   final Duration checkInterval;
 
   final UpdateMode Function() _mode;

@@ -18,6 +18,7 @@ import '../models/codex/codex_usage.dart';
 import '../models/model_provider.dart';
 import '../models/model_providers.dart';
 import '../models/model_runtime.dart' show codexService;
+import '../platform/app_platform.dart';
 import '../theme/app_theme.dart';
 import '../theme/codicons.dart';
 import '../theme/workbench_theme.dart' show themeColors;
@@ -162,7 +163,8 @@ class _ChatQuotaBarState extends State<ChatQuotaBar>
 
   /// Asks for the quota not known or old ([ask]), and times the next
   /// asking: every [CodexService.usageMaxAge], and as the first window
-  /// starts over. None while the app is hidden.
+  /// starts over. None while the app is hidden or headless (the asking
+  /// itself, as accounts change, stands).
   void _watch({bool ask = true}) {
     final provider = _provider;
     if (provider == null || _hidden) {
@@ -173,6 +175,16 @@ class _ChatQuotaBarState extends State<ChatQuotaBar>
       return;
     }
     if (ask) _refresh(provider);
+    if (AppPlatform.isHeadless) {
+      // No one sees the pill headless: no periodic asking, and no timer
+      // for a window starting over. The asking above (on showing, on an
+      // account change) stands.
+      _poll?.cancel();
+      _poll = null;
+      _reset?.cancel();
+      _reset = null;
+      return;
+    }
     _poll ??= Timer.periodic(CodexService.usageMaxAge, (_) {
       if (_provider case final provider?) _refresh(provider);
     });

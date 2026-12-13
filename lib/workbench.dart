@@ -708,14 +708,20 @@ class _WorkbenchState extends State<Workbench> implements WindowDelegate {
       _lifecycle = AppLifecycleListener(
         onResume: () => unawaited(_workspace.refresh()),
       );
-      _sessionScan = Timer.periodic(const Duration(seconds: 15), (_) {
-        // Only while the app is there to show it: not in the background,
-        // where the platform may pause timers anyway.
-        if (WidgetsBinding.instance.lifecycleState ==
-            AppLifecycleState.resumed) {
-          unawaited(_workspace.refreshIfChanged(modifiedAt));
-        }
-      });
+      // Headless the app is never resumed to show a change (the lifecycle
+      // state stays null), so the scan would only wake to do nothing:
+      // arm it there not at all. The resume refresh above stays, for a
+      // window that comes back.
+      if (!AppPlatform.isHeadless) {
+        _sessionScan = Timer.periodic(const Duration(seconds: 15), (_) {
+          // Only while the app is there to show it: not in the background,
+          // where the platform may pause timers anyway.
+          if (WidgetsBinding.instance.lifecycleState ==
+              AppLifecycleState.resumed) {
+            unawaited(_workspace.refreshIfChanged(modifiedAt));
+          }
+        });
+      }
       WidgetsBinding.instance.addPostFrameCallback((_) => _afterFirstFrame());
       _stopUpdateOffers = widget.settings?.updates?.listen(
         _notifications,

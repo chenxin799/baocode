@@ -34,6 +34,7 @@ import '../keybindings/keybinding_service.dart';
 import '../l10n/l10n.dart';
 import '../models/model_provider.dart' show parseModelRef;
 import '../models/model_providers.dart';
+import '../platform/app_platform.dart';
 import '../remote/remote_location.dart';
 import '../remote/remote_status.dart' show sshErrorText;
 import '../remote/ssh_host.dart' show SshHost, SshHostState, SshHosts;
@@ -331,8 +332,9 @@ class _SidebarState extends State<Sidebar>
   /// The heading's host icon, the icon picker's anchor.
   final GlobalKey _hostIconKey = GlobalKey();
 
-  /// Keeps the relative times current.
-  late final Timer _clock;
+  /// Keeps the relative times current; null while headless, where no one
+  /// sees them (see [initState]).
+  Timer? _clock;
 
   Workspace get _workspace => widget.workspace;
 
@@ -433,10 +435,14 @@ class _SidebarState extends State<Sidebar>
   @override
   void initState() {
     super.initState();
-    _clock = Timer.periodic(const Duration(minutes: 1), (_) {
-      _rowsDirty = true;
-      setState(() {});
-    });
+    // Headless no one sees the relative times: no minute clock waking
+    // the whole sidebar to rebuild it.
+    if (!AppPlatform.isHeadless) {
+      _clock = Timer.periodic(const Duration(minutes: 1), (_) {
+        _rowsDirty = true;
+        setState(() {});
+      });
+    }
     _workspace.addListener(_markRowsDirty);
     SidebarTimes.shown.addListener(_timesChanged);
     _listFocus.addListener(_focusChanged);
@@ -497,7 +503,7 @@ class _SidebarState extends State<Sidebar>
     _detachDrag(widget.drag);
     _workspace.removeListener(_markRowsDirty);
     SidebarTimes.shown.removeListener(_timesChanged);
-    _clock.cancel();
+    _clock?.cancel();
     _autoScroll?.cancel();
     _selectionTicker?.dispose();
     _selectionSlideProgress.dispose();

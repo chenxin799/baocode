@@ -6,6 +6,7 @@ import 'package:baocode/models/codex/codex_service.dart';
 import 'package:baocode/models/codex/codex_usage.dart';
 import 'package:baocode/models/model_provider.dart';
 import 'package:baocode/models/model_providers.dart';
+import 'package:baocode/platform/app_platform.dart';
 import 'package:baocode/theme/app_theme.dart';
 import 'package:baocode/theme/codicons.dart';
 import 'package:baocode/workspace/chat_quota_bar.dart';
@@ -383,6 +384,38 @@ void main() {
     );
     await _unmount(tester);
   });
+
+  testWidgets(
+    'headless: asked on showing and on an account change, on no timer',
+    (tester) async {
+      AppPlatform.debugHeadless = true;
+      addTearDown(() => AppPlatform.debugHeadless = null);
+      // A window starting over in a minute: timed there on the desktop.
+      codex.usages['b'] = _usage(
+        100,
+        40,
+        resets: DateTime.now().add(const Duration(minutes: 1)),
+      );
+      await _pump(tester, session: session, providers: providers, codex: codex);
+      expect(codex.refreshed, [false], reason: 'asked on showing');
+      await tester.pump(const Duration(minutes: 2));
+      expect(
+        codex.refreshed,
+        [false],
+        reason: 'no start-over timer, no poll headless',
+      );
+      await tester.pump(CodexService.usageMaxAge * 2);
+      expect(codex.refreshed, [false]);
+      // An account change asks again, loaded or not (the store tells of
+      // it twice: its write and the save).
+      final asked = codex.refreshed.length;
+      await providers.save(_provider.copyWith(name: 'ChatGPT accounts'));
+      await tester.pump();
+      expect(codex.refreshed.length, greaterThan(asked));
+      expect(codex.refreshed.last, isFalse);
+      await _unmount(tester);
+    },
+  );
 
   testWidgets('in Chinese', (tester) async {
     await _pump(

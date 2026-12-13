@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:baocode/platform/app_platform.dart';
 import 'package:baocode/update/update_manifest.dart';
 import 'package:baocode/update/update_service.dart';
 import 'package:baocode/update/update_settings.dart';
@@ -128,6 +129,39 @@ void main() {
         expect(backend.fetches, 2);
         await tester.pump(const Duration(minutes: 5));
         expect(backend.fetches, 3);
+        service.dispose();
+      },
+    );
+
+    test('not headless: every five minutes, as before', () {
+      final service = serviceOf(FakeBackend(manifestOf('1.0.0+1')));
+      expect(service.checkInterval, const Duration(minutes: 5));
+      service.dispose();
+    });
+
+    testWidgets(
+      'headless: the first check stands, then every day; manual stands',
+      (tester) async {
+        AppPlatform.debugHeadless = true;
+        addTearDown(() => AppPlatform.debugHeadless = null);
+        final backend = FakeBackend(manifestOf('1.0.0+1'));
+        final service = serviceOf(backend)..start();
+        expect(
+          service.checkInterval,
+          UpdateService.headlessCheckInterval,
+        );
+        await tester.pump(const Duration(seconds: 9));
+        expect(backend.fetches, 0);
+        await tester.pump(const Duration(seconds: 1));
+        expect(backend.fetches, 1, reason: 'the first check stands');
+        await tester.pump(const Duration(minutes: 5));
+        expect(backend.fetches, 1, reason: 'not every five minutes');
+        await tester.pump(const Duration(hours: 23, minutes: 54, seconds: 59));
+        expect(backend.fetches, 1, reason: 'not yet a day after the first');
+        await tester.pump(const Duration(seconds: 1));
+        expect(backend.fetches, 2);
+        expect(await service.check(manual: true), isA<UpdateUpToDate>());
+        expect(backend.fetches, 3, reason: 'asked for, as always');
         service.dispose();
       },
     );

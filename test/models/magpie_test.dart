@@ -8,6 +8,7 @@ import 'package:baocode/models/magpie_io.dart';
 import 'package:baocode/models/model_provider.dart';
 import 'package:baocode/models/model_providers.dart';
 import 'package:baocode/models/upstream.dart';
+import 'package:baocode/platform/app_platform.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
 
@@ -335,5 +336,51 @@ void main() {
         expect(follow.status!.running, isTrue);
       },
     );
+  });
+
+  group('MagpieFollow while running', () {
+    MagpieFollow followOf(List<int> probes) => MagpieFollow(
+      providers: ModelProviders.memory(
+        providers: [Magpie.provider('magpie')],
+      ),
+      probe: () async {
+        probes.add(1);
+        return const MagpieStatus(version: 'test');
+      },
+      list: (provider, key) async => const <RemoteModel>[],
+      claudeSettings: () async => null,
+    );
+
+    testWidgets('not headless: at start, then every interval', (
+      tester,
+    ) async {
+      final probes = <int>[];
+      final follow = followOf(probes)..start();
+      await tester.pump();
+      expect(probes, hasLength(1), reason: 'the sync at start');
+      await tester.pump(MagpieFollow.interval);
+      expect(probes, hasLength(2));
+      await tester.pump(MagpieFollow.interval);
+      expect(probes, hasLength(3));
+      follow.dispose();
+    });
+
+    testWidgets('headless: at start and as asked, on no timer', (
+      tester,
+    ) async {
+      AppPlatform.debugHeadless = true;
+      addTearDown(() => AppPlatform.debugHeadless = null);
+      final probes = <int>[];
+      final follow = followOf(probes)..start();
+      await tester.pump();
+      expect(probes, hasLength(1), reason: 'the sync at start stands');
+      await tester.pump(MagpieFollow.interval * 3);
+      expect(probes, hasLength(1), reason: 'no timer wakes headless');
+      // As Settings asks, through sync itself.
+      await follow.sync();
+      await tester.pump();
+      expect(probes, hasLength(2), reason: 'asked for, as always');
+      follow.dispose();
+    });
   });
 }
