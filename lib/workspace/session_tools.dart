@@ -16,6 +16,7 @@ import '../kernel/kernel_types.dart';
 import '../remote/project_host.dart';
 import '../remote/remote_services.dart' show remoteGitService;
 import '../remote/ssh_host.dart' show SshHost;
+import 'conversation_search_tool.dart';
 import 'preference_store.dart';
 import 'agent_work_path.dart';
 import 'chat_branch_bar.dart' show ideNewWorktreePath;
@@ -147,6 +148,7 @@ abstract final class SessionTools {
   static const names = [
     'session_list',
     'session_read',
+    'conversation_search',
     'session_new',
     'session_send',
     'session_models',
@@ -519,6 +521,98 @@ abstract final class SessionTools {
         },
         required: ['session'],
         summary: titled,
+      ),
+      tool(
+        'conversation_search',
+        "Searches what was said in the user's other conversations, by the "
+            'rare words in it: a query is prechecked against how many '
+            'messages carry each of its words, and only a word in at most '
+            '5 messages (two such, or one in at most 1, or 之前/上次 in '
+            'the query) hands back pointers — at most 3, at most 400 '
+            'tokens together, and never to what this conversation already '
+            'says. A pointer names its message (<session>:m<index>); read '
+            'it with its neighbours by passing that message_id here, a '
+            'long message on with offset. Use it when asked what was '
+            'agreed or said earlier ('"'"'上次定的那个约定是什么'"'"'), instead of '
+            'guessing or reading a conversation whole.',
+        {
+          'query': {
+            'type': 'string',
+            'description':
+                'What to find, in the words it was said in: the rarer '
+                'the word, the likelier a pointer. Or 之前/上次 in it, '
+                'asking after an earlier say-so.',
+          },
+          'message_id': {
+            'type': 'string',
+            'description':
+                "A pointer's message (<session>:m<index>), to read it "
+                'with the 3 messages before and after it. With this, '
+                'query is not needed.',
+          },
+          'offset': {
+            'type': 'integer',
+            'description':
+                'Character offset in that message to start at; 0 if '
+                'none. A long message says where to continue.',
+          },
+        },
+        (input, call) async {
+          final messageId = (input['message_id'] as String?)?.trim();
+          if (messageId != null && messageId.isNotEmpty) {
+            final parsed = parseMessageId(messageId);
+            if (parsed == null) {
+              throw ArgumentError(
+                'Bad message_id "$messageId": a pointer gives it as '
+                '<session>:m<index>.',
+              );
+            }
+            final thread = chat(parsed.sessionId, call);
+            final (:session, :loaded) = await _opened(thread);
+            return formatMessageContext(
+              messagesOf(idOf(thread), thread.title, session),
+              messageId,
+              offset: ((input['offset'] as num?)?.toInt() ?? 0).clamp(
+                0,
+                1 << 30,
+              ),
+              loaded: loaded,
+            );
+          }
+          final query = (input['query'] as String? ?? '').trim();
+          if (query.isEmpty) {
+            throw ArgumentError(
+              'query is empty: give the words it was said in, or a '
+              'message_id to read one.',
+            );
+          }
+          final corpus = <SearchableMessage>[];
+          var loadedAll = true;
+          for (final thread in chats(call)) {
+            final (:session, :loaded) = await _opened(thread);
+            loadedAll = loadedAll && loaded;
+            corpus.addAll(messagesOf(idOf(thread), thread.title, session));
+          }
+          final caller = _callerOf(workspace, call);
+          final inContext = caller == null
+              ? const <String>[]
+              : [
+                  for (final message
+                      in messagesOf(idOf(caller), caller.title, caller.session))
+                    message.text,
+                ];
+          return [
+            searchConversations(
+              query,
+              corpus,
+              inContextTexts: inContext,
+            ),
+            if (!loadedAll)
+              '(Some histories were still loading: this may be incomplete.)',
+          ].join('\n');
+        },
+        summary: (input, _) =>
+            '${input['query'] ?? input['message_id'] ?? ''}',
       ),
       tool(
         'session_new',
