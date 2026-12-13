@@ -175,6 +175,143 @@ void main() {
     expect(precheckSection(const []), isNull);
   });
 
+  test('delivery tiers follow the heavy rule and its boundaries', () {
+    DeliveryTier tier(int files, int bytes) =>
+        deliveryTierFor(fileCount: files, totalBytes: bytes);
+
+    // Light: below both the many-files count and the byte floor.
+    expect(tier(0, 0), DeliveryTier.light);
+    expect(tier(1, 1), DeliveryTier.light);
+    expect(tier(19, heavyDeliveryManyFilesBytes - 1), DeliveryTier.light);
+    expect(tier(1, heavyDeliveryManyFilesBytes - 1), DeliveryTier.light);
+
+    // Standard: at the byte floor without the file count, many small
+    // files, or just under the heavy byte total.
+    expect(tier(1, heavyDeliveryManyFilesBytes), DeliveryTier.standard);
+    expect(tier(19, heavyDeliveryManyFilesBytes), DeliveryTier.standard);
+    expect(tier(20, heavyDeliveryManyFilesBytes - 1), DeliveryTier.standard);
+    expect(tier(20, 50 * 1024), DeliveryTier.standard);
+    expect(tier(1, heavyDeliveryBytes - 1), DeliveryTier.standard);
+
+    // Heavy: at least 200KB however few files, or at least 20 files
+    // totalling at least 100KB.
+    expect(tier(1, heavyDeliveryBytes), DeliveryTier.heavy);
+    expect(tier(3, 300 * 1024), DeliveryTier.heavy);
+    expect(tier(20, heavyDeliveryManyFilesBytes), DeliveryTier.heavy);
+    expect(tier(21, heavyDeliveryManyFilesBytes), DeliveryTier.heavy);
+    expect(tier(100, 150 * 1024), DeliveryTier.heavy);
+
+    expect(heavyDeliveryBytes, 200 * 1024);
+    expect(heavyDeliveryManyFilesBytes, 100 * 1024);
+    expect(heavyDeliveryFileCount, 20);
+  });
+
+  test('a scope counts and sizes the delivered files that exist', () {
+    final a = write('a.txt', 'hello');
+    write(p.join('sub', 'b.txt'), '1234567');
+    final scope = DeliveryScope.ofDeliveredFiles([
+      a,
+      p.join('sub', 'b.txt'),
+      'missing.txt',
+    ], temp.path);
+    expect(scope.fileCount, 2);
+    expect(scope.totalBytes, 12);
+    expect(scope.tier, DeliveryTier.light);
+    expect(scope.describe(), contains('2 file(s)'));
+
+    write('big.txt', 'x' * heavyDeliveryBytes);
+    final heavy = DeliveryScope.ofDeliveredFiles([
+      p.join(temp.path, 'big.txt'),
+    ], temp.path);
+    expect(heavy.fileCount, 1);
+    expect(heavy.totalBytes, heavyDeliveryBytes);
+    expect(heavy.tier, DeliveryTier.heavy);
+  });
+
+  test('precheck marks checked items settled and states scope and tier', () {
+    write('note.txt', 'alpha beta');
+    final results = runDoneChecks(
+      parseDoneWhen([
+        {
+          'text': 'has alpha',
+          'check': {
+            'kind': 'contains',
+            'file': 'note.txt',
+            'all': ['alpha'],
+          },
+        },
+        {
+          'text': 'has delta',
+          'check': {
+            'kind': 'contains',
+            'file': 'note.txt',
+            'all': ['delta'],
+          },
+        },
+        {
+          'text': 'gone exists',
+          'check': {'kind': 'file_exists', 'file': 'gone.txt'},
+        },
+      ]),
+      temp.path,
+    );
+    final section = precheckSection(
+      results,
+      scope: const DeliveryScope(fileCount: 2, totalBytes: 12),
+    )!;
+
+    // Light: scope and machine conclusions only.
+    expect(section, contains('light delivery: 2 file(s)'));
+    expect(section, contains('scope and machine conclusions only'));
+    expect(section, contains('- has alpha: passed (machine-checked; do not re-judge)'));
+    expect(
+      section,
+      contains('- has delta: failed（缺少：delta） (machine-checked; do not re-judge)'),
+    );
+    expect(
+      section,
+      contains('Machine conclusion: 2 checked (1 passed, 1 failed), 1 unchecked.'),
+    );
+    // The unchecked item is not marked settled: it is the reader's to judge.
+    final uncheckedLine = section
+        .split('\n')
+        .singleWhere((line) => line.startsWith('- gone exists:'));
+    expect(uncheckedLine, contains(': unchecked（'));
+    expect(uncheckedLine, isNot(contains('do not re-judge')));
+
+    final heavy = precheckSection(
+      results,
+      scope: const DeliveryScope(fileCount: 1, totalBytes: heavyDeliveryBytes),
+    )!;
+    expect(heavy, contains('heavy delivery: 1 file(s), 200.0 KB'));
+
+    final standard = precheckSection(
+      results,
+      scope: const DeliveryScope(
+        fileCount: 20,
+        totalBytes: heavyDeliveryManyFilesBytes - 1,
+      ),
+    )!;
+    expect(standard, contains('standard delivery: 20 file(s)'));
+  });
+
+  test('precheck without a scope still marks checked items settled', () {
+    write('note.txt', 'alpha');
+    final results = runDoneChecks(
+      criteria({
+        'kind': 'contains',
+        'file': 'note.txt',
+        'all': ['alpha'],
+      }),
+      temp.path,
+    );
+    final section = precheckSection(results)!;
+    expect(section, startsWith('Machine precheck (unchecked means'));
+    expect(section, contains('passed (machine-checked; do not re-judge)'));
+    expect(section, isNot(contains('Machine conclusion')));
+    expect(section, isNot(contains('delivery:')));
+  });
+
   test('plain malformed check JSON degrades to plain text, no precheck', () {
     final parsed = parseCriterion('plain ⟦check:{bad}⟧');
     expect(parsed.check, isNull);

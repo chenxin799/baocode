@@ -110,6 +110,199 @@ void main() {
       expect(text, isNot(contains('y' * 1000)));
     });
 
+    test('coverage says nothing was truncated when everything fits', () {
+      final brief = EvidenceBrief.fromMessages('g', [
+        user('make it so'),
+        said('Looking.'),
+        call('t1', 'Write', {'file_path': '/p/a.dart', 'content': 'x'}),
+        result('t1', 'File written'),
+        said('All done.'),
+      ]);
+
+      final coverage = brief.coverage;
+      expect(coverage.messageCount, 5);
+      expect(coverage.tailMessageCount, 5);
+      expect(coverage.toolCallCount, 1);
+      expect(coverage.changeCount, 1);
+      expect(coverage.parentInputCount, 1);
+      expect(coverage.attachmentCount, 0);
+      expect(coverage.claimTruncated, isFalse);
+      expect(coverage.changesTruncated, isFalse);
+      expect(coverage.callsTruncated, isFalse);
+      expect(coverage.tailTruncated, isFalse);
+      expect(coverage.truncated, isFalse);
+
+      expect(brief.parentInputs.map((input) => input.line), [
+        '#1 make it so',
+      ]);
+
+      final text = brief.render();
+      expect(text, contains('## Coverage'));
+      expect(
+        text,
+        contains(
+          'Sources: 5 messages, 1 tool calls, 1 changed files, '
+          '1 parent inputs, 0 attachments.',
+        ),
+      );
+      expect(text, contains('Truncated: no.'));
+      expect(text, isNot(contains('Truncated: yes')));
+      expect(
+        text,
+        contains(
+          'Not included in full: tool-result bodies (one-line previews '
+          'only) and reasoning/thinking blocks.',
+        ),
+      );
+      expect(brief.toJson()['coverage'], containsPair('truncated', isFalse));
+    });
+
+    test('coverage flags truncation when the cap cuts sections', () {
+      final messages = <Map<String, Object?>>[];
+      for (var i = 1; i <= 80; i++) {
+        messages
+          ..add(
+            call('w$i', 'Write', {
+              'file_path': '/p/${'d' * 100}/f$i.dart',
+              'content': 'x',
+            }),
+          )
+          ..add(result('w$i', 'ok ${'o' * 1000}'));
+      }
+      messages.add(said('done ${'w' * 5000}'));
+
+      final brief = EvidenceBrief.fromMessages('g', messages);
+      final coverage = brief.coverage;
+      expect(coverage.messageCount, 161);
+      expect(coverage.tailMessageCount, 6);
+      expect(coverage.toolCallCount, 80);
+      expect(coverage.changeCount, 80);
+      expect(coverage.claimTruncated, isTrue);
+      expect(coverage.changesTruncated, isTrue);
+      expect(coverage.callsTruncated, isTrue);
+      expect(coverage.truncated, isTrue);
+      expect(coverage.toJson(), containsPair('truncated', isTrue));
+
+      final text = brief.render();
+      expect(text.length, lessThanOrEqualTo(EvidenceBrief.defaultMaxChars));
+      expect(text, contains('## Coverage'));
+      expect(text, contains('Truncated: yes'));
+      expect(text, contains('earlier omitted'));
+      expect(
+        text,
+        contains('the tail quotes only the last 6 of 161 messages'),
+      );
+    });
+
+    test('parent inputs and attachments are indexed, bodies are not', () {
+      final brief = EvidenceBrief.fromMessages('g', [
+        user('first instruction'),
+        {
+          'role': 'user',
+          'content': [
+            {'type': 'text', 'text': 'second instruction'},
+            {
+              'type': 'image',
+              'source': {'data': 'SECRETDATA1'},
+            },
+            {
+              'type': 'document',
+              'source': {'data': 'SECRETDATA2'},
+            },
+          ],
+        },
+        {
+          'role': 'assistant',
+          'content': [
+            {'type': 'thinking', 'thinking': 'secret reasoning'},
+            {'type': 'text', 'text': 'working'},
+          ],
+        },
+        call('t1', 'Read', {'file_path': '/p/a.dart'}),
+        {
+          'role': 'user',
+          'content': [
+            {
+              'type': 'tool_result',
+              'tool_use_id': 't1',
+              'content': [
+                {'type': 'text', 'text': 'tool output body'},
+                {
+                  'type': 'image',
+                  'source': {'data': 'SECRETDATA3'},
+                },
+              ],
+            },
+          ],
+        },
+        said('done'),
+      ]);
+
+      expect(brief.parentInputs.map((input) => input.preview), [
+        'first instruction',
+        'second instruction',
+      ]);
+      expect(brief.parentInputs.map((input) => input.index), [1, 2]);
+      expect(brief.attachments.map((a) => a.kind), [
+        'image',
+        'document',
+        'image',
+      ]);
+      expect(brief.attachments.map((a) => a.index), [1, 2, 3]);
+      expect(brief.attachments.map((a) => a.line), [
+        '#1 image',
+        '#2 document',
+        '#3 image',
+      ]);
+      expect(brief.coverage.parentInputCount, 2);
+      expect(brief.coverage.attachmentCount, 3);
+
+      final text = brief.render();
+      expect(text, contains('## Parent inputs (2; previews only)'));
+      expect(text, contains('#1 first instruction'));
+      expect(text, contains('#2 second instruction'));
+      expect(text, contains('## Attachments (3; bodies not included)'));
+      expect(text, contains('#2 document'));
+      // Reasoning and attachment bodies never reach the brief.
+      expect(text, isNot(contains('secret reasoning')));
+      expect(text, isNot(contains('SECRETDATA')));
+      expect(text, contains('reasoning/thinking blocks'));
+    });
+
+    test('the cap holds with every section full, coverage included', () {
+      final messages = <Map<String, Object?>>[
+        for (var i = 1; i <= 40; i++) user('instruction $i ${'u' * 500}'),
+      ];
+      for (var i = 1; i <= 80; i++) {
+        messages
+          ..add(
+            call('t$i', 'Write', {
+              'file_path': '/p/${'d' * 100}/f$i.dart',
+              'content': 'x' * 2000,
+            }),
+          )
+          ..add(result('t$i', 'out ${'y' * 5000}'));
+      }
+      messages.add(said('${'z' * 30000}FINAL CLAIM'));
+
+      final brief = EvidenceBrief.fromMessages('g', messages);
+      final text = brief.render();
+      expect(text.length, lessThanOrEqualTo(EvidenceBrief.defaultMaxChars));
+      expect(brief.coverage.truncated, isTrue);
+      expect(brief.coverage.parentInputsTruncated, isTrue);
+      expect(text, contains('## Coverage'));
+      expect(text, contains('Truncated: yes'));
+      expect(text, contains('FINAL CLAIM'));
+
+      final small = EvidenceBrief.fromMessages(
+        'g',
+        messages,
+        maxChars: 1000,
+      ).render();
+      expect(small.length, lessThanOrEqualTo(1000));
+      expect(small, isNotEmpty);
+    });
+
     test('a smaller limit is held too', () {
       final messages = <Map<String, Object?>>[
         for (var i = 1; i <= 50; i++) ...[
