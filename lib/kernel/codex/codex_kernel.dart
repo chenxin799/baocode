@@ -63,6 +63,10 @@ class CodexKernel
   @override
   void release() {}
 
+  /// Codex keeps no scheduled jobs in its process.
+  @override
+  bool get hasScheduledJobs => false;
+
   @override
   void restart() {}
 

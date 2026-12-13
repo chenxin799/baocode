@@ -121,6 +121,9 @@ class _FakeSwarmKernel implements AgentKernel {
   void release() {}
 
   @override
+  bool get hasScheduledJobs => false;
+
+  @override
   void dispose() {
     unawaited(_events.close());
   }

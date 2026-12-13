@@ -44,6 +44,12 @@ abstract interface class AgentKernel {
   /// next used.
   void release();
 
+  /// Whether it still has work scheduled inside its process (a Cron job, a
+  /// loop's next round) that only a running process keeps: disposing it
+  /// would lose that work silently, so one that reports this must not be
+  /// freed while it is pending. False for kernels that schedule none.
+  bool get hasScheduledJobs => false;
+
   void dispose();
 
   /// Completes once what it ran has stopped (e.g. its process, after

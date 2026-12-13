@@ -18,6 +18,9 @@ class _Kernel implements AgentKernel {
   final Stream<KernelEvent> events;
 
   @override
+  bool get hasScheduledJobs => false;
+
+  @override
   dynamic noSuchMethod(Invocation invocation) => null;
 }
 

@@ -376,6 +376,36 @@ class ChatSession extends ChangeNotifier implements ChatFeed {
   /// Tries the kernel again after it failed.
   void restart() => _kernel.restart();
 
+  /// Whether its kernel still has work scheduled inside its process (see
+  /// [AgentKernel.hasScheduledJobs]): freeing this session would lose it.
+  bool get hasScheduledJobs => _kernel.hasScheduledJobs;
+
+  /// Whether nothing is going on that closing this session would cut
+  /// short: no turn running or queued, nobody waiting on an answer, no
+  /// plan awaiting its start, no task at work in the background, nothing
+  /// scheduled in the kernel's process, no history still being read, no
+  /// swarm reported, and the kernel not still starting. Callers freeing
+  /// an idle session (the workspace's idle closing) ask this, with their
+  /// own exclusions for sessions still shown or followed elsewhere.
+  ///
+  /// `tasks` is null where the kernel runs no background tasks; there it
+  /// counts as empty, as it does for a thread's `runsInBackground`. The
+  /// kernel's own busy state beyond what is projected here (notably the
+  /// CLI still saying it works in the moment after its result, before it
+  /// says it is idle) is not visible at this level; an idle closing waits
+  /// out a quiet period first, by which it has been told either way.
+  bool get canCloseWhenIdle =>
+      !isStreaming &&
+      queued.isEmpty &&
+      pendingInteraction == null &&
+      !canStartPlan &&
+      (tasks?.isEmpty ?? true) &&
+      !hasScheduledJobs &&
+      !loadingHistory &&
+      !loadingEarlier &&
+      swarm == null &&
+      _kernel.health.status != KernelHealthStatus.starting;
+
   int _views = 0;
 
   /// A view shows the conversation: the kernel gets ready.
