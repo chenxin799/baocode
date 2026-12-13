@@ -235,6 +235,99 @@ void main() {
       expect(space.oldest, '2026-10-30');
     });
 
+    test('crossing a day drops yesterday from memory, today kept and '
+        'yesterday read back as it was', () async {
+      ledger
+        ..record(_call(DateTime(2026, 11, 1, 10)))
+        ..record(_call(DateTime(2026, 11, 1, 11)))
+        ..flush();
+      final before = [
+        for (final call in await ledger.range(until: DateTime(2026, 11, 2)))
+          call.toJson(),
+      ];
+      expect(before, hasLength(2));
+      expect(ledger.residentForTesting.live, {'2026-11-01'});
+
+      now = DateTime(2026, 11, 2, 9);
+      // A read on the new day, before anything is kept on it.
+      expect(await ledger.range(from: DateTime(2026, 11, 2)), isEmpty);
+      expect(ledger.residentForTesting.live, isEmpty);
+      expect(ledger.residentForTesting.labeled, isEmpty);
+      expect(ledger.residentForTesting.titles, isEmpty);
+
+      ledger.record(_call(DateTime(2026, 11, 2, 10)));
+      expect(ledger.residentForTesting.live, {'2026-11-02'});
+      expect(
+        ledger.residentForTesting.labeled,
+        everyElement(startsWith('2026-11-02/')),
+      );
+      expect(
+        ledger.residentForTesting.titles,
+        everyElement(startsWith('2026-11-02/')),
+      );
+      final today = await ledger.range(from: DateTime(2026, 11, 2));
+      expect(today, hasLength(1));
+      expect(today.single.sessionTitle, 'Title of s1');
+
+      // Yesterday read back from disk, as it was; it does not go live again.
+      final after = [
+        for (final call in await ledger.range(until: DateTime(2026, 11, 2)))
+          call.toJson(),
+      ];
+      expect(after, before);
+      expect(ledger.residentForTesting.live, {'2026-11-02'});
+      expect(await ledger.range(until: DateTime(2026, 11, 2)), hasLength(2));
+    });
+
+    test('keeping a call after midnight drops yesterday from memory, its '
+        'unwritten call kept', () async {
+      ledger.record(_call(DateTime(2026, 11, 1, 23, 59)));
+      now = DateTime(2026, 11, 2, 0, 1);
+      ledger.record(_call(DateTime(2026, 11, 2, 0, 2)));
+      expect(ledger.residentForTesting.live, {'2026-11-02'});
+      expect(await ledger.range(), hasLength(2));
+      expect(storage.lines['2026-11-01'], hasLength(1));
+    });
+
+    test('a call kept while today is being read joins it once', () async {
+      final at = DateTime(2026, 11, 21, 10);
+      var reads = 0;
+      var injected = false;
+      late UsageLedger second;
+      final counting = _CountingStorage(() {
+        reads++;
+        if (!injected) {
+          injected = true;
+          second.record(_call(at.add(const Duration(seconds: 10))));
+        }
+      });
+      second = UsageLedger(counting, clock: () => at);
+      addTearDown(second.dispose);
+      second.record(_call(at));
+      expect(await second.ofSession('s1'), hasLength(2));
+      expect(reads, 1);
+      expect(await second.ofSession('s1'), hasLength(2));
+      expect(reads, 1);
+    });
+
+    test('clearing after a day crosses still deletes as before', () async {
+      ledger
+        ..record(_call(DateTime(2026, 11, 1, 10)))
+        ..flush();
+      now = DateTime(2026, 11, 2, 9);
+      ledger.record(_call(DateTime(2026, 11, 2, 10)));
+      await ledger.clear(UsageClearSpec(until: DateTime(2026, 11, 2)));
+      expect(await storage.days(), ['2026-11-02']);
+      expect(await ledger.range(), hasLength(1));
+      expect(ledger.residentForTesting.live, {'2026-11-02'});
+      await ledger.clear(const UsageClearSpec());
+      expect(await ledger.range(), isEmpty);
+      expect(ledger.residentForTesting.live, isEmpty);
+      // Kept again after clearing: labeled anew, as before.
+      ledger.record(_call(DateTime(2026, 11, 2, 11)));
+      expect((await ledger.range()).single.sessionTitle, 'Title of s1');
+    });
+
     test('keeps the calls beside the conversation, shown only when asked '
         'for', () async {
       ledger
