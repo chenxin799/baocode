@@ -245,12 +245,8 @@ class SessionContext {
                 ...extra,
               ].join('\n\n'),
             ],
-      reminders: [
-        ?_instructions(),
-        ?_gitStatus(),
-        if (own == null) _attribution(),
-        ...notes,
-      ],
+      reminders: [?_instructions(), if (own == null) _attribution()],
+      tailReminders: [?_gitStatus(), ...notes],
       context: _context(model, tools),
     );
   }
@@ -374,6 +370,7 @@ class AgentPrompt {
   const AgentPrompt({
     required this.system,
     this.reminders = const [],
+    this.tailReminders = const [],
     this.context = '',
   });
 
@@ -384,8 +381,17 @@ class AgentPrompt {
   final List<String> system;
 
   /// Given with the conversation's first message, a block each: the
-  /// instructions, the repository's state, the attribution.
+  /// instructions and the attribution. They do not change in a session,
+  /// so they sit in the cached prefix.
   final List<String> reminders;
+
+  /// Given with the conversation's last message, after the cache mark:
+  /// the repository's state as the session began, and the notes the host
+  /// adds (a goal set mid-session, say). Recomputed on every request, so
+  /// in an earlier message a change in either would break the cached
+  /// prefix of the whole history; at the tail only its own tokens are
+  /// read again.
+  final List<String> tailReminders;
 
   /// Where the agent works and with what (the environment, the kinds of
   /// agent, the skills, the date): a system message after the first

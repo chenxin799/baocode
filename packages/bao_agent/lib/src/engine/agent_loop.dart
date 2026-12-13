@@ -455,6 +455,7 @@ class AgentLoop {
       };
     }
     if (cache) _markCache(conversation, last: inline ? 1 : 2);
+    _addTailReminders(conversation);
     _addPlanReminder(conversation);
     return RequestPrefix(
       model: model,
@@ -605,9 +606,10 @@ class AgentLoop {
     return betas;
   }
 
-  /// Tells the model of its context: the reminders with the first
-  /// message, and (when [inline]) where it works in a system message after
-  /// it, with the turn's settings; system messages in a row made one.
+  /// Tells the model of its context: the stable reminders with the first
+  /// message (the volatile ones go at the tail, in [_addTailReminders]),
+  /// and (when [inline]) where it works in a system message after it,
+  /// with the turn's settings; system messages in a row made one.
   void _addContext(
     List<Map<String, Object?>> conversation, {
     required bool inline,
@@ -650,6 +652,27 @@ class AgentLoop {
       };
       conversation.removeAt(i);
     }
+  }
+
+  /// Tells the model of the volatile reminders (the repository's state,
+  /// the host's notes) with the last message. Added after the cache is
+  /// marked, like the plan reminder: recomputed on every request, they
+  /// would break the cached prefix of the whole history from an earlier
+  /// message, and at the tail they are read fresh instead. The store is
+  /// untouched, so next turn they sit at the new tail.
+  void _addTailReminders(List<Map<String, Object?>> conversation) {
+    if (conversation.isEmpty) return;
+    final blocks = [
+      for (final text in prompt.tailReminders)
+        if (text.trim().isNotEmpty) {'type': 'text', 'text': text},
+    ];
+    if (blocks.isEmpty) return;
+    final last = conversation.last;
+    if (last['role'] == 'assistant') return;
+    conversation[conversation.length - 1] = {
+      ...last,
+      'content': [..._asBlocks(last['content']), ...blocks],
+    };
   }
 
   /// Tells the model of plan mode with the last message. Added after the
