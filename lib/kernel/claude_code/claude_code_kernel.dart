@@ -1066,6 +1066,11 @@ class ClaudeCodeKernel
       _permissions.isNotEmpty ||
       _starting != null;
 
+  /// What the session scheduled itself (CronCreate, ScheduleWakeup) lives
+  /// in the process: while any is pending, the process is kept.
+  @override
+  bool get hasScheduledJobs => _scheduled.pending;
+
   /// Frees the process now if idle, else once it has started or the CLI
   /// says it is idle (one that does not say keeps it until asked again).
   ///
@@ -1073,7 +1078,7 @@ class ClaudeCodeKernel
   /// process, and would not come (#994).
   @override
   void release() {
-    if (_busy || _scheduled.pending) {
+    if (_busy || hasScheduledJobs) {
       _releaseWanted = true;
       return;
     }

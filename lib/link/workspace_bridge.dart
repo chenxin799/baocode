@@ -174,6 +174,12 @@ class WorkspaceBridge {
   /// not yet closed: only those read as they come ([_linkBot]).
   final Set<String> _opened = {};
 
+  /// The ids above with the ones followed ([_follows]), as the
+  /// workspace's idle closing keeps them open (see
+  /// [Workspace.registerPhoneFollowedIds]): a conversation a phone is
+  /// reading as it comes is never closed under it.
+  Set<String> _phoneProtectedIds() => {..._opened, ..._follows.keys};
+
   /// Active bot conversations the phone closed mid-round, each with the
   /// turns it had ended then ([_turnsEnded]): not followed anew
   /// ([_syncAutoFollows]) while that round runs; a later round is another.
@@ -198,6 +204,7 @@ class WorkspaceBridge {
 
   /// Starts telling the phone of changes; what it asks goes to [handle].
   void start() {
+    workspace.registerPhoneFollowedIds(_phoneProtectedIds);
     workspace.addListener(_stateChanged);
     bots?.addListener(_stateChanged);
     bots?.groups.addListener(_groupsChanged);
@@ -219,6 +226,7 @@ class WorkspaceBridge {
   void dispose() {
     if (_disposed) return;
     _disposed = true;
+    workspace.unregisterPhoneFollowedIds(_phoneProtectedIds);
     workspace.removeListener(_stateChanged);
     bots?.removeListener(_stateChanged);
     bots?.groups.removeListener(_groupsChanged);
@@ -606,17 +614,19 @@ class WorkspaceBridge {
 
   /// Follows anew the agents whose conversation was opened again (see
   /// [Workspace.reload]): the phone sent all of it, as when it opened it.
+  /// One whose conversation is closed now (closed idle, or its agent
+  /// gone) is dropped instead: keeping its follow would hold the closed
+  /// session, and its transcript with it, for as long as this bridge
+  /// lives. Its having been opened ([_opened]) is kept, so it stays
+  /// protected from idle closing when it opens again.
   void _refollow() {
     for (final MapEntry(key: id, value: follow) in [..._follows.entries]) {
-      final AgentThread thread;
-      try {
-        thread = _thread(id);
-      } on LinkRemoteException {
+      final thread = _threadOrNull(id);
+      if (thread == null || !thread.isOpen) {
+        _follows.remove(id)?.dispose();
         continue;
       }
-      if (!thread.isOpen || identical(thread.session, follow.session)) {
-        continue;
-      }
+      if (identical(thread.session, follow.session)) continue;
       follow.dispose();
       final fresh = _follows[id] = follow.over(thread.session);
       unawaited(peer.emit(LinkEvents.session, fresh.start()));

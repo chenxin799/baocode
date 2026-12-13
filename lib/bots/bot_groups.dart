@@ -103,6 +103,11 @@ class BotGroups extends ChangeNotifier {
   /// The members' conversations followed.
   final Map<ChatSession, VoidCallback> _followed = {};
 
+  /// How many conversations are followed now: under test, for the
+  /// closed ones [_follow] drops.
+  @visibleForTesting
+  int get followedCount => _followed.length;
+
   /// The (member, group) each bot was told of last, while it has not
   /// answered it, and since when: keyed by both, so one bot in two groups
   /// keeps the two turns apart, neither covering the other.
@@ -758,6 +763,17 @@ class BotGroups extends ChangeNotifier {
   /// was at work, told it after; and while it is at work on a group, it
   /// is typing there.
   void _follow(String member, ChatSession session) {
+    // A conversation closed since (read anew, deleted, or closed idle):
+    // its session is no longer any thread's, and following it would
+    // hold the closed session, and its transcript with it, for good.
+    _followed.removeWhere((closed, listener) {
+      final open = _workspace.threads.any(
+        (thread) => thread.isOpen && identical(thread.session, closed),
+      );
+      if (open) return false;
+      closed.removeListener(listener);
+      return true;
+    });
     if (_followed.containsKey(session)) return;
     var streaming = session.isStreaming;
     var typing = false;

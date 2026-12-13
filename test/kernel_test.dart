@@ -4546,6 +4546,7 @@ void main() {
         await pumpEventQueue();
       }
 
+      expect(kernel.hasScheduledJobs, isFalse);
       await called(
         'u1',
         'toolu_1',
@@ -4553,9 +4554,11 @@ void main() {
         {'cron': '0 23 * * *', 'prompt': 'report', 'recurring': false},
         answered: {'id': 'job1'},
       );
+      expect(kernel.hasScheduledJobs, isTrue);
       kernel.release();
       expect(cli.closed, isFalse, reason: 'its job comes at 23:00');
       await called('u2', 'toolu_2', 'CronDelete', {'id': 'job1'});
+      expect(kernel.hasScheduledJobs, isFalse);
       kernel.release();
       expect(cli.closed, isTrue);
 
@@ -4564,6 +4567,7 @@ void main() {
         'delaySeconds': 1200,
         'prompt': '/loop check',
       });
+      expect(kernel.hasScheduledJobs, isTrue);
       kernel.release();
       expect(cli.closed, isFalse, reason: 'the next round is to come');
       // The round comes: a prompt of the CLI's own.
@@ -4571,6 +4575,7 @@ void main() {
         ..push({'type': 'system', 'subtype': 'status', 'status': 'requesting'})
         ..push(result);
       await pumpEventQueue();
+      expect(kernel.hasScheduledJobs, isFalse);
       kernel.release();
       expect(cli.closed, isTrue);
       kernel.dispose();

@@ -52,6 +52,9 @@ class _FakeKernel implements AgentKernel {
   void release() {}
 
   @override
+  bool get hasScheduledJobs => false;
+
+  @override
   void dispose() {
     _events.close();
   }

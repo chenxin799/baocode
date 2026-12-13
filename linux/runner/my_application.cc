@@ -26,6 +26,10 @@ static const int kDefaultWidth = 1024;
 static const int kDefaultHeight = 760;
 static const int kMinWidth = 400;
 static const int kMinHeight = 540;
+// Headless: the window is never mapped, so its offscreen framebuffer only
+// needs to satisfy GTK/FlView; keep it tiny instead of the desktop minimum.
+static const int kHeadlessWidth = 64;
+static const int kHeadlessHeight = 64;
 
 // Whether the runner is in headless mode (offscreen CI, e.g. under Xvfb):
 // the top-level window is never mapped, so nothing is composited on screen,
@@ -681,16 +685,17 @@ static void my_application_activate(GApplication* application) {
                           G_CALLBACK(composited_changed_cb), self,
                           static_cast<GConnectFlags>(0));
   gtk_window_set_title(window, "BaoCode");
-  // Headless: keep the smallest allowed size so the offscreen frame buffer
-  // costs as few pixels as possible.
-  if (is_headless_mode()) {
-    gtk_window_set_default_size(window, kMinWidth, kMinHeight);
+  // Headless: keep the offscreen frame buffer tiny so it costs as few
+  // pixels as possible; the desktop sizes above are unchanged.
+  const gboolean headless = is_headless_mode();
+  if (headless) {
+    gtk_window_set_default_size(window, kHeadlessWidth, kHeadlessHeight);
   } else {
     gtk_window_set_default_size(window, kDefaultWidth, kDefaultHeight);
   }
   GdkGeometry geometry = {};
-  geometry.min_width = kMinWidth;
-  geometry.min_height = kMinHeight;
+  geometry.min_width = headless ? kHeadlessWidth : kMinWidth;
+  geometry.min_height = headless ? kHeadlessHeight : kMinHeight;
   gtk_window_set_geometry_hints(window, nullptr, &geometry, GDK_HINT_MIN_SIZE);
 
   g_autoptr(FlDartProject) project = fl_dart_project_new();

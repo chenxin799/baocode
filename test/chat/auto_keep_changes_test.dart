@@ -48,6 +48,9 @@ class _FakeKernel with KernelEventSource implements AgentKernel {
   void release() {}
 
   @override
+  bool get hasScheduledJobs => false;
+
+  @override
   Future<void> get stopped => Future.value();
 
   @override
