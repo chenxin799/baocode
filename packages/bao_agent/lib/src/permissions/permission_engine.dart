@@ -10,6 +10,9 @@ import 'rules.dart';
 import 'sensitive_paths.dart';
 import 'shell_command.dart';
 
+/// Why a shell argument path blocks auto-allowing a command.
+enum _PathBlockKind { dynamicPath, sensitive, protectedPath, outside }
+
 /// Decides whether a tool call may run, as Claude Code does: deny rules
 /// first, then ask rules, then the tool's own view (paths, commands), then
 /// the mode, then allow rules; what is left is asked.
@@ -133,47 +136,195 @@ class PermissionEngine {
     return null;
   }
 
+  PermissionRule? _pathRuleAnyIdentity(
+    Set<String> tools,
+    String behavior,
+    List<String> identities,
+    String cwd,
+  ) {
+    for (final identity in identities) {
+      final rule = _pathRule(tools, behavior, identity, cwd);
+      if (rule != null) return rule;
+    }
+    return null;
+  }
+
+  PermissionRule? _pathRuleFor(
+    Set<String> tools,
+    String behavior,
+    String lexical,
+    String cwd,
+  ) => _pathRuleAnyIdentity(tools, behavior, _identities(lexical), cwd);
+
+  // --- Path identity ---------------------------------------------------------
+  //
+  // A path as written is only one of its identities: every symlink hop
+  // names the same file another way, and the final realpath names where
+  // it lives. Protection is judged on every identity — a workspace
+  // `link/id_rsa` whose link points at `~/.ssh` is a read of the real
+  // `~/.ssh/id_rsa`, whatever the lexical name says. A dangling link
+  // still resolves (lexically, through its target) instead of failing.
+
+  /// [lexical] and every name it resolves to, in hop order, the realpath
+  /// (when the file exists) last.
+  List<String> _identities(String lexical) {
+    final out = <String>[];
+    final seen = <String>{};
+    void add(String value) {
+      final normalized = p.normalize(value);
+      if (seen.add(normalized)) out.add(normalized);
+    }
+
+    add(lexical);
+    var current = p.normalize(lexical);
+    final visited = <String>{current};
+    for (var hop = 0; hop < 40; hop++) {
+      final next = _resolveFirstSymlink(current);
+      if (next == null) break;
+      add(next);
+      current = p.normalize(next);
+      if (!visited.add(current)) break; // A symlink loop: stop at the repeat.
+    }
+    try {
+      add(File(current).resolveSymbolicLinksSync());
+    } on FileSystemException {
+      // Dangling or missing: the hop-resolved name above stands.
+    }
+    try {
+      add(Directory(current).resolveSymbolicLinksSync());
+    } on FileSystemException {
+      // As above.
+    }
+    return out;
+  }
+
+  String _resolvedIdentity(String lexical) => _identities(lexical).last;
+
+  /// [path] with its first symlinked prefix replaced by the link target,
+  /// or null when no prefix of it is a symlink.
+  String? _resolveFirstSymlink(String path) {
+    final parts = p.split(path);
+    for (var i = 1; i <= parts.length; i++) {
+      final prefix = p.joinAll(parts.sublist(0, i));
+      FileSystemEntityType type;
+      try {
+        type = FileSystemEntity.typeSync(prefix, followLinks: false);
+      } on FileSystemException {
+        continue;
+      }
+      if (type != FileSystemEntityType.link) continue;
+      String target;
+      try {
+        target = Link(prefix).targetSync();
+      } on FileSystemException {
+        return null;
+      }
+      final base = p.isAbsolute(target)
+          ? target
+          : p.join(p.dirname(prefix), target);
+      final rest = parts.sublist(i);
+      return p.normalize(rest.isEmpty ? base : p.joinAll([base, ...rest]));
+    }
+    return null;
+  }
+
+  bool _lexicallyInside(String lexical) =>
+      inWorkingDirectories(lexical) || session.internalReadable(lexical);
+
+  bool _withinAny(String path, Iterable<String> dirs) =>
+      dirs.any((dir) => p.equals(dir, path) || p.isWithin(dir, path));
+
+  /// Whether [lexical] is inside the working folders once its symlinks
+  /// are followed: a link inside a folder that points out of every
+  /// working folder is outside, and a working folder reached through
+  /// its real path is inside.
+  bool _effectivelyInside(String lexical) {
+    final resolved = _resolvedIdentity(lexical);
+    final lexicalIn = _lexicallyInside(lexical);
+    final resolvedIn =
+        _withinAny(resolved, [
+          for (final dir in session.workingDirectories) _resolvedIdentity(dir),
+        ]) ||
+        inWorkingDirectories(resolved) ||
+        session.internalReadable(resolved);
+    if (lexicalIn && !resolvedIn) return false;
+    return lexicalIn || resolvedIn;
+  }
+
+  /// The path to name when [lexical] is refused as outside: the place
+  /// it actually resolves to, when that is what escapes the folders.
+  String _effectivePath(String lexical) =>
+      _lexicallyInside(lexical) && !_effectivelyInside(lexical)
+      ? _resolvedIdentity(lexical)
+      : lexical;
+
+  /// The single write-target protection check: may this path, under any
+  /// of its identities, be changed without asking? Edit and Bash both
+  /// judge write targets by this, so their protection surface is one.
+  bool _writeTargetIsProtected(String lexical) =>
+      _identities(lexical).any(isProtectedPath);
+
+  String? _firstIdentity(String lexical, bool Function(String) test) {
+    for (final identity in _identities(lexical)) {
+      if (test(identity)) return identity;
+    }
+    return null;
+  }
+
   /// May the file or folder at [path] be read.
   PermissionDecision checkRead(String path, String cwd) {
     final target = absolute(path, cwd);
-    if (_pathRule(const {'Read', 'Edit'}, 'deny', target, cwd)
+    final identities = _identities(target);
+    if (_pathRuleAnyIdentity(const {'Read', 'Edit'}, 'deny', identities, cwd)
         case final rule?) {
       return PermissionDeny(
         'Permission to read $target has been denied by the rule ${rule.text}.',
         reasonType: 'rule',
       );
     }
-    if (_pathRule(const {'Read'}, 'ask', target, cwd) case final rule?) {
+    if (_pathRuleAnyIdentity(const {'Read'}, 'ask', identities, cwd)
+        case final rule?) {
       return PermissionAsk(matchedAskRule: rule.text, reasonType: 'rule');
     }
     final allowed =
-        _pathRule(const {'Read', 'Edit'}, 'allow', target, cwd) != null;
+        _pathRuleAnyIdentity(
+          const {'Read', 'Edit'},
+          'allow',
+          identities,
+          cwd,
+        ) !=
+        null;
     // A sensitive file is never silently auto-allowed just because it sits in
-    // a working folder: ask, leaving a way for the user to allow it.
-    if (!allowed &&
-        (inWorkingDirectories(target) || session.internalReadable(target)) &&
-        isSensitivePath(target)) {
+    // a working folder — nor because a link in one names it: any identity
+    // that is sensitive asks, leaving a way for the user to allow it.
+    final sensitive = _firstIdentity(target, isSensitivePath);
+    if (!allowed && sensitive != null && _lexicallyInside(target)) {
+      final shown = sensitive == target
+          ? target
+          : '$target (resolving to $sensitive)';
       return PermissionAsk(
         reasonType: 'safetyCheck',
         blockedPath: target,
-        message: '$target may hold secrets (a credential or key file): '
+        message:
+            '$shown may hold secrets (a credential or key file): '
             'reading it needs the user\'s yes.',
         suggestions: [
           addRulesSuggestion([folderRule('Read', _folderOf(target))]),
         ],
       );
     }
-    if (inWorkingDirectories(target) || session.internalReadable(target)) {
+    if (_effectivelyInside(target)) {
       return PermissionAllow(reason: allowed ? 'rule' : 'workingDir');
     }
     if (allowed) {
       return const PermissionAllow(reason: 'rule');
     }
-    final folder = _folderOf(target);
+    final outside = _effectivePath(target);
+    final folder = _folderOf(outside);
     return PermissionAsk(
       reasonType: 'workingDir',
-      blockedPath: target,
-      message: '$target is outside the folders this session works in.',
+      blockedPath: outside,
+      message: '$outside is outside the folders this session works in.',
       suggestions: [
         addDirectoriesSuggestion([folder]),
         addRulesSuggestion([
@@ -186,20 +337,24 @@ class PermissionEngine {
   /// May the file at [path] be changed.
   PermissionDecision checkEdit(String path, String cwd, String mode) {
     final target = absolute(path, cwd);
-    if (_pathRule(const {'Edit'}, 'deny', target, cwd) case final rule?) {
+    final identities = _identities(target);
+    if (_pathRuleAnyIdentity(const {'Edit'}, 'deny', identities, cwd)
+        case final rule?) {
       return PermissionDeny(
         'Permission to edit $target has been denied by the rule ${rule.text}.',
         reasonType: 'rule',
       );
     }
-    if (_pathRule(const {'Edit'}, 'ask', target, cwd) case final rule?) {
+    if (_pathRuleAnyIdentity(const {'Edit'}, 'ask', identities, cwd)
+        case final rule?) {
       return PermissionAsk(matchedAskRule: rule.text, reasonType: 'rule');
     }
-    if (session.internalWritable(target)) {
+    if (session.internalWritable(target) ||
+        session.internalWritable(identities.last)) {
       return const PermissionAllow(reason: 'internal');
     }
-    final inside = inWorkingDirectories(target);
-    if (isProtectedPath(target)) {
+    final inside = _effectivelyInside(target);
+    if (_writeTargetIsProtected(target)) {
       return PermissionAsk(
         reasonType: 'safetyCheck',
         message:
@@ -208,18 +363,20 @@ class PermissionEngine {
         suggestions: [if (inside) setModeSuggestion('acceptEdits')],
       );
     }
-    if (_pathRule(const {'Edit'}, 'allow', target, cwd) != null) {
+    if (_pathRuleAnyIdentity(const {'Edit'}, 'allow', identities, cwd) !=
+        null) {
       return const PermissionAllow(reason: 'rule');
     }
     if (inside && (mode == 'acceptEdits' || mode == 'bypassPermissions')) {
       return const PermissionAllow(reason: 'mode');
     }
     if (!inside) {
-      final folder = _folderOf(target);
+      final outside = _effectivePath(target);
+      final folder = _folderOf(outside);
       return PermissionAsk(
         reasonType: 'workingDir',
-        blockedPath: target,
-        message: '$target is outside the folders this session works in.',
+        blockedPath: outside,
+        message: '$outside is outside the folders this session works in.',
         suggestions: [
           addDirectoriesSuggestion([folder]),
           addRulesSuggestion([
@@ -279,6 +436,8 @@ class PermissionEngine {
   PermissionDecision checkBash(String command, String cwd, String mode) {
     final parsed = ShellCommand.parse(command);
     final parts = parsed.commands.isEmpty ? [command.trim()] : parsed.commands;
+    final wordsList = parsed.words;
+    final typedWordsList = parsed.typedWords;
     bool matches(PermissionRule rule, String text) =>
         bashRuleMatches(rule.content!, text);
     // A deny or ask rule matching the whole line, or any part of it.
@@ -297,7 +456,7 @@ class PermissionEngine {
       }
     }
     final home = session.paths.home;
-    if (parsed.words.any((words) => isDangerousWords(words, home: home))) {
+    if (wordsList.any((words) => isDangerousWords(words, home: home))) {
       return const PermissionAsk(
         reasonType: 'safetyCheck',
         classifierApprovable: false,
@@ -306,6 +465,11 @@ class PermissionEngine {
             'runs with elevated rights.',
       );
     }
+    // Fail closed before any allow rule can wave the line through: a
+    // path the shell expands, a sensitive file under any identity, or
+    // a protected write target cannot be verified from its text.
+    final safety = _bashSafetyAsk(parsed, typedWordsList, cwd);
+    if (safety != null) return safety;
     if (_content('Bash', 'allow').any((rule) => matches(rule, command)) &&
         !parsed.hasSubstitution) {
       return const PermissionAllow(reason: 'rule');
@@ -316,12 +480,26 @@ class PermissionEngine {
         suggestions: const [],
       );
     }
+    // A static input redirect outside the folders is asked about like
+    // any other outside read (an allow rule above may still permit it).
+    final inputOutside = _inputOutsidePath(parsed, cwd);
+    if (inputOutside != null) {
+      return PermissionAsk(
+        reasonType: 'workingDir',
+        blockedPath: inputOutside,
+        message: '$inputOutside is outside the folders this session works in.',
+        suggestions: [
+          addDirectoriesSuggestion([_folderFor(inputOutside)]),
+        ],
+      );
+    }
     final unapproved = <String>[];
     String? outside;
     for (final (i, part) in parts.indexed) {
-      final words = i < parsed.words.length
-          ? parsed.words[i]
-          : const <String>[];
+      final words = i < wordsList.length ? wordsList[i] : const <String>[];
+      final typed = i < typedWordsList.length
+          ? typedWordsList[i]
+          : const <ShellWord>[];
       if (_content('Bash', 'allow').any((rule) => matches(rule, part)) &&
           !parsed.hasSubstitution) {
         continue;
@@ -329,15 +507,21 @@ class PermissionEngine {
       if (!parsed.hasSubstitution &&
           parsed.redirectsOnlyToNull &&
           isReadOnlyWords(words)) {
-        final path = _outsidePath(words, cwd);
-        if (path == null) continue;
-        outside = path;
+        final block = _pathBlock(typed, cwd, protectWrites: false);
+        if (block == null) continue;
+        if (block.kind == _PathBlockKind.outside) {
+          outside = block.path;
+          continue;
+        }
+        return _safetyAsk(block);
       } else if ((mode == 'acceptEdits' || mode == 'bypassPermissions') &&
           !parsed.hasSubstitution &&
           words.isNotEmpty &&
           fileSystemPrograms.contains(words.first) &&
-          _outsidePath(words, cwd) == null &&
-          parsed.redirects.every((target) => _inside(target, cwd))) {
+          _pathBlock(typed, cwd, protectWrites: true) == null &&
+          parsed.redirectWords.every(
+            (target) => _outputRedirectOk(target, cwd),
+          )) {
         continue;
       }
       unapproved.add(part);
@@ -372,38 +556,376 @@ class PermissionEngine {
     );
   }
 
-  bool _inside(String target, String cwd) {
-    if (target == '/dev/null') return true;
-    return inWorkingDirectories(absolute(target, cwd));
-  }
-
   String _folderFor(String path) =>
       Directory(path).existsSync() ? path : p.dirname(path);
 
-  /// The first path among [words]' arguments outside the working folders
-  /// and not allowed by a rule.
-  String? _outsidePath(List<String> words, String cwd) {
-    for (final word in words.skip(1)) {
-      if (word.startsWith('-') || word.contains('://')) continue;
-      final looksLikePath =
-          word.startsWith('/') ||
-          word.startsWith('~') ||
-          word.startsWith('..') ||
-          word.contains('/../');
-      if (!looksLikePath) continue;
-      final path = absolute(word, cwd);
-      if (path == '/dev/null') continue;
-      if (_pathRule(const {'Read', 'Edit'}, 'allow', path, cwd) != null) {
+  /// The safety ask for the first unverifiable path in a read-only or
+  /// file-system command of [parsed]: an expanded path, a sensitive
+  /// identity, or a protected write target (the same protection
+  /// [checkEdit] applies). Outside paths are not here; the caller asks
+  /// about those through the working-folder path, where an allow rule
+  /// may still permit them.
+  PermissionAsk? _bashSafetyAsk(
+    ShellCommand parsed,
+    List<List<ShellWord>> typedWordsList,
+    String cwd,
+  ) {
+    final wordsList = parsed.words;
+    for (final (i, words) in typedWordsList.indexed) {
+      if (words.isEmpty) continue;
+      final texts = i < wordsList.length ? wordsList[i] : const <String>[];
+      final isFs = texts.isNotEmpty && fileSystemPrograms.contains(texts.first);
+      if (!isFs && !isReadOnlyWords(texts)) continue;
+      final block = _pathBlock(
+        words,
+        cwd,
+        protectWrites: isFs,
+        includeOutside: false,
+      );
+      if (block != null) return _safetyAsk(block);
+    }
+    for (final word in parsed.inputRedirectWords) {
+      final block = _candidateBlock(
+        word,
+        cwd,
+        isWriteTarget: false,
+        includeOutside: false,
+      );
+      if (block != null) return _safetyAsk(block);
+    }
+    for (final word in parsed.redirectWords) {
+      final text = word.text;
+      if (text.isEmpty || text == '/dev/null' || text == 'NUL') continue;
+      if (word.hasExpansion) {
+        return _safetyAsk((path: text, kind: _PathBlockKind.dynamicPath));
+      }
+      final lexical = absolute(text, cwd);
+      if (_writeTargetIsProtected(lexical)) {
+        final protectedId = _firstIdentity(lexical, isProtectedPath);
+        return _safetyAsk((
+          path: protectedId ?? lexical,
+          kind: _PathBlockKind.protectedPath,
+        ));
+      }
+    }
+    return null;
+  }
+
+  PermissionAsk _safetyAsk(({String path, _PathBlockKind kind}) block) {
+    return switch (block.kind) {
+      _PathBlockKind.dynamicPath => PermissionAsk(
+        reasonType: 'safetyCheck',
+        classifierApprovable: false,
+        message:
+            'The path ${block.path} is expanded by the shell, so where '
+            'it points cannot be verified here: running it needs the '
+            "user's yes.",
+      ),
+      _PathBlockKind.sensitive => PermissionAsk(
+        reasonType: 'safetyCheck',
+        blockedPath: block.path,
+        message:
+            '${block.path} may hold secrets (a credential or key '
+            'file): reading it needs the user\'s yes.',
+        suggestions: [
+          addRulesSuggestion([folderRule('Read', _folderOf(block.path))]),
+        ],
+      ),
+      _PathBlockKind.protectedPath => PermissionAsk(
+        reasonType: 'safetyCheck',
+        blockedPath: block.path,
+        message:
+            '${block.path} is a sensitive file (it changes how the '
+            'agent, the shell or git behave): changing it needs the '
+            "user's yes.",
+      ),
+      _PathBlockKind.outside => PermissionAsk(
+        reasonType: 'workingDir',
+        blockedPath: block.path,
+        message: '${block.path} is outside the folders this session works in.',
+        suggestions: [
+          addDirectoriesSuggestion([_folderFor(block.path)]),
+        ],
+      ),
+    };
+  }
+
+  /// The first static input-redirect target outside the working
+  /// folders, or null. Dynamic and sensitive targets are answered by
+  /// [_bashSafetyAsk] before this is reached.
+  String? _inputOutsidePath(ShellCommand parsed, String cwd) {
+    for (final word in parsed.inputRedirectWords) {
+      final block = _candidateBlock(
+        word,
+        cwd,
+        isWriteTarget: false,
+        includeOutside: true,
+      );
+      if (block != null && block.kind == _PathBlockKind.outside) {
+        return block.path;
+      }
+    }
+    return null;
+  }
+
+  /// Whether output to this redirect target may be auto-allowed with
+  /// the file-system commands: a real file inside the working folders,
+  /// not expanded by the shell and not a protected write target (the
+  /// same [_writeTargetIsProtected] check Edit uses).
+  bool _outputRedirectOk(ShellWord word, String cwd) {
+    final text = word.text;
+    if (text.isEmpty || text == '/dev/null' || text == 'NUL') return true;
+    if (word.hasExpansion) return false;
+    final lexical = absolute(text, cwd);
+    if (_writeTargetIsProtected(lexical)) return false;
+    if (_pathRuleFor(const {'Read', 'Edit'}, 'allow', lexical, cwd) != null) {
+      return true;
+    }
+    return _effectivelyInside(lexical);
+  }
+
+  /// The first argument path of [words] that blocks auto-allowing the
+  /// command: expanded, sensitive, a protected write target, or
+  /// outside the working folders — the first that applies, in argument
+  /// order. With [includeOutside] false, outside paths do not block
+  /// (they are asked about by the working-folder path instead).
+  ({String path, _PathBlockKind kind})? _pathBlock(
+    List<ShellWord> words,
+    String cwd, {
+    required bool protectWrites,
+    bool includeOutside = true,
+  }) {
+    if (words.isEmpty) return null;
+    final program = words.first.text.split('/').last.split(r'\').last;
+    // Collect operands and `--flag=value` values first, so a command's
+    // write targets are known (cp's destination is its last operand).
+    final records =
+        <
+          ({
+            ShellWord word,
+            bool flagValue,
+            bool patternFileSeen,
+            String previous,
+          })
+        >[];
+    var afterDashDash = false;
+    var patternFileSeen = false;
+    var previous = '';
+    for (var i = 1; i < words.length; i++) {
+      final word = words[i];
+      final text = word.text;
+      if (!afterDashDash && text == '--') {
+        afterDashDash = true;
+        previous = text;
         continue;
       }
-      // A secret-bearing argument in a read-only command is not auto-allowed
-      // even when it is inside a working folder. Outside paths keep the
-      // existing working-folder ask.
-      if (inWorkingDirectories(path) || session.internalReadable(path)) {
-        if (isSensitivePath(path)) return path;
+      if (!afterDashDash && text.length > 1 && text.startsWith('-')) {
+        if (_isPatternFileFlag(program, text)) patternFileSeen = true;
+        final eq = text.indexOf('=');
+        if (eq > 0 && eq + 1 < text.length) {
+          records.add((
+            word: ShellWord(
+              text.substring(eq + 1),
+              isDynamic: word.isDynamic,
+              hasExpansion: word.hasExpansion,
+              hasGlob: word.hasGlob,
+            ),
+            flagValue: true,
+            patternFileSeen: patternFileSeen,
+            previous: text,
+          ));
+        }
+        previous = text;
         continue;
       }
-      return path;
+      records.add((
+        word: word,
+        flagValue: false,
+        patternFileSeen: patternFileSeen,
+        previous: previous,
+      ));
+      previous = text;
+    }
+    final operandCount = records.where((r) => !r.flagValue).length;
+    var operandIndex = 0;
+    for (final record in records) {
+      var ordinal = -1;
+      var writeTarget = false;
+      if (!record.flagValue) {
+        ordinal = operandIndex;
+        writeTarget =
+            protectWrites &&
+            _isWriteTargetOperand(program, ordinal, operandCount);
+        operandIndex++;
+      }
+      final block = _candidateBlock(
+        record.word,
+        cwd,
+        isWriteTarget: writeTarget,
+        includeOutside: includeOutside,
+        dynamicExempt: _dynamicExempt(
+          program,
+          ordinal,
+          record.patternFileSeen,
+          record.previous,
+        ),
+      );
+      if (block != null) return block;
+    }
+    return null;
+  }
+
+  bool _isWriteTargetOperand(String program, int index, int count) {
+    switch (program) {
+      case 'cp' || 'ln':
+        // Only the destination is changed; the source is read.
+        return count > 1 && index == count - 1;
+      case 'chmod':
+        // The first operand is the mode.
+        return index >= 1;
+      default:
+        // mkdir, touch, mv, rm, rmdir (and any other file program):
+        // every operand is made, moved or removed.
+        return true;
+    }
+  }
+
+  /// Whether an expansion in this operand need not fail closed because
+  /// the operand is not a path: `echo`/`printf` print their words, the
+  /// first operand of grep/sed/awk/jq is a pattern or script, and
+  /// `test`'s operands are strings except after a file-test flag.
+  bool _dynamicExempt(
+    String program,
+    int operandOrdinal,
+    bool patternFileSeen,
+    String previous,
+  ) {
+    if (program == 'echo' || program == 'printf') return true;
+    if (program == 'test' || program == '[') {
+      return !_fileTestFlags.contains(previous);
+    }
+    if (operandOrdinal != 0 || patternFileSeen) return false;
+    return _firstOperandNotPath.contains(program);
+  }
+
+  static const _firstOperandNotPath = {
+    'grep',
+    'egrep',
+    'fgrep',
+    'rg',
+    'ag',
+    'ack',
+    'sed',
+    'awk',
+    'gawk',
+    'mawk',
+    'jq',
+    'yq',
+  };
+
+  static const _fileTestFlags = {
+    '-e',
+    '-f',
+    '-d',
+    '-s',
+    '-r',
+    '-w',
+    '-x',
+    '-L',
+    '-h',
+    '-p',
+    '-S',
+    '-b',
+    '-c',
+    '-g',
+    '-u',
+    '-k',
+    '-O',
+    '-G',
+    '-N',
+    '-nt',
+    '-ot',
+    '-ef',
+  };
+
+  bool _isPatternFileFlag(String program, String flag) {
+    if (!_firstOperandNotPath.contains(program)) return false;
+    if (program != 'grep' &&
+        program != 'egrep' &&
+        program != 'fgrep' &&
+        program != 'rg' &&
+        program != 'ag' &&
+        program != 'ack') {
+      return false;
+    }
+    if (flag.startsWith('--file')) return true;
+    return flag.startsWith('-') &&
+        !flag.startsWith('--') &&
+        flag.length > 1 &&
+        flag.contains('f');
+  }
+
+  /// Judges one argument word as a path candidate. An expanded word
+  /// blocks unless [dynamicExempt]; a bare glob is a pattern, not a
+  /// path. Otherwise the word counts as a path when it has a separator
+  /// or a `~`, or when any identity is sensitive or protected or
+  /// reached through a symlink — and then, in order: a protected
+  /// identity blocks a write target (before allow rules, as in
+  /// [checkEdit]), an allow rule permits it, a sensitive identity
+  /// blocks it, and outside the working folders blocks it when
+  /// [includeOutside].
+  ({String path, _PathBlockKind kind})? _candidateBlock(
+    ShellWord word,
+    String cwd, {
+    required bool isWriteTarget,
+    bool includeOutside = true,
+    bool dynamicExempt = false,
+  }) {
+    final text = word.text;
+    if (text.isEmpty || text == '-' || text.contains('://')) return null;
+    if (word.hasExpansion && !dynamicExempt) {
+      return (path: text, kind: _PathBlockKind.dynamicPath);
+    }
+    if (word.hasGlob && !word.hasExpansion && !text.contains('/')) {
+      return null;
+    }
+    if (text == '/dev/null' || text == 'NUL') return null;
+    final lexical = absolute(text, cwd);
+    if (lexical == '/dev/null') return null;
+    final identities = _identities(lexical);
+    final isCandidate =
+        text.contains('/') ||
+        text.contains(r'\') ||
+        text == '~' ||
+        text.startsWith('..') ||
+        identities.length > 1 ||
+        identities.any(isSensitivePath) ||
+        identities.any(isProtectedPath);
+    if (!isCandidate) return null;
+    if (isWriteTarget) {
+      for (final identity in identities) {
+        if (isProtectedPath(identity)) {
+          return (path: identity, kind: _PathBlockKind.protectedPath);
+        }
+      }
+    }
+    if (_pathRuleAnyIdentity(
+          const {'Read', 'Edit'},
+          'allow',
+          identities,
+          cwd,
+        ) !=
+        null) {
+      return null;
+    }
+    for (final identity in identities) {
+      if (isSensitivePath(identity)) {
+        return (path: identity, kind: _PathBlockKind.sensitive);
+      }
+    }
+    if (!_effectivelyInside(lexical)) {
+      if (!includeOutside) return null;
+      return (path: _effectivePath(lexical), kind: _PathBlockKind.outside);
     }
     return null;
   }
