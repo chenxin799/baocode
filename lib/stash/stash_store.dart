@@ -3,9 +3,21 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
 
+import '../platform/app_platform.dart';
 import 'stash_disk.dart';
 import 'stash_note.dart';
 import 'stash_settings.dart';
+
+/// A [StashDisk] that can serve a stash file's head alone: its front
+/// matter (all of it: titles, status, times, links) and the first
+/// [bodyBytes] of its text, so [StashStore] in its lazy mode (headless,
+/// where no stash panel is shown) need not read every text whole at
+/// startup only to let it sit in memory unread. A disk without it reads
+/// whole and the store keeps the head of what it read.
+abstract interface class StashHeadDisk {
+  /// [id]'s file's head; null when there is none.
+  Future<String?> readHead(int id, {int bodyBytes = 4096});
+}
 
 /// Files up to this size are copied into a stash's folder; a bigger one is
 /// only linked to, unless the user asks for it to be copied.
@@ -13,15 +25,36 @@ const stashCopyLimit = 200 * 1024 * 1024;
 
 /// The stashes, as their files are: read once, written as they change,
 /// read again when another app writes one (see docs/stash.md).
+///
+/// Headless ([AppPlatform.isHeadless], or [lazyBodies] given) a stash's
+/// text is not read whole at startup: only its head (front matter and
+/// the first [_headBodyChars] of its text, which carries its first line
+/// and a leading issue card) is decoded and kept, and its text is read
+/// on demand ([ensureBody], [searchAsync], and the store's own writes:
+/// [update], [save], [merge], [delete]). The synchronous readers
+/// ([searchText] and what reads `note.body` directly) then see a head,
+/// not the text: on the desktop, which shows the panel, texts are read
+/// whole as before and none of this applies.
 class StashStore extends ChangeNotifier {
-  StashStore(this.disk, {DateTime Function()? clock})
-    : _clock = clock ?? DateTime.now;
+  StashStore(this.disk, {DateTime Function()? clock, bool? lazyBodies})
+    : _clock = clock ?? DateTime.now,
+      _lazyOverride = lazyBodies;
 
   /// The app's, once main() has made it.
   static StashStore? current;
 
   final StashDisk disk;
   final DateTime Function() _clock;
+  final bool? _lazyOverride;
+
+  /// Whether texts are read whole at load (the desktop) or kept as heads
+  /// until read on demand (headless; see the class doc).
+  bool get _lazy => _lazyOverride ?? AppPlatform.isHeadless;
+
+  /// How much of a text its head keeps: its first lines (a title is the
+  /// first of them, an imported issue's card the first line), for the
+  /// list's call of a stash; the rest is read when it is opened.
+  static const _headBodyChars = 4096;
 
   final Map<int, StashNote> _notes = {};
 
@@ -161,6 +194,102 @@ class StashStore extends ChangeNotifier {
 
   Future<void> reload() => _read();
 
+  /// Whether [id]'s stash's text is held whole (always so when texts are
+  /// read whole at load; in lazy mode, until it is read on demand).
+  bool bodyLoaded(int id) {
+    final note = byId(id);
+    return note != null && _bodyLoaded.contains(note.id);
+  }
+
+  /// [id]'s stash with its text read whole (following a merged one's
+  /// number, as [byId]); null when there is none. In lazy mode this is
+  /// what opening a stash does before its text is read; a no-op read
+  /// when the text is already held.
+  Future<StashNote?> ensureBody(int id) async {
+    final note = byId(id);
+    if (note == null) return null;
+    final held = _bodyLoaded.contains(note.id);
+    await _loadBodyFor(note);
+    if (!held && _bodyLoaded.contains(note.id)) notifyListeners();
+    return _notes[note.id];
+  }
+
+  /// [ensureBody] for each of [ids] (the ones there are), told once.
+  Future<void> ensureBodies(Iterable<int> ids) async {
+    var held = true;
+    for (final id in ids) {
+      final note = byId(id);
+      if (note == null) continue;
+      held = held && _bodyLoaded.contains(note.id);
+      await _loadBodyFor(note);
+    }
+    if (!held) notifyListeners();
+  }
+
+  /// Reads [note]'s text whole into it (in lazy mode, when it is only
+  /// its head so far); whether it is held whole now. Other apps' changes
+  /// to it are picked up by [reload] as heads again.
+  Future<bool> _loadBodyFor(StashNote note) async {
+    if (!_lazy || _bodyLoaded.contains(note.id)) {
+      return _bodyLoaded.contains(note.id);
+    }
+    final running = _loadingBodies[note.id];
+    if (running != null) return running;
+    final reading = _readBodyFor(note);
+    _loadingBodies[note.id] = reading;
+    try {
+      return await reading;
+    } finally {
+      if (identical(_loadingBodies[note.id], reading)) {
+        _loadingBodies.remove(note.id);
+      }
+    }
+  }
+
+  Future<bool> _readBodyFor(StashNote note) async {
+    final text = await disk.read(note.id);
+    if (text == null) return false;
+    note.body = StashNote.decode(note.id, text).body;
+    // Gone or replaced while reading: another load owns it now.
+    if (!identical(_notes[note.id], note)) return false;
+    _bodyLoaded.add(note.id);
+    _bodyHash[note.id] = _hashOf(note.body);
+    return true;
+  }
+
+  /// [id]'s file's head (see [StashHeadDisk]); a disk that serves none is
+  /// read whole and its head kept.
+  Future<String?> _readHead(int id) async {
+    if (disk case final StashHeadDisk headDisk) {
+      return headDisk.readHead(id, bodyBytes: _headBodyChars);
+    }
+    final text = await disk.read(id);
+    return text == null ? null : _headOf(text);
+  }
+
+  /// [text]'s head: its front matter whole (as [StashNote.decode] reads
+  /// it) and the first [_headBodyChars] of its text.
+  static String _headOf(String text) {
+    final flat = text.replaceAll('\r\n', '\n');
+    if (!flat.startsWith('---\n')) {
+      return flat.length <= _headBodyChars
+          ? flat
+          : flat.substring(0, _headBodyChars);
+    }
+    final end = flat.indexOf('\n---', 4);
+    if (end < 0) {
+      return flat.length <= _headBodyChars
+          ? flat
+          : flat.substring(0, _headBodyChars);
+    }
+    final afterClose = flat.indexOf('\n', end + 4);
+    if (afterClose < 0) return flat;
+    final cut = afterClose + 1 + _headBodyChars;
+    return cut >= flat.length ? flat : flat.substring(0, cut);
+  }
+
+  static String _hashOf(String body) => StashNote.syncHash('', body);
+
   Future<void> _read() async {
     final listed = await disk.list();
     final meta = await disk.readMeta();
@@ -188,11 +317,30 @@ class StashStore extends ChangeNotifier {
         read[id] = known;
         continue;
       }
-      final text = await disk.read(id);
+      // In lazy mode only the head is read (its front matter and first
+      // lines); the text is read whole on demand (see [ensureBody]).
+      final text = _lazy ? await _readHead(id) : await disk.read(id);
       if (text == null) continue;
-      read[id] = StashNote.decode(id, text, modified: modified);
+      final decoded = StashNote.decode(id, text, modified: modified);
+      read[id] = decoded;
       _readAt[id] = modified;
+      _bodyHash[id] = _hashOf(decoded.body);
+      if (_lazy) {
+        _bodyLoaded.remove(id);
+      } else {
+        _bodyLoaded.add(id);
+      }
     }
+    // Stashes gone from the folder (deleted elsewhere) leave nothing
+    // remembered of them behind.
+    final gone = [for (final id in _notes.keys) if (!read.containsKey(id)) id];
+    for (final id in gone) {
+      _forgetPictureText(id, _notes[id]);
+    }
+    _readAt.removeWhere((id, _) => !read.containsKey(id));
+    _writtenAt.removeWhere((id, _) => !read.containsKey(id));
+    _bodyLoaded.removeWhere((id) => !read.containsKey(id));
+    _bodyHash.removeWhere((id, _) => !read.containsKey(id));
     final changed =
         !_loaded ||
         reordered ||
@@ -224,6 +372,54 @@ class StashStore extends ChangeNotifier {
   /// was last read.
   final Map<int, DateTime> _writtenAt = {};
   final Map<int, DateTime> _readAt = {};
+
+  /// Whose text is held whole, and a hash of the text as last read or
+  /// written here (a head, in lazy mode): a write of a note whose text
+  /// still hashes so did not touch its text, so the text is read whole
+  /// into it before it is written (see [_write]).
+  final Set<int> _bodyLoaded = {};
+  final Map<int, String> _bodyHash = {};
+
+  /// Texts being read whole right now, by number, so concurrent readers
+  /// share the one read.
+  final Map<int, Future<bool>> _loadingBodies = {};
+
+  /// The numbers [debugReadAtIds] is kept for (see [_readAt]).
+  @visibleForTesting
+  Set<int> get debugReadAtIds => Set.unmodifiable(_readAt.keys);
+
+  /// The numbers [_writtenAt] is kept for.
+  @visibleForTesting
+  Set<int> get debugWrittenAtIds => Set.unmodifiable(_writtenAt.keys);
+
+  /// Forgets [id]'s stash here: its note, when it was read and written,
+  /// whether its text is held whole and its hash, and the text read out
+  /// of its pictures ([pictureText], by their paths here and in its
+  /// folder). Its file is the caller's to delete.
+  void _forget(int id, [StashNote? note]) {
+    _forgetPictureText(id, note ?? _notes[id]);
+    _notes.remove(id);
+    _sorted = null;
+    _readAt.remove(id);
+    _writtenAt.remove(id);
+    _bodyLoaded.remove(id);
+    _bodyHash.remove(id);
+    _loadingBodies.remove(id);
+  }
+
+  /// Drops [pictureText] entries at [note]'s pictures and under its
+  /// folder (`<root>/<id>/`), whose stash is going.
+  void _forgetPictureText(int id, StashNote? note) {
+    if (note != null) {
+      for (final image in note.images) {
+        pictureText.remove(absolute(image));
+      }
+    }
+    final folder = p.join(root, '$id');
+    pictureText.removeWhere(
+      (path, _) => p.equals(path, folder) || p.isWithin(folder, path),
+    );
+  }
 
   /// How long after a write here its file's time may be.
   static const _slack = Duration(seconds: 2);
@@ -277,6 +473,8 @@ class StashStore extends ChangeNotifier {
   }
 
   /// Changes [id]'s stash with [change] and writes it; nothing for none.
+  /// [change] sees its text whole (read on demand in lazy mode), as it
+  /// did when texts were always held.
   Future<StashNote?> update(
     int id,
     void Function(StashNote note) change, {
@@ -284,23 +482,48 @@ class StashStore extends ChangeNotifier {
   }) async {
     final note = byId(id);
     if (note == null) return null;
+    // Only awaited when a head must be read whole first: otherwise
+    // [change] runs at once, as it did when texts were always held.
+    if (_lazy && !_bodyLoaded.contains(note.id)) {
+      await _loadBodyFor(note);
+    }
     change(note);
     await save(note, touch: touch);
     return note;
   }
 
   Future<void> _write(StashNote note) async {
+    // In lazy mode a note whose text was not touched since its head was
+    // read (its hash is the head's) gets its text whole first, so
+    // writing its other changes does not lose what the head left out.
+    // A text changed here is written as changed.
+    if (_lazy &&
+        !_bodyLoaded.contains(note.id) &&
+        _bodyHash[note.id] == _hashOf(note.body)) {
+      await _loadBodyFor(note);
+    }
     // The file's time, not the notes' clock.
     _writtenAt[note.id] = DateTime.now();
     await disk.write(note.id, note.encode());
+    _bodyLoaded.add(note.id);
+    _bodyHash[note.id] = _hashOf(note.body);
   }
 
   /// Deletes [id]'s stash, its pictures and files with it. Its number is
-  /// never given again; the issue it was, never a stash again.
+  /// never given again; the issue it was, never a stash again. What was
+  /// remembered of it here (when it was read and written, whether its
+  /// text was held, and its pictures' text) goes with it.
   Future<void> delete(int id) async {
-    final note = _notes.remove(id);
-    if (note == null) return;
-    _sorted = null;
+    final note = _notes[id];
+    if (note == null) {
+      _forget(id);
+      return;
+    }
+    // Its pictures and its issue are read off its text whole.
+    if (_lazy && !_bodyLoaded.contains(note.id)) {
+      await _loadBodyFor(note);
+    }
+    _forget(id, note);
     notifyListeners();
     await disk.delete(id);
     if (note.ownIssue case final url?) await ignoreIssue(url);
@@ -310,7 +533,12 @@ class StashStore extends ChangeNotifier {
   /// anything written: it goes, as if never made.
   Future<void> discardIfBlank(int id) async {
     final note = _notes[id];
-    if (note == null || !note.isBlank) return;
+    if (note == null) return;
+    // A head can look blank of a text that is not (its words past it).
+    if (_lazy && !_bodyLoaded.contains(note.id)) {
+      await _loadBodyFor(note);
+    }
+    if (!note.isBlank) return;
     await delete(id);
     // Its number is the next one's again, if none was given after it.
     await disk.locked(() async {
@@ -361,6 +589,12 @@ class StashStore extends ChangeNotifier {
     final merging = [for (final id in ids.toSet()) ?byId(id)]
       ..sort((a, b) => a.created.compareTo(b.created));
     if (merging.length < 2) return merging.firstOrNull;
+    // Their texts whole (read on demand in lazy mode).
+    for (final note in merging) {
+      if (_lazy && !_bodyLoaded.contains(note.id)) {
+        await _loadBodyFor(note);
+      }
+    }
     final kept = merging.reduce((a, b) => a.id < b.id ? a : b);
     final parts = <String>[];
     for (final note in merging) {
@@ -420,8 +654,7 @@ class StashStore extends ChangeNotifier {
     });
     for (final id in gone) {
       _redirects[id] = kept.id;
-      _notes.remove(id);
-      _sorted = null;
+      _forget(id);
       await disk.delete(id);
     }
     await save(kept);
@@ -459,19 +692,52 @@ class StashStore extends ChangeNotifier {
 
   /// The stashes whose words have all of [query]'s (in their title, text,
   /// source, or the text of their pictures), the best first: an empty
-  /// query, all of them.
-  List<StashNote> search(String query, {Iterable<StashNote>? among}) {
-    final words = query
-        .toLowerCase()
-        .split(RegExp(r'\s+'))
-        .where((word) => word.isNotEmpty)
-        .toList();
+  /// query, all of them. In lazy mode this reads each stash as held (its
+  /// head, until read whole): for the whole texts use [searchAsync].
+  List<StashNote> search(String query, {Iterable<StashNote>? among}) =>
+      _search(query, among: among);
+
+  /// [search], with texts read whole where only their heads are held
+  /// (lazy mode): the same results as [search] on a store that holds
+  /// them, without holding them afterwards.
+  Future<List<StashNote>> searchAsync(
+    String query, {
+    Iterable<StashNote>? among,
+  }) async {
+    if (!_lazy || _wordsOf(query).isEmpty) {
+      return _search(query, among: among);
+    }
+    final decoded = <int, StashNote>{};
+    for (final note in among ?? _notes.values) {
+      final stored = _notes[note.id];
+      if (stored == null || _bodyLoaded.contains(stored.id)) continue;
+      final text = await disk.read(stored.id);
+      if (text == null) continue;
+      decoded[stored.id] = StashNote.decode(stored.id, text);
+    }
+    if (decoded.isEmpty) return _search(query, among: among);
+    return _search(query, among: among, decoded: decoded);
+  }
+
+  static List<String> _wordsOf(String query) => query
+      .toLowerCase()
+      .split(RegExp(r'\s+'))
+      .where((word) => word.isNotEmpty)
+      .toList();
+
+  List<StashNote> _search(
+    String query, {
+    Iterable<StashNote>? among,
+    Map<int, StashNote>? decoded,
+  }) {
+    final words = _wordsOf(query);
     final notes = among?.toList() ?? this.notes;
     if (words.isEmpty) return notes;
     final scored = <(StashNote, int)>[];
     for (final note in notes) {
-      final title = note.displayTitle.toLowerCase();
-      final haystack = searchText(note).toLowerCase();
+      final whole = decoded?[note.id] ?? note;
+      final title = whole.displayTitle.toLowerCase();
+      final haystack = searchText(whole).toLowerCase();
       var score = 0;
       var all = true;
       for (final word in words) {
@@ -495,7 +761,9 @@ class StashStore extends ChangeNotifier {
     return [for (final (note, _) in scored) note];
   }
 
-  /// All a stash says, as search reads it.
+  /// All a stash says, as search reads it, of the text as held: in lazy
+  /// mode a head's, until its text is read whole ([ensureBody], or
+  /// [searchAsync] which reads whole without holding).
   String searchText(StashNote note) => [
     note.tag,
     note.title,

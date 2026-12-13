@@ -8,9 +8,10 @@ import 'package:path/path.dart' as p;
 
 import '../platform/app_paths.dart';
 import 'stash_disk.dart';
+import 'stash_store.dart' show StashHeadDisk;
 
 /// The stash folder on this machine: `~/BaoCode/Stash` by default.
-class FileStashDisk implements StashDisk {
+class FileStashDisk implements StashDisk, StashHeadDisk {
   FileStashDisk([String? root, @visibleForTesting this._watchFolder = _watchOf])
     : root = root ?? defaultRoot;
 
@@ -58,6 +59,37 @@ class FileStashDisk implements StashDisk {
       return null;
     }
   }
+
+  @override
+  Future<String?> readHead(int id, {int bodyBytes = 4096}) async {
+    final file = _file(id);
+    try {
+      if (!await file.exists()) return null;
+      final buffer = StringBuffer();
+      await for (final chunk in file.openRead().transform(utf8.decoder)) {
+        buffer.write(chunk);
+        if (_headDone(buffer.toString(), bodyBytes)) break;
+      }
+      return buffer.toString();
+    } on FileSystemException {
+      return null;
+    }
+  }
+
+  /// Whether [text] (read so far) holds a head (see [StashHeadDisk]):
+  /// its front matter whole and [bodyBytes] of its text; a file whose
+  /// front matter runs past [_headLimit] without closing is read to
+  /// there (its decode then treats it as text, as a head would).
+  static bool _headDone(String text, int bodyBytes) {
+    if (!text.startsWith('---\n')) return text.length >= bodyBytes;
+    final end = text.indexOf('\n---', 4);
+    if (end < 0) return text.length >= _headLimit;
+    final afterClose = text.indexOf('\n', end + 4);
+    final bodyStart = afterClose < 0 ? text.length : afterClose + 1;
+    return text.length >= bodyStart + bodyBytes;
+  }
+
+  static const _headLimit = 1 << 20;
 
   /// Each stash's write under way: the next waits for it, so the one asked
   /// for last is the one left (a typed save and an AI rewrite at once).
