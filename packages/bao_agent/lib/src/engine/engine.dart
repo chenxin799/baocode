@@ -27,6 +27,7 @@ import 'compaction.dart';
 import 'context.dart';
 import 'evidence_brief.dart';
 import 'goal_verifier.dart';
+import 'reply_fingerprint.dart';
 import 'session.dart';
 import 'session_store.dart';
 import 'tasks.dart';
@@ -1870,6 +1871,14 @@ class AgentEngine {
   static const _repeatedNotMetLimit = 5;
   static const _repeatedInconclusiveLimit = 5;
 
+  /// Cross-turn double fingerprints of the goal's replies: the same reply
+  /// repeated exactly [_repeatedReplyLimit] times in a row ends the goal
+  /// before another verifier call is spent. Reset whenever a goal ends.
+  static const _repeatedReplyLimit = ReplyFingerprintTracker.defaultLimit;
+  final _replyFingerprintTracker = ReplyFingerprintTracker(
+    limit: _repeatedReplyLimit,
+  );
+
   /// Set to `subagent` to have goals checked by the read-only `verifier`
   /// agent instead of the small-model errand.
   static const goalVerifierEnv = 'BAOCODE_GOAL_VERIFIER';
@@ -2042,11 +2051,30 @@ class AgentEngine {
     final condition = session.goal;
     if (condition == null) return const HookResult();
     session.goalChecks++;
+    // Before paying for a verifier call: has the agent said exactly the
+    // same reply as last check, and the check before? A reply that moved
+    // only in its numbers is a counter ticking, not a repeat, and never
+    // breaks here; the verifier below still judges every such check.
+    final repeat = _replyFingerprintTracker.observeMessages(
+      condition,
+      session.store.apiMessages(),
+    );
+    if (repeat?.breaks ?? false) {
+      final reason =
+          'repeated_reply: the agent repeated the same reply '
+          '${repeat!.streak} times in a row (fingerprint '
+          '${repeat.fingerprint.wire}); giving up without another '
+          'verifier call.';
+      _replyFingerprintTracker.reset();
+      _endGoal(met: false, failed: true, reason: reason);
+      return const HookResult();
+    }
     final verdict = await _verdictFor(condition, cancel);
     final reason = verdict.reason;
 
     if (verdict.kind == VerdictKind.met) {
       session.resetGoalCircuitBreaker();
+      _replyFingerprintTracker.reset();
       _endGoal(met: true, reason: reason);
       return const HookResult();
     }
@@ -2065,6 +2093,7 @@ class AgentEngine {
         final failedReason = session.notMetStreak >= _repeatedNotMetLimit
             ? 'no_progress: $reason'
             : reason;
+        _replyFingerprintTracker.reset();
         _endGoal(met: false, failed: true, reason: failedReason);
         return const HookResult();
       }
@@ -2084,6 +2113,7 @@ class AgentEngine {
     session.inconclusiveStreak++;
     if (session.inconclusiveStreak >= _repeatedInconclusiveLimit ||
         session.goalChecks >= _maxGoalChecks) {
+      _replyFingerprintTracker.reset();
       _endGoal(
         met: false,
         failed: true,
