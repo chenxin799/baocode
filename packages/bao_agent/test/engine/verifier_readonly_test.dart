@@ -107,9 +107,7 @@ void main() {
           {'command': 'touch goal-hacked.txt', 'description': 'Touch a file'},
           id: 'toolu_goal_write',
         ),
-        Reply.text(
-          '{"verdict": "inconclusive", "reason": "blocked by read-only"}',
-        ),
+        Reply.text('{"verdict": "met", "reason": "checked read-only"}'),
       ],
     );
     addTearDown(h.dispose);
