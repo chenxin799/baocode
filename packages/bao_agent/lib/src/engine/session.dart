@@ -27,6 +27,7 @@ import '../util/json.dart';
 import '../util/processes.dart';
 import 'agent_run.dart';
 import 'checkpoints.dart';
+import 'goal_contract.dart';
 import 'context.dart';
 import 'session_store.dart';
 import 'tasks.dart';
@@ -377,6 +378,57 @@ class AgentSession {
   DateTime? goalSetAt;
   int goalChecks = 0;
   int goalTokensAtStart = 0;
+
+  /// The goal's three-dimensional budget (see `goal_contract.dart`):
+  /// parsed from explicit numbers in the goal text when it is set, null
+  /// when it states none. Spend is counted from the goal's start.
+  GoalBudget? goalBudget;
+
+  /// Main-agent requests since the goal was set, and the counter's value
+  /// when it was set (requests made before a goal do not spend it).
+  int goalRequestsUsed = 0;
+  int goalRequestsAtStart = 0;
+
+  /// The model's latest `update_goal` proposal this turn, if any. A
+  /// completion proposal locks tools until the host verifier settles
+  /// the goal or sends the model back to work.
+  GoalProposal? pendingGoalProposal;
+
+  /// The budget dimension the loop found spent, waiting for the goal's
+  /// Stop hook to end the goal as budget-limited instead of verifying.
+  String? goalBudgetExhausted;
+
+  /// The clock goal timing is read from; injectable so budget tests
+  /// need no sleeping.
+  DateTime Function() goalClock = DateTime.now;
+
+  bool get goalToolsLocked => pendingGoalProposal?.locksTools ?? false;
+
+  /// Drops the pending proposal, unlocking tools: the verifier sent
+  /// the model back to work, or the turn is over.
+  void resetGoalProposal() {
+    pendingGoalProposal = null;
+  }
+
+  /// Tokens spent on the goal so far, all口径 together.
+  int get goalTokensUsed =>
+      totalTokensFromModelUsage(modelUsage) - goalTokensAtStart;
+
+  /// Seconds between the goal's start and [now].
+  int goalActiveSecondsAt(DateTime now) {
+    final at = goalSetAt;
+    if (at == null) return 0;
+    final seconds = now.difference(at).inSeconds;
+    return seconds < 0 ? 0 : seconds;
+  }
+
+  /// Where the goal's spend stands against its budget at [now].
+  GoalBudgetStatus goalBudgetStatusAt(DateTime now) => evaluateGoalBudget(
+    goalBudget,
+    tokensUsed: goalTokensUsed,
+    requestsUsed: goalRequestsUsed - goalRequestsAtStart,
+    activeSeconds: goalActiveSecondsAt(now),
+  );
 
   /// Goal-circuit-breaker state: how often the last result repeated, and
   /// the fingerprint of the last `not_met` gaps. Reset when a goal starts
