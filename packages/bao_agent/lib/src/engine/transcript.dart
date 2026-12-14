@@ -11,13 +11,13 @@ String transcriptText(
   int maxChars = 30000,
   bool withTools = true,
 }) {
-  final parts = <String>[];
-  for (final message in messages) {
+  List<String> partsOf(Map<String, Object?> message) {
+    final parts = <String>[];
     final role = message['role'] == 'assistant' ? 'Assistant' : 'User';
     final content = message['content'];
     if (content is String) {
       if (!_note(content)) parts.add('$role: ${content.trim()}');
-      continue;
+      return parts;
     }
     for (final raw in asList(content)) {
       final block = asMap(raw);
@@ -39,11 +39,32 @@ String transcriptText(
           );
       }
     }
+    return parts;
   }
-  final text = parts.join('\n\n');
-  return text.length > maxChars
-      ? '…${text.substring(text.length - maxChars)}'
-      : text;
+
+  // Built from the end: only as many messages as fill maxChars are read.
+  final chunks = <String>[];
+  var length = 0;
+  var i = messages.length - 1;
+  for (; i >= 0 && length < maxChars; i--) {
+    final parts = partsOf(messages[i]);
+    if (parts.isEmpty) continue;
+    final chunk = parts.join('\n\n');
+    if (chunks.isNotEmpty) length += 2;
+    length += chunk.length;
+    chunks.add(chunk);
+  }
+  final text = chunks.reversed.join('\n\n');
+  var truncated = length > maxChars;
+  if (!truncated && length == maxChars && i >= 0) {
+    for (; i >= 0; i--) {
+      if (partsOf(messages[i]).isNotEmpty) {
+        truncated = true;
+        break;
+      }
+    }
+  }
+  return truncated ? '…${text.substring(text.length - maxChars)}' : text;
 }
 
 bool _note(String text) =>

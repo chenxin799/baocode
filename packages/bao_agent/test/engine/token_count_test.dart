@@ -1,6 +1,7 @@
 import 'package:bao_agent/src/engine/compaction.dart';
 import 'package:bao_agent/src/engine/token_budget.dart';
 import 'package:bao_agent/src/engine/transcript.dart';
+import 'package:bao_agent/src/util/cancel.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import '../support/harness.dart';
@@ -126,6 +127,77 @@ void main() {
       expect(h.lastResult['result'], 'Compacted.');
       // No count endpoint (FakeModel default): the local estimate was used.
       expect(h.model.counted, isNotEmpty);
+    });
+  });
+
+  group('auto compaction counting', () {
+    late Harness h;
+    tearDown(() => h.dispose());
+
+    Future<void> greeting(Compaction compaction, double fraction) async {
+      h.model.script.add(
+        Reply(
+          [
+            {'type': 'text', 'text': 'hello'},
+          ],
+          usage: {
+            'input_tokens': (compaction.threshold * fraction).floor(),
+            'output_tokens': 1,
+          },
+        ),
+      );
+      await h.turn('hello');
+      h.model.counted.clear();
+    }
+
+    test('does not ask the API when the local estimate is below 80%',
+        () async {
+      h = await Harness.start(flagSettings: {'autoCompactWindow': 20000});
+      final compaction = Compaction(h.engine.session);
+      await greeting(compaction, 0.5);
+      h.model.countTokensResult = compaction.threshold + 100;
+      await compaction.autoCompactIfNeeded(
+        h.engine.session.store,
+        CancelToken(),
+      );
+      expect(h.model.counted, isEmpty);
+      expect(h.of('system', 'compact_boundary'), isEmpty);
+    });
+
+    test('asks the API above 80%, and reuses the count for the same message',
+        () async {
+      h = await Harness.start(flagSettings: {'autoCompactWindow': 20000});
+      final compaction = Compaction(h.engine.session);
+      await greeting(compaction, 0.9);
+      // The API says the context is still under the threshold.
+      h.model.countTokensResult = compaction.threshold - 1;
+      await compaction.autoCompactIfNeeded(
+        h.engine.session.store,
+        CancelToken(),
+      );
+      expect(h.model.counted, hasLength(1));
+      expect(h.of('system', 'compact_boundary'), isEmpty);
+
+      // Same last message id: the remote count is reused.
+      await compaction.autoCompactIfNeeded(
+        h.engine.session.store,
+        CancelToken(),
+      );
+      expect(h.model.counted, hasLength(1));
+
+      // A new message invalidates the cached count.
+      h.engine.session.store.append({
+        'type': 'user',
+        'message': {
+          'role': 'user',
+          'content': 'one more thing',
+        },
+      });
+      await compaction.autoCompactIfNeeded(
+        h.engine.session.store,
+        CancelToken(),
+      );
+      expect(h.model.counted, hasLength(2));
     });
   });
 }

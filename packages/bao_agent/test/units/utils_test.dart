@@ -693,6 +693,45 @@ void main() {
     );
   });
 
+  test('transcriptText accumulates from the end and keeps the same tail', () {
+    final messages = [
+      for (var i = 0; i < 200; i++)
+        {
+          'role': i.isEven ? 'user' : 'assistant',
+          'content': 'message $i ${'x' * 40}',
+        },
+    ];
+    final full = transcriptText(messages, maxChars: 1 << 30);
+    final tail = transcriptText(messages, maxChars: 300);
+    expect(tail, '…${full.substring(full.length - 300)}');
+    expect(tail, contains('message 199'));
+    expect(tail, isNot(contains('message 0 ')));
+
+    // A single message with several blocks keeps their order in the tail.
+    final blocks = [
+      for (var i = 0; i < 100; i++)
+        {'type': 'text', 'text': 'block $i ${'y' * 20}'},
+    ];
+    final one = [
+      {
+        'role': 'assistant',
+        'content': blocks,
+      },
+    ];
+    final oneFull = transcriptText(one, maxChars: 1 << 30);
+    final oneTail = transcriptText(one, maxChars: 150);
+    expect(oneTail, '…${oneFull.substring(oneFull.length - 150)}');
+    expect(oneTail, contains('block 99'));
+
+    // Exactly maxChars long with no earlier content: no ellipsis.
+    expect(
+      transcriptText([
+        {'role': 'user', 'content': 'x' * 50},
+      ], maxChars: 56),
+      'User: ${'x' * 50}',
+    );
+  });
+
   test('subagent reports are framed as evidence, not conclusions', () {
     final core = coreInstructions(productName: 'BaoCode');
     final tool = const AgentTool().description;
