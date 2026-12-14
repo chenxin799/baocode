@@ -697,8 +697,15 @@ void main() {
       final results = h.toolResults;
       expect(
         '${results[0]['content']}',
-        allOf(contains('lines truncated'), startsWith('1\n'), endsWith('500')),
+        allOf(contains('lines truncated'), startsWith('1\n')),
       );
+      // The whole output is kept in a file the result points at: head and
+      // tail previewed above, the middle readable there.
+      final outputFile =
+          (results[0]['tool_use_result'] as Map)['outputFile'] as String;
+      expect('${results[0]['content']}', contains(outputFile));
+      final spilled = File(outputFile).readAsStringSync();
+      expect(spilled.split('\n'), [for (var i = 1; i <= 500; i++) '$i']);
       final [none, missing] = results.sublist(1, 3);
       expect('${none['content']}', contains('No task found'));
       expect(missing['is_error'], isTrue);

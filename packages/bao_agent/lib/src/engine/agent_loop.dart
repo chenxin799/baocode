@@ -1257,6 +1257,19 @@ class AgentLoop {
 
   // --- Tool calls -------------------------------------------------------------------
 
+  /// How many calls that may run together run at once, in shards: a
+  /// model answering with dozens of reads would otherwise start them all
+  /// at once. `BAOCODE_MAX_CONCURRENT_TOOLS` in the environment, when it
+  /// is a positive number; anything else is the default.
+  static const defaultMaxConcurrentTools = 8;
+
+  int get _maxConcurrentTools {
+    final fromEnv = asInt(session.environment['BAOCODE_MAX_CONCURRENT_TOOLS']);
+    return fromEnv != null && fromEnv > 0
+        ? fromEnv
+        : defaultMaxConcurrentTools;
+  }
+
   /// Runs [calls]: those that may run together at once, the others in
   /// turn. Returns whether a hook stopped the turn.
   Future<bool> _runCalls(List<_Call> calls, CancelToken cancel) async {
@@ -1287,11 +1300,21 @@ class AgentLoop {
           stopped = true;
         }
       } else {
-        final results = await Future.wait([
-          for (final call in group)
-            _runCall(call, cancel, batchKey: batchKey),
-        ]);
-        if (results.any((r) => r)) stopped = true;
+        // In shards of at most the concurrent limit, so a group of any
+        // size never runs all at once. A shard that stops the turn or is
+        // cancelled starts no further shard: what was not started is
+        // answered as interrupted (or not at all, when stopped).
+        final limit = _maxConcurrentTools;
+        for (var at = 0; at < group.length; at += limit) {
+          if (cancel.isCancelled) break;
+          final shard = group.skip(at).take(limit);
+          final results = await Future.wait([
+            for (final call in shard)
+              _runCall(call, cancel, batchKey: batchKey),
+          ]);
+          if (results.any((r) => r)) stopped = true;
+          if (stopped || cancel.isCancelled) break;
+        }
       }
       if (stopped) break;
     }
