@@ -63,11 +63,25 @@ class Compaction {
     return reported + estimateTokens(since);
   }
 
+  /// The last precise count, by the store it was for and the id of its last
+  /// message: the same conversation is not counted again on every step.
+  static final Expando<({String id, int? tokens})> _preciseCounts = Expando(
+    'compaction.preciseCounts',
+  );
+
   /// How full the context is, counted precisely when the API can do it and
   /// falling back to [usedTokens] when it cannot.
   Future<int> preciseUsedTokens(SessionStore store) async {
+    final id = store.leaf;
+    if (id != null) {
+      final cached = _preciseCounts[store];
+      if (cached != null && cached.id == id) {
+        return cached.tokens ?? usedTokens(store);
+      }
+    }
     final messages = store.apiMessages();
     final remote = await _remoteCount(messages);
+    if (id != null) _preciseCounts[store] = (id: id, tokens: remote);
     return remote ?? usedTokens(store);
   }
 
@@ -107,7 +121,11 @@ class Compaction {
     CancelToken cancel,
   ) async {
     if (!autoEnabled) return;
-    if (await preciseUsedTokens(store) < threshold) return;
+    final limit = threshold;
+    // The local estimate is cheap but can undercount (CJK), so the API is
+    // asked to count only when the estimate is near the threshold (>80%).
+    if (usedTokens(store) * 5 <= limit * 4) return;
+    if (await preciseUsedTokens(store) < limit) return;
     await compact(store, trigger: 'auto', cancel: cancel);
   }
 
