@@ -19,7 +19,8 @@ Then the summary itself, in <summary> tags, under these headings:
 - The user's words: each thing the user wrote (not tool results), as nearly as it was written.
 - Still to do: only requests that are still unresolved. Move what is done, superseded or withdrawn into the completed work or a note of how the task changed; do not leave it here.
 - Where it stopped: exactly what was being done last, with files and code.
-- Next: the one step that comes next, if it follows from what the user asked last; quote the last messages to show where things stood. Leave it out if there is none.$extra
+- Next: the one step that comes next, if it follows from what the user asked last; quote the last messages to show where things stood. Leave it out if there is none.
+- Retrieval clues: for details too specific or long for the body above, list one topic per line with 2-4 distinctive keywords (preferring the user's or code's literal words, file names, symbols, numbers) and the message UUIDs/indices where they appeared; put message IDs only in this section.$extra
 
 Write only the <analysis> and the <summary>, and call no tools.''';
 }
@@ -44,6 +45,12 @@ String compactedSummary(String summary, {String? transcriptPath}) {
           'anything the summary leaves out (exact code, error output, what '
           'you wrote).',
     ],
+    '',
+    'For anything too specific or long for the summary, use its '
+        'Retrieval clues — the distinctive keywords and message UUIDs or '
+        'indices there — with `conversation_search` to look the original '
+        'detail up${transcriptPath != null ? ', or read the transcript '
+            'at $transcriptPath' : ''}.',
     '',
     'Go on with the work where it stopped, without asking the user anything '
         'first. Do not mention this summary or retell it, and do not '
