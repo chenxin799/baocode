@@ -2196,7 +2196,11 @@ class AgentEngine {
       // The verifier sent the model back to work: release the turn's
       // completion-proposal tool lock so it can fix the gaps.
       session.resetGoalProposal();
-      return HookResult(blocked: true, reason: reason);
+      final feedback = verdict.gaps.isEmpty
+          ? reason
+          : '$reason\nGaps:\n'
+                '${verdict.gaps.map((gap) => '- $gap').join('\n')}';
+      return HookResult(blocked: true, reason: feedback);
     }
 
     // inconclusive — a timeout, a parse failure, an exception: never a pass.
