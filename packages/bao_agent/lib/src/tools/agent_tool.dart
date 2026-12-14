@@ -26,6 +26,97 @@ import 'tool.dart';
 /// again, and a queued one from when it queued.
 typedef SubagentSnapshot = ({int active, int running, int queued, int limit});
 
+/// Whether [agent] is the built-in verifier role, which only reads.
+bool _isVerifier(AgentDefinition agent) =>
+    agent.name.toLowerCase() == 'verifier';
+
+/// A tool that only permits calls whose own `isReadOnly(input)` is true.
+/// Read-only roles get this around Bash so the guard sits at execution
+/// time instead of relying on a tool-name blacklist.
+class _ReadOnlyTool extends Tool {
+  const _ReadOnlyTool(this.inner);
+
+  final Tool inner;
+
+  bool _allowed(Map<String, Object?> input) {
+    try {
+      return inner.isReadOnly(input);
+    } on Object {
+      return false;
+    }
+  }
+
+  String _denied() =>
+      'This agent is read-only: ${inner.name} may run only commands that '
+      'change nothing.';
+
+  @override
+  String get name => inner.name;
+
+  @override
+  List<String> get aliases => inner.aliases;
+
+  @override
+  String get description => inner.description;
+
+  @override
+  Map<String, Object?> get inputSchema => inner.inputSchema;
+
+  @override
+  bool isReadOnly(Map<String, Object?> input) => inner.isReadOnly(input);
+
+  @override
+  bool isConcurrencySafe(Map<String, Object?> input) =>
+      inner.isReadOnly(input);
+
+  @override
+  bool isEnabled(AgentSession session) => inner.isEnabled(session);
+
+  @override
+  String promptFor(AgentSession session) => inner.promptFor(session);
+
+  @override
+  Map<String, Object?> toApi(AgentSession session) => inner.toApi(session);
+
+  @override
+  String? describe(Map<String, Object?> input) => inner.describe(input);
+
+  @override
+  String? ruleContent(Map<String, Object?> input) => inner.ruleContent(input);
+
+  @override
+  Map<String, Object?> observableInput(
+    Map<String, Object?> input,
+    AgentSession session,
+  ) => inner.observableInput(input, session);
+
+  @override
+  Future<String?> validate(
+    Map<String, Object?> input,
+    ToolContext context,
+  ) => inner.validate(input, context);
+
+  @override
+  Future<PermissionDecision> checkPermissions(
+    Map<String, Object?> input,
+    ToolContext context,
+  ) async {
+    if (!_allowed(input)) {
+      return PermissionDeny(_denied(), reasonType: 'mode');
+    }
+    return inner.checkPermissions(input, context);
+  }
+
+  @override
+  Future<ToolOutput> call(
+    Map<String, Object?> input,
+    ToolContext context,
+  ) async {
+    if (!_allowed(input)) return ToolOutput.error(_denied());
+    return inner.call(input, context);
+  }
+}
+
 /// Starts a subagent on a task of its own: it works with its own context
 /// and tools, in the background unless asked not to, and answers with its
 /// report.
@@ -209,10 +300,15 @@ When the task fits a kind of agent; when there is work to run side by side; or w
     ToolContext context,
   ) async {
     final type = asText(input['subagent_type']);
-    if (type != null && _definition(context.session, type) == null) {
+    final agent = type == null ? null : _definition(context.session, type);
+    if (type != null && agent == null) {
       final names = [for (final a in context.session.agentDefinitions) a.name];
       return "There is no agent of the kind '$type'. The kinds there are: "
           "${names.join(', ')}";
+    }
+    if (agent != null) {
+      final invalid = _verifierOverrideError(agent);
+      if (invalid != null) return invalid;
     }
     if (input.containsKey('done_when')) {
       try {
@@ -237,6 +333,36 @@ When the task fits a kind of agent; when there is work to run side by side; or w
 
   static AgentDefinition _general(AgentSession session) =>
       _definition(session, 'general-purpose') ?? builtInAgents.first;
+
+  /// Whether [agent] is the verifier role.
+  static bool isVerifier(AgentDefinition agent) => _isVerifier(agent);
+
+  /// An agent of the verifier's name that is not the built-in definition
+  /// is refused: the read-only gate cannot be replaced by a user, project
+  /// or plugin definition.
+  static String? _verifierOverrideError(AgentDefinition agent) {
+    if (!_isVerifier(agent) || agent.source == 'built-in') return null;
+    return "The 'verifier' role is built-in and read-only; the "
+        "'${agent.source}' definition in .claude/agents cannot replace it. "
+        'Rename that agent or remove the override.';
+  }
+
+  /// The tools [agent] may use when it is read-only: capability-based, not
+  /// a name blacklist, with Bash guarded per call so only commands whose
+  /// `isReadOnly(input)` is true may run.
+  static ToolSet readOnlyTools(AgentSession session, AgentDefinition agent) {
+    final out = <Tool>[];
+    for (final tool in session.toolbox.forAgent(agent).tools) {
+      // The verifier does not start agents of its own.
+      if (tool.name == 'Agent') continue;
+      if (tool.name == 'Bash') {
+        out.add(_ReadOnlyTool(tool));
+      } else if (tool.isReadOnly(const <String, Object?>{})) {
+        out.add(tool);
+      }
+    }
+    return ToolSet(out);
+  }
 
   /// Whether every agent runs on the model set for agents
   /// (`CLAUDE_CODE_SUBAGENT_MODEL_FORCE`): the call is not offered `model`.
@@ -357,6 +483,10 @@ When the task fits a kind of agent; when there is work to run side by side; or w
     final agent = type == null
         ? _general(session)
         : _definition(session, type) ?? _general(session);
+    final verifierOverride = _verifierOverrideError(agent);
+    if (verifierOverride != null) {
+      return ToolOutput.error(verifierOverride);
+    }
     final description = asText(input['description']) ?? agent.name;
     final isolation = asText(input['isolation']) ?? agent.isolation;
     // One started by a subagent works in the foreground: its report goes
@@ -796,7 +926,10 @@ class SubagentJob {
       agentId: agentId,
       parentToolUseId: toolUseId,
       agentType: agent.name,
-      modeOverride: agent.permissionMode,
+      modeOverride: _isVerifier(agent)
+          ? 'dontAsk'
+          : agent.permissionMode,
+      readOnly: _isVerifier(agent),
       readFiles: parentReads.copy(),
       cwd: worktree?.path,
       effort: effort,
@@ -852,7 +985,9 @@ class SubagentJob {
         'parent_tool_use_id': toolUseId,
         'uuid': entry['uuid'],
       });
-      final tools = session.toolbox.forAgent(agent);
+      final tools = _isVerifier(agent)
+          ? AgentTool.readOnlyTools(session, agent)
+          : session.toolbox.forAgent(agent);
       final loop = AgentLoop(
         session: session,
         run: run,

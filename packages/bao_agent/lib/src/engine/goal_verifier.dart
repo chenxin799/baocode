@@ -281,9 +281,15 @@ class SubagentGoalVerifier implements GoalVerifierPort {
     );
   }
 
-  /// Whether [agent] cannot write: its denied tools cover [requiredDenied],
-  /// and it names no writing tool among its own.
+  /// Whether [agent] is the built-in read-only verifier: it comes from the
+  /// built-in definition, cannot write, its denied tools cover
+  /// [requiredDenied], and it names no writing tool among its own. The
+  /// read-only role cannot be replaced by a user or project definition;
+  /// its tools are further guarded at execution time so every Bash call it
+  /// makes must have `isReadOnly(input)` true.
   static bool isReadOnly(AgentDefinition agent) {
+    if (agent.name.toLowerCase() != 'verifier') return false;
+    if (agent.source != 'built-in') return false;
     if (!requiredDenied.every(agent.disallowedTools.contains)) return false;
     final tools = agent.tools;
     return tools == null ||

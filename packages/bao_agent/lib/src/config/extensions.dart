@@ -633,6 +633,9 @@ List<AgentDefinition> loadAgents({
       final name = plugin == null ? base : '${plugin.name}:$base';
       final description = front.string('description');
       if (description == null) continue;
+      // The built-in verifier is the read-only gate: a user, project or
+      // plugin definition may not replace it.
+      if (name.toLowerCase() == 'verifier') continue;
       final tools = front.list('tools');
       found[name] = AgentDefinition(
         name: name,

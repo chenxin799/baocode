@@ -1948,12 +1948,16 @@ class AgentEngine {
     required CancelToken cancel,
     required int maxTurns,
   }) async {
+    if (!SubagentGoalVerifier.isReadOnly(agent)) {
+      throw StateError('The verifier agent is not read-only.');
+    }
     final model = AgentTool.modelFor(session, agent, null);
     final run = AgentRun(
       session: session,
       agentId: 'goal-${randomHex(4)}',
       agentType: agent.name,
-      modeOverride: agent.permissionMode ?? 'dontAsk',
+      modeOverride: 'dontAsk',
+      readOnly: true,
     )..quiet = true;
     final store = SessionStore(sessionId: session.sessionId, cwd: session.cwd);
     store.append({
@@ -1962,7 +1966,7 @@ class AgentEngine {
       'isSidechain': true,
       'parentUuid': null,
     });
-    final tools = session.toolbox.forAgent(agent);
+    final tools = AgentTool.readOnlyTools(session, agent);
     final result = await AgentLoop(
       session: session,
       run: run,
