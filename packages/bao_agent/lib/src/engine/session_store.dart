@@ -217,6 +217,30 @@ class SessionStore {
 List<Map<String, Object?>> toApiMessages(
   List<Map<String, Object?>> chain, {
   bool systemNotes = false,
+}) => _toApiMessages(chain, systemNotes: systemNotes);
+
+/// [toApiMessages] with, beside each message, the id of the model that
+/// made it (null for a user's, a made-up result's or a note's). The
+/// outbound projection needs it to tell a thinking block from the model
+/// that signed it from one another's; it never reaches the API.
+({List<Map<String, Object?>> messages, List<String?> sourceModels})
+toApiMessagesWithSources(
+  List<Map<String, Object?>> chain, {
+  bool systemNotes = false,
+}) {
+  final sources = <String?>[];
+  final messages = _toApiMessages(
+    chain,
+    systemNotes: systemNotes,
+    sources: sources,
+  );
+  return (messages: messages, sourceModels: sources);
+}
+
+List<Map<String, Object?>> _toApiMessages(
+  List<Map<String, Object?>> chain, {
+  bool systemNotes = false,
+  List<String?>? sources,
 }) {
   var start = 0;
   for (var i = chain.length - 1; i >= 0; i--) {
@@ -243,6 +267,7 @@ List<Map<String, Object?>> toApiMessages(
           'role': 'system',
           'content': [block],
         });
+        sources?.add(null);
       }
       continue;
     }
@@ -252,13 +277,23 @@ List<Map<String, Object?>> toApiMessages(
     final blocks = _blocks(message['content']);
     if (blocks.isEmpty) continue;
     final role = type as String;
+    final madeBy = type == 'assistant'
+        ? asString(message['model'])
+        : null;
     if (messages.isNotEmpty && messages.last['role'] == role) {
       final last = messages.last;
       // Another answer's blocks after an answer: one message all the same,
       // as the API holds no two assistant turns in a row.
       (last['content'] as List<Map<String, Object?>>).addAll(blocks);
+      if (sources != null &&
+          sources.length == messages.length &&
+          sources.last == null &&
+          madeBy != null) {
+        sources[sources.length - 1] = madeBy;
+      }
     } else {
       messages.add({'role': role, 'content': blocks});
+      sources?.add(madeBy);
     }
   }
   // Each call answered, its result first in the message after it.
@@ -274,6 +309,7 @@ List<Map<String, Object?>> toApiMessages(
         'role': 'user',
         'content': <Map<String, Object?>>[],
       });
+      sources?.insert(i + 1, null);
     }
     final next = messages[i + 1]['content'] as List<Map<String, Object?>>;
     final results = <Map<String, Object?>>[];
@@ -323,10 +359,20 @@ List<Map<String, Object?>> toApiMessages(
           !calls.contains(block['tool_use_id']),
     );
   }
-  messages.removeWhere((m) => (m['content'] as List).isEmpty);
+  if (sources != null) {
+    for (var i = messages.length - 1; i >= 0; i--) {
+      if ((messages[i]['content'] as List).isEmpty) {
+        messages.removeAt(i);
+        sources.removeAt(i);
+      }
+    }
+  } else {
+    messages.removeWhere((m) => (m['content'] as List).isEmpty);
+  }
   // The conversation starts with the user.
   while (messages.isNotEmpty && messages.first['role'] != 'user') {
     messages.removeAt(0);
+    if (sources != null && sources.isNotEmpty) sources.removeAt(0);
   }
   return messages;
 }

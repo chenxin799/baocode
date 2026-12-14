@@ -1,6 +1,7 @@
 import '../config/extensions.dart';
 import '../tools/agent_tool.dart';
 import '../tools/bash_tool.dart';
+import '../tools/goal_tool.dart';
 import '../tools/edit_tools.dart';
 import '../tools/mcp_tools.dart';
 import '../tools/read_tool.dart';
@@ -46,6 +47,7 @@ class Toolbox {
     const SendMessageTool(),
     const SkillTool(),
     const TaskStopTool(),
+    const UpdateGoalTool(),
     _webFetch,
     const WebSearchTool(),
     WriteTool(),
@@ -91,6 +93,7 @@ class Toolbox {
     'EnterPlanMode',
     'ExitPlanMode',
     'ScheduleWakeup',
+    'update_goal',
   };
 
   /// [agent]'s tools: those it names (all but the main agent's own when

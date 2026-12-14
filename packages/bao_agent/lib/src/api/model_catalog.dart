@@ -15,11 +15,18 @@ class ModelInfo {
     this.outputPrice = 0,
     this.cacheReadFactor = 0.1,
     this.known = true,
+    this.thinkingPrefixBinding = false,
+    this.maxImagesPerRequest,
   });
 
-  /// An unknown model's: nothing asked of it that it may refuse.
-  factory ModelInfo.unknown(String id) =>
-      ModelInfo(id: id, name: id, known: false);
+  /// An unknown model's: nothing asked of it that it may refuse. A Claude
+  /// id not in the table still carries the native signed-thinking binding.
+  factory ModelInfo.unknown(String id) => ModelInfo(
+    id: id,
+    name: id,
+    known: false,
+    thinkingPrefixBinding: id.toLowerCase().contains('claude'),
+  );
 
   final String id;
   final String name;
@@ -54,7 +61,29 @@ class ModelInfo {
   /// Whether this table knows it, rather than guessed.
   final bool known;
 
+  /// Whether its native `thinking` blocks carry a signature bound to the
+  /// model that made them: the request prefix (those blocks included) is
+  /// byte-stable only for the same model or a compatible sibling of the
+  /// same family, and mutating it on the request side would forfeit the
+  /// prompt cache. True for the known Claude models (and any other
+  /// `claude`-named id); false for unknown third-party models.
+  final bool thinkingPrefixBinding;
+
+  /// The most images one request may carry, when this model says so;
+  /// null lets the caller use its own default (20).
+  final int? maxImagesPerRequest;
+
   bool get supportsEffort => effortLevels.isNotEmpty;
+
+  /// Whether native thinking blocks made by [source] may go to this model
+  /// unchanged: the same model, or a sibling of the same family when both
+  /// carry the signature binding. Anything else must be made portable
+  /// before sending, or the API refuses the signature.
+  bool thinkingCompatibleWith(ModelInfo source) {
+    if (id == source.id) return true;
+    if (!thinkingPrefixBinding || !source.thinkingPrefixBinding) return false;
+    return family.isNotEmpty && family == source.family;
+  }
 
   /// The cost of [usage] (an API usage object), in dollars.
   double cost(Map<String, Object?> usage) {
@@ -109,6 +138,7 @@ class ModelCatalog {
       maxOutput: 128000,
       defaultMaxTokens: 64000,
       thinking: ThinkingStyle.adaptive,
+      thinkingPrefixBinding: true,
       effortLevels: _all5,
       defaultEffort: 'high',
       canDisableThinking: false,
@@ -124,6 +154,7 @@ class ModelCatalog {
       maxOutput: 128000,
       defaultMaxTokens: 64000,
       thinking: ThinkingStyle.adaptive,
+      thinkingPrefixBinding: true,
       effortLevels: _all5,
       defaultEffort: 'high',
       canDisableThinking: false,
@@ -139,6 +170,7 @@ class ModelCatalog {
       maxOutput: 128000,
       defaultMaxTokens: 128000,
       thinking: ThinkingStyle.adaptive,
+      thinkingPrefixBinding: true,
       effortLevels: _all5,
       defaultEffort: 'medium',
       canDisableThinking: false,
@@ -154,6 +186,7 @@ class ModelCatalog {
       maxOutput: 128000,
       defaultMaxTokens: 128000,
       thinking: ThinkingStyle.adaptive,
+      thinkingPrefixBinding: true,
       effortLevels: _all5,
       defaultEffort: 'medium',
       canDisableThinking: false,
@@ -169,6 +202,7 @@ class ModelCatalog {
       maxOutput: 128000,
       defaultMaxTokens: 128000,
       thinking: ThinkingStyle.adaptive,
+      thinkingPrefixBinding: true,
       effortLevels: _all5,
       defaultEffort: 'medium',
       inputPrice: 0.1,
@@ -182,6 +216,7 @@ class ModelCatalog {
       maxOutput: 128000,
       defaultMaxTokens: 64000,
       thinking: ThinkingStyle.adaptive,
+      thinkingPrefixBinding: true,
       effortLevels: _all5,
       defaultEffort: 'high',
       canDisableThinking: false,
@@ -196,6 +231,7 @@ class ModelCatalog {
       maxOutput: 128000,
       defaultMaxTokens: 64000,
       thinking: ThinkingStyle.adaptive,
+      thinkingPrefixBinding: true,
       effortLevels: _all5,
       defaultEffort: 'high',
       inputPrice: 5,
@@ -209,6 +245,7 @@ class ModelCatalog {
       maxOutput: 128000,
       defaultMaxTokens: 64000,
       thinking: ThinkingStyle.adaptive,
+      thinkingPrefixBinding: true,
       effortLevels: _all5,
       defaultEffort: 'high',
       inputPrice: 3,
@@ -222,6 +259,7 @@ class ModelCatalog {
       maxOutput: 128000,
       defaultMaxTokens: 64000,
       thinking: ThinkingStyle.adaptive,
+      thinkingPrefixBinding: true,
       effortLevels: _all5,
       defaultEffort: 'high',
       inputPrice: 5,
@@ -235,6 +273,7 @@ class ModelCatalog {
       maxOutput: 128000,
       defaultMaxTokens: 64000,
       thinking: ThinkingStyle.adaptive,
+      thinkingPrefixBinding: true,
       effortLevels: _all5,
       defaultEffort: 'xhigh',
       inputPrice: 5,
@@ -248,6 +287,7 @@ class ModelCatalog {
       maxOutput: 128000,
       defaultMaxTokens: 64000,
       thinking: ThinkingStyle.adaptive,
+      thinkingPrefixBinding: true,
       effortLevels: ['low', 'medium', 'high', 'max'],
       defaultEffort: 'high',
       inputPrice: 5,
@@ -260,6 +300,7 @@ class ModelCatalog {
       contextWindow: 200000,
       maxOutput: 64000,
       thinking: ThinkingStyle.adaptive,
+      thinkingPrefixBinding: true,
       effortLevels: ['low', 'medium', 'high', 'max'],
       defaultEffort: 'high',
       inputPrice: 3,
@@ -272,6 +313,7 @@ class ModelCatalog {
       contextWindow: 200000,
       maxOutput: 64000,
       thinking: ThinkingStyle.budget,
+      thinkingPrefixBinding: true,
       effortLevels: ['low', 'medium', 'high'],
       defaultEffort: 'high',
       inputPrice: 5,
@@ -284,6 +326,7 @@ class ModelCatalog {
       contextWindow: 200000,
       maxOutput: 64000,
       thinking: ThinkingStyle.budget,
+      thinkingPrefixBinding: true,
       inputPrice: 3,
       outputPrice: 15,
     ),
@@ -294,6 +337,7 @@ class ModelCatalog {
       contextWindow: 200000,
       maxOutput: 64000,
       thinking: ThinkingStyle.budget,
+      thinkingPrefixBinding: true,
       inputPrice: 1,
       outputPrice: 5,
     ),
@@ -362,6 +406,11 @@ class ModelCatalog {
     }
     return ModelInfo.unknown(id);
   }
+
+  /// Whether native thinking blocks made by model [fromId] may go to
+  /// model [toId] unchanged (see [ModelInfo.thinkingCompatibleWith]).
+  bool thinkingCompatible(String fromId, String toId) =>
+      info(toId).thinkingCompatibleWith(info(fromId));
 
   /// The models listed to the user (the `initialize` answer's `models`).
   List<Map<String, Object?>> listed() {

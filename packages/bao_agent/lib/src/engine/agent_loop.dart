@@ -15,7 +15,9 @@ import '../util/ids.dart';
 import '../util/json.dart';
 import 'agent_run.dart';
 import 'compaction.dart';
+import 'goal_contract.dart';
 import 'context.dart';
+import 'outbound_projection.dart';
 import 'reply_loop_guard.dart';
 import 'runaway_reminder.dart';
 import 'session.dart';
@@ -240,15 +242,39 @@ class AgentLoop {
   /// stops a turn: it only decides whether to add one temporary reminder.
   final RunawayReminder _runaway = RunawayReminder();
 
+  /// Goal-turn state: whether the tool-less budget wrap-up already ran,
+  /// and how many empty-final retries the accepted completion proposal
+  /// has spent (at most one).
+  bool _goalWrappedUp = false;
+  int _goalFinalEmptyRetries = 0;
+
   /// Runs the agent until it ends its turn.
   Future<LoopResult> runTurn(CancelToken cancel) async {
     var stopHookActive = false;
     var compactedForLength = false;
     var wrappedUp = false;
     _endsTurn = false;
+    _goalWrappedUp = false;
+    _goalFinalEmptyRetries = 0;
     _runaway.reset();
+    // A proposal lock belongs to its turn: a new main turn starts
+    // unlocked (an accepted proposal whose final reply stayed empty
+    // after its one retry ends its turn through the Stop hooks).
+    if (isMain) {
+      session.resetGoalProposal();
+      session.goalBudgetExhausted = null;
+    }
     while (true) {
       if (cancel.isCancelled) return _interrupted(during: false);
+      // A spent goal budget dimension stops normal work at once: one
+      // tool-less wrap-up request, then the Stop hook ends the goal as
+      // budget-limited (see _goalBudgetWrapUp).
+      final exhaustedDimension = _goalWrappedUp ? null : _goalExhausted();
+      if (exhaustedDimension != null) {
+        _goalWrappedUp = true;
+        session.goalBudgetExhausted = exhaustedDimension.wire;
+        return _goalBudgetWrapUp(cancel, exhaustedDimension);
+      }
       if (maxTurns != null && _requests >= maxTurns!) {
         // Stopped by the limit in the middle of the work: one last request,
         // without tools, so the user is told where it stands.
@@ -321,6 +347,23 @@ class AgentLoop {
             _Call('${block['id']}', '${block['name']}', asMap(block['input'])),
       ];
       if (calls.isEmpty) {
+        // An accepted completion proposal locked the tools for its
+        // final reply: an empty one earns exactly one retry prompt,
+        // then the turn ends through the Stop hooks all the same (the
+        // host verifier settles the goal, never this loop).
+        if (isMain &&
+            session.goalToolsLocked &&
+            _goalFinalEmptyRetries == 0 &&
+            !answer.blocks.any(
+              (block) =>
+                  block['type'] == 'text' &&
+                  '${block['text'] ?? ''}'.trim().isNotEmpty,
+            )) {
+          _goalFinalEmptyRetries++;
+          stopHookActive = true;
+          _appendUser(goalFinalReplyRetryPrompt, meta: true);
+          continue;
+        }
         if (answer.stopReason == 'max_tokens') {
           session.emitSystem('informational', {
             'level': 'warning',
@@ -396,6 +439,48 @@ class AgentLoop {
     return _result('max_turns');
   }
 
+  /// The goal budget dimension spent right now, for the main agent with
+  /// a goal and a budget: checked before each request at the top of
+  /// [runTurn] (as the turn limit is), so spent work stops instead of
+  /// running on. The request that spent the last of a dimension still
+  /// gets its tool calls run; the next step is the wrap-up.
+  BudgetDimension? _goalExhausted() {
+    if (!isMain || session.goal == null) return null;
+    final budget = session.goalBudget;
+    if (budget == null || !budget.hasAny) return null;
+    return session
+        .goalBudgetStatusAt(session.goalClock())
+        .exhaustedDimension;
+  }
+
+  /// The one tool-less request after a goal budget dimension is spent
+  /// (it counts as a request too): a summary of what is done, what is
+  /// not, and the exhausted dimension — never a claim the goal is met.
+  /// The Stop hooks then end the goal as budget-limited.
+  Future<LoopResult> _goalBudgetWrapUp(
+    CancelToken cancel,
+    BudgetDimension dimension,
+  ) async {
+    _appendUser(goalBudgetWrapUpNote(dimension), meta: true);
+    final built = buildRequest();
+    final request = built.copyWith(
+      body: {...built.body, 'tools': const <Object?>[]},
+    );
+    try {
+      await _stream(request, cancel);
+    } on Cancelled {
+      return _interrupted(during: false);
+    } on ApiError {
+      // Ends as budget-limited without the summary.
+    } on MissingCredentials {
+      // Likewise.
+    }
+    if (cancel.isCancelled) return _interrupted(during: false);
+    final stop = await _stopHooks(false, cancel);
+    if (stop == null) return _interrupted(during: false);
+    return _result('end_turn');
+  }
+
   /// Whether the conversation holds system messages (the context, what is
   /// left of the budget): Anthropic's own API, which takes them.
   bool get _systemMessages {
@@ -428,8 +513,29 @@ class AgentLoop {
   RequestPrefix projectPrefix({List<Map<String, Object?>>? messages}) {
     final info = session.catalog.info(model);
     final inline = _systemMessages;
-    final conversation =
-        messages ?? toApiMessages(store.chain, systemNotes: inline);
+    final List<Map<String, Object?>> built;
+    List<String?>? sources;
+    if (messages == null) {
+      final tracked = toApiMessagesWithSources(
+        store.chain,
+        systemNotes: inline,
+      );
+      built = tracked.messages;
+      sources = tracked.sourceModels;
+    } else {
+      built = messages;
+    }
+    // A request copy, shaped for this model; the stored chain is never
+    // touched, and an already-shaped copy passes through unchanged (see
+    // projectOutboundMessages). A caller-supplied [messages] carries no
+    // per-message makers, so its thinking is judged by the target alone.
+    final conversation = projectOutboundMessages(
+      built,
+      target: info,
+      catalog: session.catalog,
+      messageSourceModelIds: sources,
+      environment: session.environment,
+    );
     final cache = !_truthy(session.environment['DISABLE_PROMPT_CACHING']);
     final maxTokens = _maxTokens(info);
     final settings = _thinking(info, maxTokens);
@@ -952,6 +1058,10 @@ class AgentLoop {
   void _countUsage(MessageAccumulator accumulator, DateTime started) {
     if (!accumulator.started) return;
     _requests++;
+    // The goal's request budget counts every main-agent request (the
+    // tool-less wrap-up included); the goal's start is snapshotted when
+    // it is set, so earlier requests never spend it.
+    if (isMain) session.goalRequestsUsed++;
     _apiTime += DateTime.now().difference(started);
     final usage = accumulator.usage;
     for (final key in _usage.keys) {
@@ -1356,7 +1466,18 @@ class AgentLoop {
     ToolOutput output;
     var stop = false;
     try {
-      if (tool == null) {
+      if (isMain && session.goalToolsLocked) {
+        // The completion proposal was accepted: this turn's remaining
+        // work is the final reply, so every later call — update_goal
+        // included — is refused without running.
+        output = ToolOutput.error(
+          'GOAL_COMPLETION_PROPOSED: tool calls are locked for the '
+          'rest of this turn because your completion proposal was '
+          'accepted. Do not call any more tools; write your final '
+          'reply now as plain text, listing every deliverable file '
+          'path, and do not claim host-side verification has passed.',
+        );
+      } else if (tool == null) {
         output = ToolOutput.error(
           '<tool_use_error>There is no tool named ${call.name}.</tool_use_error>',
         );
