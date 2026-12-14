@@ -107,7 +107,8 @@ When the task fits a kind of agent; when there is work to run side by side; or w
             '{text, check:{kind, file, all?/any?}}, where kind is '
             'file_exists | contains | not_contains | heading. Plain strings '
             'need no check. The report carries a machine precheck of each '
-            'check; it never blocks or judges success.',
+            'check; a failed machine check returns an error asking for those '
+            'items to be fixed, while unchecked items are left to the caller.',
         'items': {
           'oneOf': [
             {'type': 'string'},
@@ -518,16 +519,29 @@ class SubagentOutcome {
   ToolOutput output(SubagentJob job) {
     final text = result.lastText;
     // A machine precheck of the dispatch's done_when, appended to the report.
-    // It never blocks or decides success: unchecked criteria are left to the
-    // caller's judgement. Calls without done_when keep their old report.
-    final checks = runDoneChecks(job.doneWhen, job.checkCwd);
-    final precheck = precheckSection(checks);
+    // A failed machine check is returned as an error asking for repair;
+    // unchecked criteria are left to the caller's judgement. Calls without
+    // done_when keep their old report. The check results computed when the
+    // work ended are reused, not run again.
+    final stored = job._doneChecks;
+    final ({List<DoneCheckResult> checks, String? precheck}) resolved =
+        stored == null
+            ? job._preparePrecheckSync()
+            : (checks: stored, precheck: job._precheck);
+    final checks = resolved.checks;
+    final precheck = resolved.precheck;
+    final failed = _failedMachineChecks(checks);
+    final directive = _doneFailureDirective(failed);
     final checkResults = precheck == null
         ? null
         : [for (final check in checks) check.toJson()];
     final precheckFields = <String, Object>{
       'done_when_precheck': ?precheck,
       'done_when_results': ?checkResults,
+      if (precheck != null) ...{
+        'done_when_failed': failed.isNotEmpty,
+        'failed_criteria': [for (final check in failed) check.criterion],
+      },
       'user_words': ?job.userWords,
     };
     final structured = {
@@ -547,11 +561,13 @@ class SubagentOutcome {
       ...precheckFields,
     };
     if (!result.ok && result.reason != 'max_turns') {
+      final message =
+          result.error ??
+          (result.reason == 'interrupted'
+              ? '[Request interrupted by user for tool use]'
+              : 'The agent stopped before it finished (${result.reason}).');
       return ToolOutput.error(
-        result.error ??
-            (result.reason == 'interrupted'
-                ? '[Request interrupted by user for tool use]'
-                : 'The agent stopped before it finished (${result.reason}).'),
+        directive == null ? message : '$message\n\n$directive',
         result: structured,
       );
     }
@@ -562,10 +578,27 @@ class SubagentOutcome {
           ?worktreeNote,
           handBack(text.isEmpty ? '(The agent gave no report.)' : text),
           ?precheck,
+          ?directive,
         ].join('\n\n'),
       },
-    ], result: structured);
+    ], isError: failed.isNotEmpty, result: structured);
   }
+}
+
+/// The machine-checked criteria that failed: unchecked ones are not failures.
+List<DoneCheckResult> _failedMachineChecks(List<DoneCheckResult> checks) => [
+  for (final check in checks)
+    if (!check.unchecked && !check.passed) check,
+];
+
+/// What the caller is told when a machine precheck fails: what to fix.
+String? _doneFailureDirective(List<DoneCheckResult> failed) {
+  if (failed.isEmpty) return null;
+  final lines = [
+    for (final check in failed)
+      '- ${check.criterion}${check.detail.isEmpty ? '' : '：${check.detail}'}',
+  ];
+  return '机器预检未通过，请修复以下项：\n${lines.join('\n')}';
 }
 
 /// One subagent's work: its conversation, kept beside the session's, and
@@ -612,6 +645,15 @@ class SubagentJob {
   Worktree? worktree;
   AgentRun? run;
   SessionStore? _store;
+
+  /// The machine check results computed when its work ended, and the
+  /// precheck section made from them, kept for [SubagentOutcome.output].
+  List<DoneCheckResult>? _doneChecks;
+  String? _precheck;
+
+  /// The folder machine checks run against: its worktree when kept, else
+  /// the folder of the dispatch.
+  String get checkBase => worktree?.path ?? checkCwd;
 
   /// Whether it is at work now.
   bool running = false;
@@ -670,6 +712,73 @@ class SubagentJob {
     '${p.basenameWithoutExtension(sidechain)}.meta.json',
   );
 
+  /// The files the agent edited, as its own store's edit tool calls name
+  /// them.
+  static List<String> editedPaths(SessionStore store) {
+    final paths = <String>{};
+    for (final entry in store.chain) {
+      if (entry['type'] != 'assistant') continue;
+      for (final block in asList(asMap(entry['message'])['content'])) {
+        final call = asMap(block);
+        if (call['type'] != 'tool_use') continue;
+        final name = call['name'];
+        if (name != 'Write' && name != 'Edit' && name != 'NotebookEdit') {
+          continue;
+        }
+        final path = asText(asMap(call['input'])['file_path']);
+        if (path != null) paths.add(path);
+      }
+    }
+    return paths.toList();
+  }
+
+  List<String> _deliveredPaths(SessionStore store, String cwd) {
+    final edited = editedPaths(store);
+    if (edited.isEmpty) return const [];
+    return {
+      for (final path in edited)
+        p.normalize(p.isAbsolute(path) ? path : p.join(cwd, path)),
+    }.toList();
+  }
+
+  ({List<DoneCheckResult> checks, String? precheck}) _precheckData({
+    required List<DoneCheckResult> checks,
+    required List<String> delivered,
+    required String cwd,
+  }) {
+    final scope = delivered.isEmpty
+        ? null
+        : DeliveryScope.ofDeliveredFiles(delivered, cwd);
+    return (checks: checks, precheck: precheckSection(checks, scope: scope));
+  }
+
+  Future<({List<DoneCheckResult> checks, String? precheck})> _preparePrecheck(
+    SessionStore store,
+  ) async {
+    final cwd = checkBase;
+    final delivered = _deliveredPaths(store, cwd);
+    final checks = await runDoneChecksAsync(
+      doneWhen,
+      cwd,
+      delivered: delivered.isEmpty ? null : delivered,
+    );
+    return _precheckData(checks: checks, delivered: delivered, cwd: cwd);
+  }
+
+  ({List<DoneCheckResult> checks, String? precheck}) _preparePrecheckSync() {
+    final cwd = checkBase;
+    final store = _store;
+    final delivered = store == null
+        ? const <String>[]
+        : _deliveredPaths(store, cwd);
+    final checks = runDoneChecks(
+      doneWhen,
+      cwd,
+      delivered: delivered.isEmpty ? null : delivered,
+    );
+    return _precheckData(checks: checks, delivered: delivered, cwd: cwd);
+  }
+
   /// Runs it on [text] (its task, or a message sent it once done) to the
   /// end, [task] kept up to date.
   Future<SubagentOutcome> start(BackgroundTask task, String text) async {
@@ -700,16 +809,34 @@ class SubagentJob {
     };
     LoopResult result;
     try {
-      if (first && session.hooks.has(HookEvent.subagentStart)) {
-        final hook = await session.hooks.run(
-          HookEvent.subagentStart,
-          {'agent_id': agentId, 'agent_type': agent.name},
-          query: agent.name,
-          cancel: task.cancel,
-        );
-        if (hook.additionalContext.isNotEmpty) {
-          text =
-              '$text\n\n<system-reminder>\n${hook.additionalContext.join('\n')}\n</system-reminder>';
+      // The first task message carries the criteria and the user's own
+      // words, as the host does when it hands a session its task.
+      if (first) {
+        final reminders = <String>[
+          if (userWords case final words?)
+            "<system-reminder>The user's words, quoted verbatim: "
+                '$words</system-reminder>',
+          if (doneWhen.isNotEmpty)
+            '<system-reminder>Acceptance criteria (a machine precheck of '
+                'the checkable ones is appended to your report; it never '
+                'judges success):\n'
+                '${doneWhen.map((c) => '- ${c.text}').join('\n')}'
+                '</system-reminder>',
+        ];
+        if (reminders.isNotEmpty) {
+          text = '$text\n\n${reminders.join('\n\n')}';
+        }
+        if (session.hooks.has(HookEvent.subagentStart)) {
+          final hook = await session.hooks.run(
+            HookEvent.subagentStart,
+            {'agent_id': agentId, 'agent_type': agent.name},
+            query: agent.name,
+            cancel: task.cancel,
+          );
+          if (hook.additionalContext.isNotEmpty) {
+            text =
+                '$text\n\n<system-reminder>\n${hook.additionalContext.join('\n')}\n</system-reminder>';
+          }
         }
       }
       final entry = store.append({
@@ -767,12 +894,17 @@ class SubagentJob {
     final note = await _settleWorktree();
     final report = result.lastText;
     // Machine precheck appended to the report, for foreground and background
-    // alike. It never blocks or decides success.
-    final precheck = precheckSection(runDoneChecks(doneWhen, checkCwd));
+    // alike; failed machine checks add the repair instruction.
+    final prepared = await _preparePrecheck(store);
+    _doneChecks = prepared.checks;
+    _precheck = prepared.precheck;
+    final failed = _failedMachineChecks(prepared.checks);
+    final directive = _doneFailureDirective(failed);
     final body = [
       ?note,
       report.isEmpty ? (result.error ?? '') : report,
-      ?precheck,
+      ?prepared.precheck,
+      ?directive,
     ].join('\n\n');
     try {
       File(task.outputFile).writeAsStringSync(body);

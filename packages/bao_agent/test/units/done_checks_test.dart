@@ -317,4 +317,27 @@ void main() {
     expect(parsed.check, isNull);
     expect(parsed.text, contains('plain'));
   });
+
+  test('async checks read bounded chunks and decode as Read does', () async {
+    write('crlf.txt', 'alpha\r\nbeta');
+    final pass = only(await runDoneChecksAsync(
+      criteria({
+        'kind': 'contains',
+        'file': 'crlf.txt',
+        'all': ['alpha\nbeta'],
+      }),
+      temp.path,
+    ));
+    expect(pass.passed, isTrue);
+    expect(pass.unchecked, isFalse);
+
+    write('big.txt', 'x' * (maxDoneCheckBytes + 1));
+    final big = only(await runDoneChecksAsync(
+      criteria({'kind': 'contains', 'file': 'big.txt', 'all': ['x']}),
+      temp.path,
+    ));
+    expect(big.passed, isFalse);
+    expect(big.unchecked, isTrue);
+    expect(big.detail, contains('32.0 MB'));
+  });
 }

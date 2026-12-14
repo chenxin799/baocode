@@ -1,7 +1,10 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:path/path.dart' as p;
+
+import '../tools/file_state.dart';
 
 /// Typed completion criteria: a criterion a machine can decide from a file's
 /// text alone, checked when a dispatched agent reports back.
@@ -315,21 +318,78 @@ String _uncheckedDetail(String file, String? path, Object? problem) {
   return '读取交付文件 $path 失败（${(problem as _Unreadable).error}），无法机器检查';
 }
 
+/// The most a check reads at once: files are read in chunks up to the
+/// overall [maxDoneCheckBytes] cap, so a big file does not land in memory
+/// whole and a file that grew while reading is still bounded.
+const int _readChunkBytes = 64 * 1024;
+
+String _resolvePath(String path, String cwd) =>
+    p.isAbsolute(path) ? path : p.normalize(p.join(cwd, path));
+
 /// Read one file relative to [cwd]: its text, null when it is gone, or why
 /// it could not be read. Relative paths resolve against [cwd].
-Object? _readFile(String path, String cwd) {
-  final name = p.isAbsolute(path) ? path : p.normalize(p.join(cwd, path));
+Object? _readFileSync(String path, String cwd) {
+  final name = _resolvePath(path, cwd);
   final entity = FileSystemEntity.typeSync(name);
   if (entity == FileSystemEntityType.notFound) return null;
   if (entity != FileSystemEntityType.file) {
     return const _Unreadable('not a regular file');
   }
-  final stat = File(name).statSync();
-  if (stat.size > maxDoneCheckBytes) return _Large(stat.size);
+  RandomAccessFile? raf;
   try {
-    return File(name).readAsStringSync();
+    final stat = File(name).statSync();
+    if (stat.size > maxDoneCheckBytes) return _Large(stat.size);
+    final file = File(name).openSync();
+    raf = file;
+    final builder = BytesBuilder(copy: false);
+    while (true) {
+      final chunk = file.readSync(_readChunkBytes);
+      if (chunk.isEmpty) break;
+      if (builder.length + chunk.length > maxDoneCheckBytes) {
+        return _Large(maxDoneCheckBytes + 1);
+      }
+      builder.add(chunk);
+    }
+    // Decode as the Read tool does: detect the encoding and normalize CRLF.
+    return decodeText(builder.takeBytes()).text;
   } on FileSystemException catch (error) {
     return _Unreadable(error.toString());
+  } finally {
+    raf?.closeSync();
+  }
+}
+
+/// Read one file relative to [cwd], asynchronously: its text, null when it
+/// is gone, or why it could not be read.
+Future<Object?> _readFile(String path, String cwd) async {
+  final name = _resolvePath(path, cwd);
+  final entity = await FileSystemEntity.type(name);
+  if (entity == FileSystemEntityType.notFound) return null;
+  if (entity != FileSystemEntityType.file) {
+    return const _Unreadable('not a regular file');
+  }
+  RandomAccessFile? raf;
+  try {
+    final stat = await File(name).stat();
+    if (stat.size > maxDoneCheckBytes) return _Large(stat.size);
+    final file = await File(name).open();
+    raf = file;
+    final builder = BytesBuilder(copy: false);
+    while (true) {
+      final chunk = await file.read(_readChunkBytes);
+      if (chunk.isEmpty) break;
+      if (builder.length + chunk.length > maxDoneCheckBytes) {
+        return _Large(maxDoneCheckBytes + 1);
+      }
+      builder.add(chunk);
+    }
+    // Decode as the Read tool does: detect the encoding and normalize CRLF.
+    return decodeText(builder.takeBytes()).text;
+  } on FileSystemException catch (error) {
+    return _Unreadable(error.toString());
+  } finally {
+    final file = raf;
+    if (file != null) await file.close();
   }
 }
 
@@ -360,6 +420,34 @@ String _outcome(DoneCheck check, String content) {
   }
 }
 
+/// The result of [check] on the file at [path], read into [resolved]: its
+/// text, null when gone, or why it could not be read.
+DoneCheckResult _checkOutcome(
+  String criterionText,
+  DoneCheck check,
+  String? path,
+  Object? resolved,
+) {
+  // A file too large to read still exists: that is all file_exists asks.
+  if (check is FileExistsCheck && resolved != null) {
+    return DoneCheckResult(criterion: criterionText, passed: true);
+  }
+  if (resolved is! String) {
+    return DoneCheckResult(
+      criterion: criterionText,
+      passed: false,
+      unchecked: true,
+      detail: _uncheckedDetail(check.file, path, resolved),
+    );
+  }
+  final detail = _outcome(check, resolved);
+  return DoneCheckResult(
+    criterion: criterionText,
+    passed: detail.isEmpty,
+    detail: detail,
+  );
+}
+
 /// Run every typed criterion in [criteria] against the files named by their
 /// checks, resolving relative paths against [cwd]. Plain criteria are skipped.
 /// Unreadable or unmatched files come back `unchecked`, never failed.
@@ -374,27 +462,27 @@ List<DoneCheckResult> runDoneChecks(
     if (check == null) continue;
     final candidates = delivered ?? [check.file];
     final path = matchDeliverable(check.file, candidates);
-    final resolved = path == null ? null : _readFile(path, cwd);
-    // A file too large to read still exists: that is all file_exists asks.
-    if (check is FileExistsCheck && resolved != null) {
-      results.add(DoneCheckResult(criterion: criterion.text, passed: true));
-      continue;
-    }
-    if (resolved is! String) {
-      results.add(DoneCheckResult(
-        criterion: criterion.text,
-        passed: false,
-        unchecked: true,
-        detail: _uncheckedDetail(check.file, path, resolved),
-      ));
-      continue;
-    }
-    final detail = _outcome(check, resolved);
-    results.add(DoneCheckResult(
-      criterion: criterion.text,
-      passed: detail.isEmpty,
-      detail: detail,
-    ));
+    final resolved = path == null ? null : _readFileSync(path, cwd);
+    results.add(_checkOutcome(criterion.text, check, path, resolved));
+  }
+  return results;
+}
+
+/// [runDoneChecks] with asynchronous, bounded chunk reads, for callers who
+/// cannot block on a file read.
+Future<List<DoneCheckResult>> runDoneChecksAsync(
+  List<DoneCriterion> criteria,
+  String cwd, {
+  List<String>? delivered,
+}) async {
+  final results = <DoneCheckResult>[];
+  for (final criterion in criteria) {
+    final check = criterion.check;
+    if (check == null) continue;
+    final candidates = delivered ?? [check.file];
+    final path = matchDeliverable(check.file, candidates);
+    final resolved = path == null ? null : await _readFile(path, cwd);
+    results.add(_checkOutcome(criterion.text, check, path, resolved));
   }
   return results;
 }

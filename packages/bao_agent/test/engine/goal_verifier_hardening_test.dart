@@ -209,4 +209,22 @@ void main() {
     h.engine.setGoal('third goal');
     expect(h.engine.session.inconclusiveStreak, 0);
   });
+
+  test('A11: not_met feedback carries the reason and each gap', () async {
+    final verifier = _ScriptedVerifier([
+      const VerifierVerdict(
+        VerdictKind.notMet,
+        reason: 'tests still fail',
+        gaps: ['x fails', 'y fails'],
+      ),
+    ]);
+    final h = await _boot(await Harness.start(goalVerifier: verifier));
+    addTearDown(h.dispose);
+
+    final result = await _check(h.engine);
+    expect(result.blocked, isTrue);
+    expect(result.reason, contains('tests still fail'));
+    expect(result.reason, contains('- x fails'));
+    expect(result.reason, contains('- y fails'));
+  });
 }
