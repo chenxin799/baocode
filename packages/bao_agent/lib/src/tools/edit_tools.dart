@@ -128,7 +128,7 @@ class WriteTool extends Tool with _Editing {
     final hunks = diffLines(before.text, content);
     return ToolOutput(
       'Wrote $path. The changed part, as Read numbers it:\n'
-      '${_changedSnippet(content, hunks)}',
+      '${snippetAround(content, hunks)}',
       result: {
         'type': 'update',
         'filePath': path,
@@ -139,21 +139,6 @@ class WriteTool extends Tool with _Editing {
       },
     );
   }
-}
-
-/// The lines about the first change of [hunks] in [content], numbered.
-String _changedSnippet(String content, List<Hunk> hunks) {
-  final lines = content.split('\n');
-  if (hunks.isEmpty) {
-    return numberLines(lines.take(10).toList(), 1);
-  }
-  final first = hunks.first;
-  final last = hunks.last;
-  final from = (first.newStart - 1).clamp(0, lines.length);
-  final to = (last.newStart - 1 + last.newLines).clamp(from, lines.length);
-  // A long one shown in part.
-  final end = to - from > 60 ? from + 60 : to;
-  return numberLines(lines.sublist(from, end), from + 1);
 }
 
 /// One replacement of an edit.
@@ -187,19 +172,10 @@ class _Replacement {
     }
   }
   if (count == 0) {
-    return (
-      null,
-      'old_string is not in the file. Read it again to see its text as it is now.\n'
-          'old_string: ${edit.oldString}',
-    );
+    return (null, _notFoundMessage(content, edit.oldString));
   }
   if (count > 1 && !edit.replaceAll) {
-    return (
-      null,
-      'old_string is in the file $count times. To change one of them, take '
-          'in more of the lines around it until it is found once; to change '
-          'them all, set replace_all.\nold_string: ${edit.oldString}',
-    );
+    return (null, _multipleMessage(content, old, count));
   }
   if (edit.replaceAll) {
     return (content.replaceAll(old, replacement), null);
@@ -222,6 +198,136 @@ int _count(String content, String needle) {
     at = content.indexOf(needle, at + needle.length);
   }
   return count;
+}
+
+/// [oldString] is not in [content]: say where the closest text is, as
+/// line-numbered snippets the model can act on.
+String _notFoundMessage(String content, String oldString) {
+  final out = StringBuffer(
+    'old_string is not in the file. Read it again to see its text as it is now.\n',
+  );
+  final hint = _closestHint(content, oldString);
+  if (hint != null) out.write('$hint\n');
+  out.write('old_string: $oldString');
+  return out.toString();
+}
+
+/// Where [oldString] that is not found in [content] seems to be: a
+/// partial or similar line with its numbered snippet, or null.
+String? _closestHint(String content, String oldString) {
+  final fileLines = content.split('\n');
+  final oldLines = oldString.split('\n');
+  final normFile = fileLines.map(_normLine).toList();
+  final normOld = oldLines.map(_normLine).toList();
+  // Whole old_string matches once whitespace and quote style are ignored.
+  var start = 0;
+  var end = normOld.length;
+  while (start < end && normOld[start].isEmpty) {
+    start++;
+  }
+  while (end > start && normOld[end - 1].isEmpty) {
+    end--;
+  }
+  final block = normOld.sublist(start, end);
+  if (block.isNotEmpty) {
+    for (var i = 0; i + block.length <= normFile.length; i++) {
+      var matches = true;
+      for (var j = 0; j < block.length; j++) {
+        if (normFile[i + j] != block[j]) {
+          matches = false;
+          break;
+        }
+      }
+      if (matches) {
+        final line = i + 1;
+        return 'Lines $line-${line + block.length - 1} match except for '
+            'whitespace or quote differences (as Read numbers them):\n'
+            '${_snippetAt(fileLines, line, block.length)}';
+      }
+    }
+  }
+  // First line of old_string whose text is part of a file line, either way.
+  for (final oldLine in normOld) {
+    if (oldLine.length < 3) continue;
+    for (var i = 0; i < normFile.length; i++) {
+      final fileLine = normFile[i];
+      if (fileLine.length < 3) continue;
+      if (fileLine.contains(oldLine) || oldLine.contains(fileLine)) {
+        final line = i + 1;
+        return 'The closest text is at line $line, as Read numbers it:\n'
+            '${_snippetAt(fileLines, line, 1)}';
+      }
+    }
+  }
+  // Most similar line, to catch a typo or a small change.
+  var bestLine = -1;
+  var bestScore = 0.0;
+  final candidates = [
+    for (final l in normOld)
+      if (l.length >= 3) l,
+  ];
+  for (var i = 0; i < normFile.length; i++) {
+    final fileLine = normFile[i];
+    if (fileLine.length < 3) continue;
+    for (final oldLine in candidates) {
+      final score = _lineSimilarity(oldLine, fileLine);
+      if (score > bestScore) {
+        bestScore = score;
+        bestLine = i + 1;
+      }
+    }
+  }
+  if (bestLine > 0 && bestScore >= 0.6) {
+    return 'The closest line is line $bestLine, as Read numbers it:\n'
+        '${_snippetAt(fileLines, bestLine, 1)}';
+  }
+  return null;
+}
+
+String _normLine(String line) =>
+    _straight(line).trim().replaceAll(RegExp(r'[ \t]+'), ' ');
+
+double _lineSimilarity(String a, String b) {
+  if (a == b) return 1;
+  if (a.length < 2 || b.length < 2) return 0;
+  final aBigrams = <String, int>{};
+  for (var i = 0; i < a.length - 1; i++) {
+    final g = a.substring(i, i + 2);
+    aBigrams[g] = (aBigrams[g] ?? 0) + 1;
+  }
+  var shared = 0;
+  for (var i = 0; i < b.length - 1; i++) {
+    final g = b.substring(i, i + 2);
+    final n = aBigrams[g] ?? 0;
+    if (n > 0) {
+      shared++;
+      aBigrams[g] = n - 1;
+    }
+  }
+  return 2 * shared / ((a.length - 1) + (b.length - 1));
+}
+
+String _snippetAt(List<String> lines, int line, int span, {int context = 3}) {
+  final from = (line - 1 - context).clamp(0, lines.length);
+  final to = (line - 1 + span + context).clamp(from, lines.length);
+  return numberLines(lines.sublist(from, to), from + 1);
+}
+
+/// [oldString] is in [content] [count] times: list the first few places.
+String _multipleMessage(String content, String oldString, int count) {
+  const shown = 5;
+  final lines = <int>[];
+  var at = content.indexOf(oldString);
+  while (at >= 0 && lines.length < shown) {
+    lines.add('\n'.allMatches(content.substring(0, at)).length + 1);
+    at = content.indexOf(oldString, at + oldString.length);
+  }
+  final where = lines.join(', ');
+  final more = count > shown ? ' (showing the first $shown)' : '';
+  return 'old_string is in the file $count times, at line${lines.length == 1 ? '' : 's'} '
+      '$where$more. To change one of them, take in more of the lines around '
+      'it until it is found once; to change them all, set replace_all.\n'
+      'old_string: $oldString';
 }
 
 String _straight(String text) =>
@@ -356,7 +462,7 @@ class EditTool extends Tool with _Editing {
     final hunks = diffLines(original, updated);
     return ToolOutput(
       'Changed $path. The part around the change, as Read numbers it:\n'
-      '${replaceAll ? _changedSnippet(updated, hunks) : snippetAround(updated, replacement)}',
+      '${snippetAround(updated, hunks)}',
       result: {
         'filePath': path,
         'oldString': old,
