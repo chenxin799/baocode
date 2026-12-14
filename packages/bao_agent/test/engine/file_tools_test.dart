@@ -74,8 +74,10 @@ void main() {
     });
 
     test('images, binaries, folders, files not there, too big', () async {
+      // An 8x8 PNG: below 8px the outbound projection would replace it
+      // with an unsupported-dimensions note instead of an image block.
       final png = base64Decode(
-        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+        'iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAADElEQVR4nGNgGB4AAADIAAGtQHYiAAAAAElFTkSuQmCC',
       );
       h = await Harness.start(files: {'readme.md': 'x', 'sub/a.txt': 'a'});
       File(p.join(h.cwd, 'dot.png')).writeAsBytesSync(png);
@@ -157,7 +159,7 @@ void main() {
       h = await Harness.start();
       File(p.join(h.cwd, 'wide.png')).writeAsBytesSync(img.encodePng(wide));
       File(p.join(h.cwd, 'png.jpg'))
-          .writeAsBytesSync(img.encodePng(img.Image(width: 4, height: 4)));
+          .writeAsBytesSync(img.encodePng(img.Image(width: 8, height: 8)));
       h.model.script.addAll([
         Reply.tools([
           ('Read', {'file_path': p.join(h.cwd, 'wide.png')}),
