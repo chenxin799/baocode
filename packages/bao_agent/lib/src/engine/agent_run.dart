@@ -14,6 +14,7 @@ class AgentRun {
     String? cwd,
     this.modeOverride,
     this.effort,
+    this.readOnly = false,
     ReadFileState? readFiles,
   }) : _cwd = cwd ?? session.cwd,
        readFiles = readFiles ?? ReadFileState();
@@ -53,6 +54,10 @@ class AgentRun {
   /// Whether what it says is kept from the host (a hook's agent).
   bool quiet = false;
 
+  /// Whether it may only read: a verifier never writes, whatever the
+  /// session's mode is.
+  final bool readOnly;
+
   final ReadFileState readFiles;
 
   /// The instruction files it has been given (a nested `CLAUDE.md`, a
@@ -63,8 +68,13 @@ class AgentRun {
 
   /// The mode its calls are weighed in.
   String get permissionMode {
+    // A read-only run (the verifier) is fixed in don't-ask mode: the
+    // session's bypassPermissions cannot open it up.
+    if (readOnly) return 'dontAsk';
     final own = modeOverride;
     final session = this.session.permissionMode;
+    // A quiet run (a hook's checker) keeps the mode it was given.
+    if (quiet && own != null) return own;
     // A subagent's own mode gives way to one that asks less, and to plan.
     if (own == null || session == 'bypassPermissions' || session == 'plan') {
       return session;
