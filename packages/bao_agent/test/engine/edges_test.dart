@@ -436,7 +436,7 @@ void main() {
     );
 
     test(
-      'too long even to sum up: the oldest left out until it fits',
+      'too long even to sum up: reduced first, then the oldest left out',
       () async {
         h = await Harness.start();
         for (var i = 0; i < 6; i++) {
@@ -445,7 +445,12 @@ void main() {
         for (var i = 0; i < 6; i++) {
           await h.turn('question $i');
         }
+        // The ladder tries hall and hvideo before dropping anything; this
+        // history has neither tool results nor media for them to reduce,
+        // so both are refused too and the oldest fifth goes first.
         h.model.script.addAll([
+          Reply.failing(const ApiError('prompt is too long', status: 400)),
+          Reply.failing(const ApiError('prompt is too long', status: 400)),
           Reply.failing(const ApiError('prompt is too long', status: 400)),
           Reply.text('<summary>Later part.</summary>'),
         ]);
@@ -457,7 +462,9 @@ void main() {
                       .contains('summary of a conversation'),
             )
             .toList();
-        expect(attempts, hasLength(2));
+        expect(attempts, hasLength(4));
+        expect(sentIn(attempts[1]), contains('question 0'));
+        expect(sentIn(attempts[2]), contains('question 0'));
         expect(sentIn(attempts.last), isNot(contains('question 0')));
         expect(sentIn(attempts.last), contains('question 5'));
         expect(h.lastResult['result'], 'Compacted.');

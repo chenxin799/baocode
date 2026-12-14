@@ -8,6 +8,7 @@ import '../prompts/task_prompts.dart';
 import '../util/cancel.dart';
 import '../util/json.dart';
 import 'agent_loop.dart';
+import 'history_reduction.dart';
 import 'session.dart';
 import 'session_store.dart';
 import 'tasks.dart';
@@ -449,10 +450,17 @@ class Compaction {
     );
   }
 
-  /// The model's summary of [messages]: the oldest left out for as long
-  /// as they do not fit. The first ask repeats the main request's prefix;
-  /// a retry after a too-long prompt is isolated, as its truncated history
-  /// would not repeat that prefix byte for byte.
+  /// The model's summary of [messages], down-sampled in stages for as
+  /// long as they do not fit. The first ask repeats the main request's
+  /// prefix; a retry after a too-long prompt is isolated, as its reduced
+  /// or truncated history would not repeat that prefix byte for byte.
+  ///
+  /// The ladder on `promptTooLong` is `h0` (the messages as they are),
+  /// then `hall` (old tool results replaced by a placeholder), then
+  /// `hvideo` (media removed too) — the cheapest room to give back first,
+  /// before any history is lost — and only then the oldest fifth left out,
+  /// up to four times. Every retry is isolated (`shared` stays false), and
+  /// the stage counters only ever climb, so the loop always ends.
   Future<String> _summarize(
     List<Map<String, Object?>> messages,
     String? instructions,
@@ -460,11 +468,28 @@ class Compaction {
   ) async {
     var kept = messages;
     var shared = mainLoop != null;
-    for (var attempt = 0; ; attempt++) {
+    // 0: the messages as they are; 1: hall; 2: hvideo. Truncations below
+    // are counted on their own, capped at four.
+    var reduced = 0;
+    var truncations = 0;
+    while (true) {
       try {
         return await _ask(kept, instructions, cancel, shared: shared);
       } on ApiError catch (error) {
-        if (!error.promptTooLong || attempt >= 4 || kept.length < 4) rethrow;
+        if (!error.promptTooLong) rethrow;
+        if (reduced == 0) {
+          kept = reduceAllToolResults(messages);
+          shared = false;
+          reduced = 1;
+          continue;
+        }
+        if (reduced == 1) {
+          kept = reduceMediaBlocks(kept);
+          shared = false;
+          reduced = 2;
+          continue;
+        }
+        if (truncations >= 4 || kept.length < 4) rethrow;
         shared = false;
         // A fifth of it left out, from the start: still from the user.
         var from = math.max(1, kept.length ~/ 5);
@@ -472,6 +497,7 @@ class Compaction {
           from++;
         }
         if (from >= kept.length - 1) rethrow;
+        truncations++;
         kept = kept.sublist(from);
         // Results whose calls were left out are refused.
         kept = toApiMessages([
