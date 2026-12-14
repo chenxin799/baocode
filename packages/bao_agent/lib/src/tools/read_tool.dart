@@ -5,6 +5,9 @@ import 'dart:typed_data';
 
 import 'package:path/path.dart' as p;
 
+import '../encoding/encoding_detector.dart';
+import '../encoding/text_encodings.dart';
+import '../engine/transcript.dart';
 import '../permissions/decision.dart';
 import '../util/json.dart';
 import 'file_state.dart';
@@ -23,7 +26,10 @@ class ReadTool extends Tool {
   /// The most a file read whole may be.
   static const maxBytes = 256 * 1024;
 
-  /// The most a read's text may come to, in tokens (about 4 characters).
+  /// The most bytes a read with offset and limit scans to find its lines.
+  static const maxScanBytes = 64 * 1024 * 1024;
+
+  /// The most a read's text may come to, in tokens (CJK-aware estimate).
   static const maxTokens = 25000;
 
   /// The most pages a PDF read whole may have.
@@ -153,16 +159,12 @@ class ReadTool extends Tool {
     }
     final file = File(path);
     final extension = p.extension(path).toLowerCase();
-    if (imageTypes[extension] case final mediaType?) {
-      return _image(file, mediaType, context);
-    }
-    if (extension == '.pdf') return _pdf(file, asString(input['pages']));
     final offset = asInt(input['offset']);
     final limit = asInt(input['limit']);
     // Read just as before, and not changed since: the model has it.
     if (context.run.readFiles[path] case final previous?
         when previous.shownBy != null &&
-            previous.offset == offset &&
+            _sameLineNumber(previous.offset, offset) &&
             previous.limit == limit &&
             file.lastModifiedSync() == previous.modified) {
       return ToolOutput(
@@ -178,32 +180,56 @@ class ReadTool extends Tool {
         },
       );
     }
+    if (imageTypes[extension] case final mediaType?) {
+      return _image(file, mediaType, context);
+    }
+    if (extension == '.pdf') return _pdf(file, asString(input['pages']));
     if (extension == '.ipynb') return _notebook(file, context);
     final length = file.lengthSync();
-    if (length > maxBytes && offset == null && limit == null) {
-      return ToolOutput.error(
-        'The file is ${(length / 1024).round()}KB, over the '
-        '${maxBytes ~/ 1024}KB that can be read at once. Read a part of it '
-        'with offset and limit, or find what you need in it with rg through Bash.',
-      );
-    }
-    final bytes = file.readAsBytesSync();
-    if (looksBinary(bytes)) {
-      return ToolOutput.error(
-        'The file looks binary (a $extension file), not text, and Read only '
-        'gives text, images, PDFs and notebooks. Look into it some other '
-        'way, with a tool made for its kind.',
-      );
-    }
-    final decoded = decodeText(bytes);
-    final text = decoded.text;
-    final modified = file.lastModifiedSync();
-    // A final newline is followed by an empty last line, shown as such.
-    final lines = text.isEmpty ? <String>[] : text.split('\n');
-    final total = lines.length;
     // `offset` is a line number, 1 the first: 0 is taken as 1.
     final start = offset == null || offset <= 1 ? 0 : offset - 1;
     final count = limit ?? maxLines;
+    final String text;
+    final List<String> lines;
+    final int total;
+    var moreUnscanned = false;
+    if (offset != null || limit != null) {
+      final range = _readRange(file, start, count);
+      if (range.binary) {
+        return ToolOutput.error(
+          'The file looks binary (a $extension file), not text, and Read only '
+          'gives text, images, PDFs and notebooks. Look into it some other '
+          'way, with a tool made for its kind.',
+        );
+      }
+      if (range.error case final error?) return ToolOutput.error(error);
+      text = range.content;
+      lines = range.lines;
+      total = range.total;
+      moreUnscanned = range.more;
+    } else {
+      if (length > maxBytes) {
+        return ToolOutput.error(
+          'The file is ${(length / 1024).round()}KB, over the '
+          '${maxBytes ~/ 1024}KB that can be read at once. Read a part of it '
+          'with offset and limit, or find what you need in it with rg through Bash.',
+        );
+      }
+      final bytes = file.readAsBytesSync();
+      if (looksBinary(bytes)) {
+        return ToolOutput.error(
+          'The file looks binary (a $extension file), not text, and Read only '
+          'gives text, images, PDFs and notebooks. Look into it some other '
+          'way, with a tool made for its kind.',
+        );
+      }
+      final decoded = decodeText(bytes);
+      text = decoded.text;
+      // A final newline is followed by an empty last line, shown as such.
+      lines = text.isEmpty ? <String>[] : text.split('\n');
+      total = lines.length;
+    }
+    final modified = file.lastModifiedSync();
     FileRecord record({String? shownBy}) => FileRecord(
       content: text,
       modified: modified,
@@ -221,7 +247,7 @@ class ReadTool extends Tool {
       for (final reminder in reminders)
         '<system-reminder>\n$reminder\n</system-reminder>',
     ].join('\n\n');
-    if (text.isEmpty) {
+    if (total == 0) {
       markShown();
       return ToolOutput(
         withReminders(
@@ -240,25 +266,32 @@ class ReadTool extends Tool {
         result: _textResult(path, '', 0, start + 1, total),
       );
     }
-    final end = (start + count).clamp(0, total);
-    final shown = [
-      for (final line in lines.sublist(start, end))
-        line.length > maxLineLength
-            ? '${line.substring(0, maxLineLength)}… [line truncated]'
-            : line,
-    ];
-    final body = numberLines(shown, start + 1);
-    if (body.length ~/ 4 > maxTokens) {
-      return ToolOutput.error(
-        'Those lines come to about ${body.length ~/ 4} tokens, over the '
-        '$maxTokens that can be read at once. Read fewer with offset and '
-        'limit, or find what you need with rg through Bash.',
-      );
+    final requestedEnd = (start + count).clamp(0, total);
+    final shown = <String>[];
+    var tokens = 0;
+    for (var i = start; i < requestedEnd; i++) {
+      final line = lines[i - start];
+      final rendered = line.length > maxLineLength
+          ? '${line.substring(0, maxLineLength)}… [line truncated: '
+                '$maxLineLength of ${line.length} chars]'
+          : line;
+      final cost =
+          estimateTextTokens('${i + 1}\t$rendered') +
+          (shown.isEmpty ? 0 : 1);
+      if (shown.isNotEmpty && tokens + cost > maxTokens) break;
+      shown.add(rendered);
+      tokens += cost;
     }
-    final note = end < total && limit == null
-        ? '\n\n<system-reminder>The file has $total lines; lines '
-              '${start + 1}-$end are shown. Use offset and limit to read '
-              'the rest.</system-reminder>'
+    final end = start + shown.length;
+    final body = numberLines(shown, start + 1);
+    final remaining = total - end;
+    final hasMore = end < total || moreUnscanned;
+    final note = hasMore
+        ? '\n\n<system-reminder>${moreUnscanned ? 'The file has more than ' : 'The file has '}'
+              '$total lines; lines ${start + 1}-$end of $total are shown, '
+              '${moreUnscanned ? 'more lines remain' : '$remaining lines remain'}. '
+              'Use offset: ${end + 1} and limit to read the rest.'
+              '</system-reminder>'
         : '';
     markShown();
     return ToolOutput(
@@ -271,6 +304,156 @@ class ReadTool extends Tool {
         total,
       ),
     );
+  }
+
+  static bool _sameLineNumber(int? a, int? b) => (a ?? 0) == (b ?? 0);
+
+  static void _appendSlice(
+    BytesBuilder slice,
+    List<int> chunk,
+    int from,
+    int to,
+    int chunkBase,
+    int sliceStart,
+  ) {
+    var a = from;
+    final skip = sliceStart - chunkBase;
+    if (skip > a) a = skip;
+    if (a < 0) a = 0;
+    if (a < to) slice.add(Uint8List.sublistView(chunk as Uint8List, a, to));
+  }
+
+  /// The lines [start] (counting from 0) up to [count] of [file], read in
+  /// chunks up to [maxScanBytes] so a large file is not read whole.
+  _RangeRead _readRange(File file, int start, int count) {
+    final length = file.lengthSync();
+    if (length == 0) return const _RangeRead();
+    final raf = file.openSync();
+    try {
+      const chunkBytes = 64 * 1024;
+      final sample = raf.readSync(
+        length < chunkBytes ? length : chunkBytes,
+      );
+      raf.setPositionSync(0);
+      if (looksBinary(sample)) return const _RangeRead(binary: true);
+      final encoding = detectTextEncoding(sample).encoding;
+      final utf16Le = encoding == TextEncodings.utf16LeId;
+      final utf16Be = encoding == TextEncodings.utf16BeId;
+      final utf16 = utf16Le || utf16Be;
+      final targetEnd = start + count;
+      var line = 0;
+      var lineStart = 0;
+      int? sliceStart;
+      int? sliceEnd;
+      var sliceEndsAtNewline = false;
+      if (start == 0) sliceStart = 0;
+      final slice = BytesBuilder(copy: false);
+      final scanLimit = length > maxScanBytes ? maxScanBytes : length;
+      var pos = 0;
+      while (pos < scanLimit) {
+        final want = (scanLimit - pos) < chunkBytes
+            ? (scanLimit - pos)
+            : chunkBytes;
+        final chunk = raf.readSync(want);
+        if (chunk.isEmpty) break;
+        if (utf16) {
+          final pairEnd = chunk.length - (chunk.length % 2);
+          var cursor = 0;
+          for (var i = 0; i < pairEnd; i += 2) {
+            final isNewline = utf16Le
+                ? chunk[i] == 0x0A && chunk[i + 1] == 0x00
+                : chunk[i] == 0x00 && chunk[i + 1] == 0x0A;
+            if (!isNewline) continue;
+            final abs = pos + i;
+            if (sliceStart != null && sliceEnd == null) {
+              _appendSlice(slice, chunk, cursor, i + 2, pos, sliceStart);
+              if (line == targetEnd - 1) {
+                sliceEnd = abs + 2;
+                sliceEndsAtNewline = true;
+              }
+            }
+            line++;
+            lineStart = abs + 2;
+            if (line == start) sliceStart = lineStart;
+            cursor = i + 2;
+          }
+          if (sliceStart != null && sliceEnd == null) {
+            _appendSlice(slice, chunk, cursor, pairEnd, pos, sliceStart);
+          }
+        } else {
+          var cursor = 0;
+          for (var i = 0; i < chunk.length; i++) {
+            if (chunk[i] != 0x0A) continue;
+            final abs = pos + i;
+            if (sliceStart != null && sliceEnd == null) {
+              _appendSlice(slice, chunk, cursor, i + 1, pos, sliceStart);
+              if (line == targetEnd - 1) {
+                sliceEnd = abs + 1;
+                sliceEndsAtNewline = true;
+              }
+            }
+            line++;
+            lineStart = abs + 1;
+            if (line == start) sliceStart = lineStart;
+            cursor = i + 1;
+          }
+          if (sliceStart != null && sliceEnd == null) {
+            _appendSlice(slice, chunk, cursor, chunk.length, pos, sliceStart);
+          }
+        }
+        pos += chunk.length;
+      }
+      final reachedEof = pos >= length;
+      if (!reachedEof && sliceStart == null) {
+        return _RangeRead(
+          error:
+              'The file is larger than ${_mb(maxScanBytes)} and line '
+              '${start + 1} is beyond the part that can be read in one '
+              'pass. Use rg through Bash to find what you need.',
+        );
+      }
+      if (!reachedEof && sliceEnd == null) {
+        if (line <= start) {
+          return _RangeRead(
+            error:
+                'The file is larger than ${_mb(maxScanBytes)} and line '
+                '${start + 1} could not be read in one pass. Use rg through '
+                'Bash to find what you need.',
+          );
+        }
+        sliceEnd = lineStart;
+        sliceEndsAtNewline = true;
+      }
+      final total = reachedEof ? line + 1 : line;
+      if (sliceStart == null) {
+        return _RangeRead(
+          lines: const [],
+          total: total,
+          content: '',
+          more: !reachedEof,
+        );
+      }
+      sliceEnd ??= pos;
+      final all = slice.takeBytes();
+      final wanted = sliceEnd - sliceStart;
+      final bytes = wanted < all.length
+          ? Uint8List.sublistView(all, wanted < 0 ? 0 : wanted)
+          : all;
+      final decoded = decodeTextBytes(bytes, encoding: encoding).text;
+      final content = decoded.contains('\r\n')
+          ? decoded.replaceAll('\r\n', '\n')
+          : decoded;
+      final rangeLines = content.split('\n');
+      if (sliceEndsAtNewline && rangeLines.last.isEmpty) rangeLines.removeLast();
+      return _RangeRead(
+        lines: rangeLines,
+        total: total,
+        content: content,
+        more: !reachedEof,
+      );
+    } finally {
+      raf.closeSync();
+    }
   }
 
   static Map<String, Object?> _textResult(
@@ -334,7 +517,7 @@ class ReadTool extends Tool {
     context.run.readFiles[file.path] = FileRecord(
       content: '',
       modified: file.lastModifiedSync(),
-      offset: 0,
+      shownBy: context.toolUseId,
     );
     return ToolOutput(
       [
@@ -691,4 +874,24 @@ class ReadTool extends Tool {
     final List<Object?> parts => parts.join(),
     _ => '',
   };
+}
+
+
+/// The part of a text file a read with offset and limit asks for.
+class _RangeRead {
+  const _RangeRead({
+    this.lines = const [],
+    this.total = 0,
+    this.content = '',
+    this.more = false,
+    this.binary = false,
+    this.error,
+  });
+
+  final List<String> lines;
+  final int total;
+  final String content;
+  final bool more;
+  final bool binary;
+  final String? error;
 }

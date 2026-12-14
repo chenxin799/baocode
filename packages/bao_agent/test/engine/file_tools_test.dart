@@ -48,11 +48,14 @@ void main() {
       expect(whole, contains('2000\tline 2000'));
       expect(whole, isNot(contains('line 2001')));
       expect(whole, contains('The file has 2100 lines'));
+      expect(whole, contains('lines 1-2000 of 2100 are shown'));
+      expect(whole, contains('100 lines remain'));
+      expect(whole, contains('offset: 2001'));
       expect(tail.split('\n').map((l) => l.trimLeft()), [
         '2099\tline 2099',
         '2100\tline 2100',
       ]);
-      expect(longLine, contains('[line truncated]'));
+      expect(longLine, contains('… [line truncated: 2000 of 2500 chars]'));
       expect(empty, contains('but empty'));
       expect(beyond, contains('nothing starts at line'));
       // A final line break leaves an empty line after it, as the CLI shows.
@@ -61,7 +64,10 @@ void main() {
         '2\tb',
         '3\t',
       ]);
-      expect(relative.trimLeft(), '1\tline 1');
+      expect(relative.trimLeft(), startsWith('1\tline 1'));
+      expect(relative, contains('lines 1-1 of 2100 are shown'));
+      expect(relative, contains('2099 lines remain'));
+      expect(relative, contains('offset: 2'));
       final file = (h.toolResults[1]['tool_use_result'] as Map)['file'] as Map;
       expect(
         file,
@@ -108,6 +114,143 @@ void main() {
       expect('${missing['content']}', contains('Perhaps'));
       expect('${huge['content']}', contains('can be read at once'));
       expect(invalid['is_error'], isTrue);
+    });
+
+    test('a read with limit says what remains and the next offset', () async {
+      h = await Harness.start(
+        files: {
+          'ten.txt': [for (var i = 1; i <= 10; i++) 'line $i'].join('\n'),
+        },
+      );
+      final path = p.join(h.cwd, 'ten.txt');
+      h.model.script.addAll([
+        Reply.tools([
+          ('Read', {'file_path': path, 'offset': 2, 'limit': 3}),
+          ('Read', {'file_path': path}),
+        ]),
+        Reply.text('ok'),
+      ]);
+      await h.turn('read');
+      final [part, all] = h.toolResults;
+      final content = '${part['content']}';
+      expect(content, contains('2\tline 2'));
+      expect(content, contains('4\tline 4'));
+      expect(content, isNot(contains('5\tline 5')));
+      expect(content, contains('lines 2-4 of 10 are shown'));
+      expect(content, contains('6 lines remain'));
+      expect(content, contains('offset: 5'));
+      final file = (part['tool_use_result'] as Map)['file'] as Map;
+      expect(
+        file,
+        allOf(
+          containsPair('startLine', 2),
+          containsPair('numLines', 3),
+          containsPair('totalLines', 10),
+        ),
+      );
+      expect('${all['content']}', isNot(contains('remain')));
+    });
+
+    test('CJK text is cut by the token budget, not refused', () async {
+      final lines = [for (var i = 1; i <= 400; i++) '汉' * 100];
+      h = await Harness.start(files: {'zh.txt': lines.join('\n')});
+      final path = p.join(h.cwd, 'zh.txt');
+      h.model.script.addAll([
+        Reply.tool('Read', {'file_path': path}),
+        Reply.text('ok'),
+      ]);
+      await h.turn('read');
+      final result = h.toolResults.single;
+      expect(result['is_error'], isNot(true));
+      final content = '${result['content']}';
+      expect(content, contains('1\t'));
+      expect(content, isNot(contains('400\t')));
+      expect(content, contains('of 400 are shown'));
+      expect(content, contains('lines remain'));
+      expect(content, contains('offset: '));
+      final file = (result['tool_use_result'] as Map)['file'] as Map;
+      final shown = file['numLines'] as int;
+      expect(shown, greaterThan(0));
+      expect(shown, lessThan(400));
+      expect(content, contains('offset: ${shown + 1}'));
+    });
+
+    test('over-budget lines stop at the budget with the next offset', () async {
+      final lines = [for (var i = 1; i <= 600; i++) 'a' * 200];
+      h = await Harness.start(files: {'wide.txt': lines.join('\n')});
+      final path = p.join(h.cwd, 'wide.txt');
+      h.model.script.addAll([
+        Reply.tool('Read', {'file_path': path}),
+        Reply.tool('Read', {'file_path': path, 'offset': 1}),
+        Reply.text('ok'),
+      ]);
+      await h.turn('read');
+      final [whole, withOffset] = h.toolResults;
+      for (final result in [whole, withOffset]) {
+        expect(result['is_error'], isNot(true));
+        final content = '${result['content']}';
+        expect(content, contains('of 600 are shown'));
+        expect(content, contains('offset: '));
+        final file = (result['tool_use_result'] as Map)['file'] as Map;
+        final shown = file['numLines'] as int;
+        expect(shown, greaterThan(0));
+        expect(shown, lessThan(600));
+        expect(content, contains('offset: ${shown + 1}'));
+      }
+    });
+
+    test('the same image read twice is not repeated', () async {
+      final png = base64Decode(
+        'iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAADElEQVR4nGNgGB4AAADIAAGtQHYiAAAAAElFTkSuQmCC',
+      );
+      h = await Harness.start();
+      final path = p.join(h.cwd, 'dot.png');
+      File(path).writeAsBytesSync(png);
+      h.model.script.addAll([
+        Reply.tool('Read', {'file_path': path}),
+        Reply.tool('Read', {'file_path': path}),
+        Reply.text('ok'),
+      ]);
+      await h.turn('read');
+      final [first, again] = h.toolResults;
+      expect(jsonEncode(first['content']), contains('"type":"image"'));
+      expect('${again['content']}', ReadTool.unchanged);
+      expect((again['tool_use_result'] as Map)['type'], 'file_unchanged');
+    });
+
+    test('offset and limit on a large file stream to the lines asked', () async {
+      final line = '汉字' * 20;
+      final lines = [for (var i = 1; i <= 4000; i++) '$i $line'];
+      h = await Harness.start(files: {'big.txt': lines.join('\n')});
+      final path = p.join(h.cwd, 'big.txt');
+      expect(File(path).lengthSync(), greaterThan(ReadTool.maxBytes));
+      h.model.script.addAll([
+        Reply.tools([
+          ('Read', {'file_path': path, 'offset': 3999, 'limit': 5}),
+          ('Read', {'file_path': path, 'offset': 1, 'limit': 2}),
+        ]),
+        Reply.text('ok'),
+      ]);
+      await h.turn('read');
+      final [tail, head] = h.toolResults;
+      expect(tail['is_error'], isNot(true));
+      final tailContent = '${tail['content']}';
+      expect(tailContent, contains('3999\t3999 $line'));
+      expect(tailContent, contains('4000\t4000 $line'));
+      final tailFile = (tail['tool_use_result'] as Map)['file'] as Map;
+      expect(
+        tailFile,
+        allOf(
+          containsPair('startLine', 3999),
+          containsPair('numLines', 2),
+          containsPair('totalLines', 4000),
+        ),
+      );
+      final headContent = '${head['content']}';
+      expect(headContent, contains('1\t1 $line'));
+      expect(headContent, contains('2\t2 $line'));
+      expect(headContent, contains('lines 1-2 of 4000 are shown'));
+      expect(headContent, contains('3998 lines remain'));
     });
 
     test(
