@@ -2,6 +2,7 @@ import 'dart:io';
 
 import '../encoding/encoding_detector.dart';
 import '../encoding/text_encodings.dart';
+import 'diff.dart';
 
 /// A file as the agent last read or wrote it: what it held, and when it
 /// was last changed then. An edit is refused when the file changed since.
@@ -144,15 +145,24 @@ String numberLines(List<String> lines, int first) {
   return out.toString();
 }
 
-/// The lines around [newText]'s place in [content] (where an edit put
-/// it), numbered: what the model is shown of its edit.
-String snippetAround(String content, String newText, {int context = 4}) {
+/// The lines around the changes [hunks] made to [content] (after the
+/// change), numbered: what the model is shown of its edit.
+String snippetAround(String content, List<Hunk> hunks, {int maxLines = 60}) {
   final lines = content.split('\n');
-  var at = newText.isEmpty ? -1 : content.indexOf(newText);
-  if (at < 0) at = 0;
-  final startLine = '\n'.allMatches(content.substring(0, at)).length;
-  final spanned = '\n'.allMatches(newText).length;
-  final from = (startLine - context).clamp(0, lines.length);
-  final to = (startLine + spanned + context + 1).clamp(0, lines.length);
-  return numberLines(lines.sublist(from, to), from + 1);
+  if (hunks.isEmpty) {
+    return numberLines(lines.take(10).toList(), 1);
+  }
+  final first = hunks.first;
+  final last = hunks.last;
+  var from = (first.newStart - 1).clamp(0, lines.length);
+  var to = (last.newStart - 1 + last.newLines).clamp(from, lines.length);
+  if (from == to) {
+    // A deletion left no new lines in the hunk (e.g. the whole text was
+    // taken out): show where it was instead of the start of the file.
+    from = (first.newStart - 4).clamp(0, lines.length);
+    to = (first.newStart + 4).clamp(from, lines.length);
+  }
+  // A long change shown in part.
+  final end = to - from > maxLines ? from + maxLines : to;
+  return numberLines(lines.sublist(from, end), from + 1);
 }

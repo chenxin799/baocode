@@ -287,6 +287,123 @@ void main() {
       },
     );
 
+    test('Edit failure suggests close lines and lists multiple matches', () async {
+      final content = [
+        'alpha',
+        'beta gamma delta',
+        'epsilon zeta eta',
+        'theta iota kappa',
+        'lambda mu nu',
+        'repeat me',
+        'repeat me',
+        'repeat me',
+        'repeat me',
+        'repeat me',
+        'repeat me',
+        'omega',
+      ].join('\n');
+      h = await Harness.start(files: {'a.txt': content});
+      final path = p.join(h.cwd, 'a.txt');
+      h.model.script.addAll([
+        Reply.tool('Read', {'file_path': path}),
+        Reply.tools([
+          (
+            'Edit',
+            {
+              'file_path': path,
+              'old_string': 'beta  gamma delta',
+              'new_string': 'x',
+            },
+          ),
+          (
+            'Edit',
+            {
+              'file_path': path,
+              'old_string': 'lamba mu nu',
+              'new_string': 'x',
+            },
+          ),
+          (
+            'Edit',
+            {
+              'file_path': path,
+              'old_string': 'theta iota kappa extra',
+              'new_string': 'x',
+            },
+          ),
+          (
+            'Edit',
+            {'file_path': path, 'old_string': 'repeat me', 'new_string': 'x'},
+          ),
+        ]),
+        Reply.text('ok'),
+      ]);
+      await h.turn('edit');
+      final results = h.toolResults.map((r) => '${r['content']}').toList();
+      // Whitespace-only difference: whole old_string matched line 2.
+      expect(results[1], contains('old_string is not in the file'));
+      expect(results[1], contains('Lines 2-2 match except'));
+      expect(results[1], contains('2\tbeta gamma delta'));
+      // A typo: closest similar line is line 5.
+      expect(results[2], contains('closest line is line 5'));
+      expect(results[2], contains('5\tlambda mu nu'));
+      // Partial match: file line 4 is contained in old_string.
+      expect(results[3], contains('closest text is at line 4'));
+      expect(results[3], contains('4\ttheta iota kappa'));
+      // Multiple matches: list the first five line numbers.
+      expect(results[4], contains('in the file 6 times'));
+      expect(
+        results[4],
+        contains('at lines 6, 7, 8, 9, 10 (showing the first 5)'),
+      );
+    });
+
+    test('Edit snippet points at deletion or later change, not the start', () async {
+      final content = [
+        'dup',
+        for (var i = 2; i <= 20; i++) 'line $i',
+      ].join('\n');
+      h = await Harness.start(
+        files: {'replace.txt': content, 'delete.txt': content},
+      );
+      final replacePath = p.join(h.cwd, 'replace.txt');
+      final deletePath = p.join(h.cwd, 'delete.txt');
+      h.model.script.addAll([
+        Reply.tools([
+          ('Read', {'file_path': replacePath}),
+          ('Read', {'file_path': deletePath}),
+        ]),
+        Reply.tools([
+          (
+            'Edit',
+            {
+              'file_path': replacePath,
+              'old_string': 'line 17',
+              'new_string': 'dup',
+            },
+          ),
+          (
+            'Edit',
+            {
+              'file_path': deletePath,
+              'old_string': 'line 17',
+              'new_string': '',
+            },
+          ),
+        ]),
+        Reply.text('ok'),
+      ]);
+      await h.turn('edit');
+      final results = h.toolResults.map((r) => '${r['content']}').toList();
+      // Replacement text already at line 1, but the change is line 17.
+      expect(results[2], contains('17\tdup'));
+      expect(results[2], isNot(contains('1\tdup')));
+      // Deletion points at the line it was taken out of, not line 1.
+      expect(results[3], contains('16\tline 16'));
+      expect(results[3], contains('17\tline 18'));
+      expect(results[3], isNot(contains('1\tdup')));
+    });
+
     test('Write keeps line endings; Edit creates with an empty old_string; notebooks refused', () async {
       h = await Harness.start(
         files: {'win.txt': 'a\r\nb\r\n', 'n.ipynb': '{"cells": []}'},
