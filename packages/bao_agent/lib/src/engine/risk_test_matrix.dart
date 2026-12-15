@@ -648,7 +648,7 @@ WorktreeFileSnapshot snapshotWorktreeFiles(
       try {
         final stat = entity.statSync();
         final size = stat.size;
-        final mode = stat.mode & 0x1FF;
+        final mode = stat.mode & 0xFFF;
         String digest;
         if (size > 8 * 1024 * 1024 || hashedBytes + size > maxTotalBytes) {
           digest =

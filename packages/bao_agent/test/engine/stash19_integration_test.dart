@@ -1448,6 +1448,12 @@ void main() {
         changedWorktreePaths(cwd.path, before, after),
         contains(p.normalize(testFile.path)),
       );
+      Process.runSync('chmod', ['4755', testFile.path]);
+      final specialAfter = snapshotWorktreeFiles(cwd.path);
+      expect(
+        changedWorktreePaths(cwd.path, after, specialAfter),
+        contains(p.normalize(testFile.path)),
+      );
     });
 
     test('truncated worktree snapshot fails closed', () {
