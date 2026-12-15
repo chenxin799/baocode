@@ -648,14 +648,16 @@ WorktreeFileSnapshot snapshotWorktreeFiles(
       try {
         final stat = entity.statSync();
         final size = stat.size;
+        final mode = stat.mode & 0x1FF;
         String digest;
         if (size > 8 * 1024 * 1024 || hashedBytes + size > maxTotalBytes) {
-          digest = 'stat:$size:${stat.modified.microsecondsSinceEpoch}';
+          digest =
+              'stat:$size:$mode:${stat.modified.microsecondsSinceEpoch}';
           truncated = true;
         } else {
           final bytes = entity.readAsBytesSync();
           hashedBytes += bytes.length;
-          digest = '${bytes.length}:${crypto.sha256.convert(bytes)}';
+          digest = '${bytes.length}:$mode:${crypto.sha256.convert(bytes)}';
         }
         files[rel] = digest;
       } on FileSystemException {

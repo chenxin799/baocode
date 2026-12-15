@@ -88,6 +88,7 @@ class Harness {
       send: harness._receive,
       clientFactory: (_) => fake,
       goalVerifier: goalVerifier,
+      trustInjectedGoalVerifier: goalVerifier != null,
     );
     return harness;
   }

@@ -1036,6 +1036,17 @@ class DeliveryLedger {
           'characters); include a structured evidence pack instead.',
         );
       }
+      if (parsed.kind == 'userAuthorizedMechanical' &&
+          !_authorizationFromUser(
+            parsed.authorization ?? '',
+          )) {
+        return DeliveryGateResult.rejected(
+          'Delivery evidence exemption rejected: userAuthorizedMechanical '
+          'authorization must quote the user\'s actual words from this '
+          'conversation; a model-authored authorization is not user '
+          'authority. Include a structured evidence pack instead.',
+        );
+      }
       final used = _exemptionCount;
       if (used >= maxExemptions) {
         return DeliveryGateResult.rejected(
@@ -1746,6 +1757,31 @@ class DeliveryLedger {
       text.trim().toLowerCase().replaceAll(RegExp(r'\s+'), ' ');
 
   // --- Exemption parsing -------------------------------------------------------
+
+  /// Whether [authorization] appears in the user's own prompt text (not a
+  /// model-authored paraphrase or internal system reminder).
+  bool _authorizationFromUser(String authorization) {
+    final quote = _normalizeAc(authorization);
+    if (quote.length < 4) return false;
+    try {
+      for (final entry in session.store.prompts) {
+        final content = asMap(entry['message'])['content'];
+        final parts = <String>[];
+        if (content is String) {
+          parts.add(content);
+        } else {
+          for (final raw in asList(content)) {
+            final block = asMap(raw);
+            if (block['type'] == 'text') parts.add('${block['text'] ?? ''}');
+          }
+        }
+        if (_normalizeAc(parts.join(' ')).contains(quote)) return true;
+      }
+    } on Object {
+      return false;
+    }
+    return false;
+  }
 
   bool _trivialChangeScale(
     String toolName,

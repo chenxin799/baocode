@@ -219,6 +219,7 @@ class AgentEngine {
     required void Function(Map<String, Object?> message) send,
     ModelClient Function(ApiConfig config)? clientFactory,
     GoalVerifierPort? goalVerifier,
+    this.trustInjectedGoalVerifier = false,
   }) : _send = send,
        _injectedGoalVerifier = goalVerifier {
     session = AgentSession(
@@ -238,6 +239,11 @@ class AgentEngine {
   final EngineOptions options;
   final void Function(Map<String, Object?>) _send;
   final GoalVerifierPort? _injectedGoalVerifier;
+
+  /// Whether a host/test-injected goal verifier port is trusted as the
+  /// independent verifier without an executed read-only agent run report.
+  /// Production defaults false and fails closed when independence is needed.
+  final bool trustInjectedGoalVerifier;
   late final AgentSession session;
   late final Future<void> _ready;
   Future<void>? _mcpReady;
@@ -2302,7 +2308,8 @@ class AgentEngine {
         'subagent';
     _lastVerifierRun = null;
     _lastVerifierIndependent =
-        _injectedGoalVerifier != null || requiresIndependent || envSubagent;
+        (trustInjectedGoalVerifier && _injectedGoalVerifier != null) ||
+        (_injectedGoalVerifier == null && (requiresIndependent || envSubagent));
     final verdict = await _verdictFor(
       condition,
       cancel,
@@ -2310,9 +2317,12 @@ class AgentEngine {
       requiresIndependent: requiresIndependent,
     );
     final reason = verdict.reason;
-    if (_injectedGoalVerifier != null && _lastVerifierRun == null) {
-      // Test/host-injected verifier port: it is the host's verifier, but it
-      // still needs a clean read-only run report to bind completion.
+    if (trustInjectedGoalVerifier &&
+        _injectedGoalVerifier != null &&
+        _lastVerifierRun == null) {
+      // Explicitly trusted test/host-injected verifier port only. An
+      // untrusted injected port gets no synthetic clean report and fails
+      // closed when independent verification is required.
       _lastVerifierRun = const VerifierRunReport(
         agentName: 'injected-verifier',
         readOnly: true,

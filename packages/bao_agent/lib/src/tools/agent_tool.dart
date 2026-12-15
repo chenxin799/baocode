@@ -1049,6 +1049,27 @@ class SubagentJob {
     task
       ..toolUses = run.toolUses
       ..tokens = run.tokens;
+    // Settle background Bash work started by this subagent before taking
+    // the final snapshot; any background task is rejected at completion
+    // (its writes cannot be safely attributed/claimed as complete).
+    final backgroundTasks = <BackgroundTask>[];
+    for (final call in recordedToolCalls(store.chain)) {
+      if (call.name != 'Bash') continue;
+      final id = asText(call.result['backgroundTaskId']);
+      if (id == null) continue;
+      final task = session.tasks.tasks[id];
+      if (task != null) backgroundTasks.add(task);
+    }
+    var backgroundPending = false;
+    if (backgroundTasks.isNotEmpty) {
+      try {
+        await Future.wait(
+          backgroundTasks.map((task) => task.done),
+        ).timeout(const Duration(seconds: 5));
+      } on TimeoutException {
+        backgroundPending = true;
+      }
+    }
     final afterSnapshot = snapshotWorktreeFiles(checkBase);
     final worktreeChanged = changedWorktreePaths(
       checkBase,
@@ -1061,11 +1082,6 @@ class SubagentJob {
     // edits, Bash results and the real worktree snapshot, never re-running
     // commands.
     final changes = extractFileChanges(store.chain, cwd: checkBase);
-    final lastEditIndex = changes.fold<int>(
-      0,
-      (latest, change) =>
-          change.entryIndex > latest ? change.entryIndex : latest,
-    );
     final integrity = evaluateDeliveryIntegrity(
       entries: store.chain,
       changes: changes,
@@ -1074,8 +1090,13 @@ class SubagentJob {
       worktreeChangedPaths: worktreeChanged,
       worktreeSnapshotTruncated:
           baselineSnapshot.truncated || afterSnapshot.truncated,
-      worktreeSnapshotVerified:
-          !baselineSnapshot.truncated && !afterSnapshot.truncated,
+    );
+    final lastEditIndex = [
+      ...changes.map((change) => change.entryIndex),
+      ...integrity.bashMutations.map((m) => m.entryIndex),
+    ].fold<int>(
+      0,
+      (latest, index) => index > latest ? index : latest,
     );
     final delivered = integrity.delivered;
     final evidence = markStaleEvidence(
@@ -1095,6 +1116,13 @@ class SubagentJob {
         '${violation.code}: ${violation.detail}',
       for (final violation in integrity.violations)
         '${violation.code}: ${violation.detail}',
+      if (evidence.any((run) => run.stale))
+        'stale_evidence: a recorded test run predates the last Bash/Edit '
+            'change and cannot prove the current files pass',
+      if (backgroundTasks.isNotEmpty)
+        'background_task_unsettled: subagent left ${backgroundTasks.length} '
+            'background task(s)${backgroundPending ? ' still running' : ''}; '
+            'background writes are not claimed as complete',
       if (_isVerifier(agent))
         for (final write in verifierWriteDetails(
           store.chain,

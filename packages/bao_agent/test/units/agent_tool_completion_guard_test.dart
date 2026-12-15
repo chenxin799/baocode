@@ -203,5 +203,80 @@ void main() {
       );
       expect(files.any((file) => file.contains('<bash-write>')), isFalse);
     });
+
+    test('subagent test run before Bash code mutation is stale and rejected',
+        () async {
+      h = await Harness.start(
+        files: {
+          'package.json': '{"scripts":{"test":"node -e \\"process.exit(0)\\""}}',
+          'lib/counter.dart': 'int counter() => 1;\n',
+        },
+      );
+      final replies = <Reply>[
+        Reply.tool('Bash', {'command': 'npm test', 'description': 'run tests'}),
+        Reply.tool('Bash', {
+          'command': 'sed -i s/1/2/ lib/counter.dart',
+          'description': 'change code after tests',
+        }),
+        Reply.text('done'),
+      ];
+      h!.model.route = (request) {
+        if (!firstHas(request, 'SUB-STALE-BASH:')) return null;
+        return replies.isEmpty ? null : replies.removeAt(0);
+      };
+      h!.model.script.addAll([
+        Reply.tool('Agent', {
+          'description': 'worker',
+          'prompt': 'SUB-STALE-BASH: fix counter',
+          'run_in_background': false,
+        }, id: 'toolu_stale'),
+        Reply.text('main done'),
+      ]);
+      await h!.turn('go');
+      final result = resultOf('toolu_stale');
+      expect(result['is_error'], isTrue);
+      final fields = result['tool_use_result'] as Map;
+      expect('${fields['rejection_reasons']}', contains('stale_evidence'));
+      final matrix = fields['risk_test_matrix'] as Map;
+      expect(matrix['status'], isNot('passed'));
+    });
+
+    test('subagent background Bash write is settled and rejected', () async {
+      h = await Harness.start(
+        files: {
+          'package.json': '{"scripts":{"test":"node -e \\"process.exit(0)\\""}}',
+          'lib/counter.dart': 'int counter() => 1;\n',
+        },
+      );
+      final replies = <Reply>[
+        Reply.tool('Bash', {
+          'command': 'sleep 0.4; echo "// later" >> lib/counter.dart',
+          'description': 'background write',
+          'run_in_background': true,
+        }),
+        Reply.text('done'),
+      ];
+      h!.model.route = (request) {
+        if (!firstHas(request, 'SUB-BG:')) return null;
+        return replies.isEmpty ? null : replies.removeAt(0);
+      };
+      h!.model.script.addAll([
+        Reply.tool('Agent', {
+          'description': 'worker',
+          'prompt': 'SUB-BG: fix counter',
+          'run_in_background': false,
+        }, id: 'toolu_bg'),
+        Reply.text('main done'),
+      ]);
+      await h!.turn('go');
+      final result = resultOf('toolu_bg');
+      expect(result['is_error'], isTrue);
+      final fields = result['tool_use_result'] as Map;
+      expect(
+        '${fields['rejection_reasons']}',
+        contains('background_task_unsettled'),
+      );
+      expect(h!.file('lib/counter.dart'), contains('// later'));
+    });
   });
 }

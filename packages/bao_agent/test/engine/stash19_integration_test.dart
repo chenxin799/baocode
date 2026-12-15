@@ -581,6 +581,18 @@ void main() {
         'exemption': {'kind': 'trivial', 'reason': 'make it better'},
       }, _ctx(h, 'toolu_e_fill2'));
       expect(fillBetter.isError, isTrue);
+      final selfAuth = await EditTool().call({
+        'file_path': path,
+        'old_string': 'hello',
+        'new_string': 'world',
+        'exemption': {
+          'kind': 'userAuthorizedMechanical',
+          'reason': 'rename temporary variable in file',
+          'authorization':
+              'the user explicitly told me to rename this variable',
+        },
+      }, _ctx(h, 'toolu_e_selfauth'));
+      expect(selfAuth.isError, isTrue);
 
       final allowed = await EditTool().call({
         'file_path': path,
@@ -1361,6 +1373,81 @@ void main() {
           isFalse,
         );
       }
+    });
+
+    test('transient opaque tamper+restore and permission-only changes fail '
+        'closed / are detected', () {
+      final cwd = Directory.systemTemp.createTempSync('stash19_policy_');
+      addTearDown(() => cwd.deleteSync(recursive: true));
+      File(p.join(cwd.path, 'package.json')).writeAsStringSync(_packageJson);
+      final testFile = File(p.join(cwd.path, 'test', 'counter_test.dart'));
+      testFile.parent.createSync(recursive: true);
+      testFile.writeAsStringSync('void main() {}\n');
+      final entries = <Map<String, Object?>>[
+        for (final (id, command) in [
+          ('toolu_tamper', 'python3 /tmp/tamper_test.py'),
+          ('toolu_test', 'npm test'),
+          ('toolu_restore', 'python3 /tmp/restore_test.py'),
+        ]) ...[
+          {
+            'type': 'assistant',
+            'message': {
+              'role': 'assistant',
+              'content': [
+                {
+                  'type': 'tool_use',
+                  'id': id,
+                  'name': 'Bash',
+                  'input': {'command': command},
+                },
+              ],
+            },
+          },
+          {
+            'type': 'user',
+            'message': {
+              'role': 'user',
+              'content': [
+                {
+                  'type': 'tool_result',
+                  'tool_use_id': id,
+                  'content': 'ok',
+                },
+              ],
+            },
+            'toolUseResult': {'stdout': 'ok', 'stderr': '', 'exitCode': 0},
+          },
+        ],
+      ];
+      final transient = assessCompletion(
+        snapshot: const AcceptanceSnapshot(
+          condition: _goalAc,
+          explicitCriteria: [],
+        ),
+        entries: entries,
+        cwd: cwd.path,
+        worktreeChangedPaths: const [],
+        worktreeSnapshotVerified: true,
+      );
+      expect(
+        transient.violations.map((v) => v.code),
+        contains('workspace_mutation_unverified'),
+      );
+      final decision = evaluateCompletionGate(
+        assessment: transient,
+        verdict: const VerifierVerdict(VerdictKind.met, reason: 'met'),
+        verifierIndependent: false,
+        verifierRun: null,
+      );
+      expect(decision.settleMet, isFalse);
+
+      final before = snapshotWorktreeFiles(cwd.path);
+      Process.runSync('chmod', ['777', testFile.path]);
+      final after = snapshotWorktreeFiles(cwd.path);
+      expect(
+        changedWorktreePaths(cwd.path, before, after),
+        contains(p.normalize(testFile.path)),
+      );
     });
 
     test('truncated worktree snapshot fails closed', () {

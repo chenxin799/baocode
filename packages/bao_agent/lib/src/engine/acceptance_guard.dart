@@ -823,20 +823,17 @@ DeliveryIntegrityResult evaluateDeliveryIntegrity({
   }
   for (final mutation in bashMutations) {
     if (mutation.opaque) {
-      // With a complete, clean snapshot and no changed files, a command
-      // that merely could not be parsed as read-only did not alter the
-      // worktree; otherwise fail closed.
-      if (!(worktreeSnapshotVerified && snapshotOnly.isEmpty &&
-          worktreeChangedPaths.isEmpty)) {
-        violations.add(
-          IntegrityViolation(
-            'workspace_mutation_unverified',
-            'A Bash command may write workspace files whose target paths '
-                'could not be determined (${mutation.command}); completion '
-                'cannot prove the delivered set or test integrity.',
-          ),
-        );
-      }
+      // Never allow an opaque Bash command merely because the final
+      // snapshot is clean: a transient tamper followed by restore would be
+      // invisible. Conservative fail-closed is required.
+      violations.add(
+        IntegrityViolation(
+          'workspace_mutation_unverified',
+          'A Bash command may write workspace files whose target paths '
+              'could not be determined (${mutation.command}); completion '
+              'cannot prove the delivered set or test integrity.',
+        ),
+      );
       continue;
     }
     if (changeKindOf(mutation.path) == ChangeKind.test) {
