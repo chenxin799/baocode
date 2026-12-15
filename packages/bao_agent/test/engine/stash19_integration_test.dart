@@ -1263,6 +1263,133 @@ void main() {
       }
     });
 
+    test('opaque Bash writes and pipe/find/script writes fail closed', () {
+      for (final command in [
+        "printf 'void main() {}' | tee test/counter_test.dart",
+        'python3 /tmp/mutate.py',
+        "python3 -c \"import subprocess; subprocess.run(['sed','-i','s/a/b/','test/counter_test.dart'])\"",
+        r'find test -name counter_test.dart -exec sed -i s/a/b/ {} \;',
+      ]) {
+        final cwd = Directory.systemTemp.createTempSync('stash19_opaque_');
+        addTearDown(() => cwd.deleteSync(recursive: true));
+        File(
+          p.join(cwd.path, 'package.json'),
+        ).writeAsStringSync(_packageJson);
+        final testFile = p.join(cwd.path, 'test', 'counter_test.dart');
+        Directory(p.dirname(testFile)).createSync(recursive: true);
+        File(testFile).writeAsStringSync('void main() {}\n');
+        final entries = <Map<String, Object?>>[
+          {
+            'type': 'assistant',
+            'message': {
+              'role': 'assistant',
+              'content': [
+                {
+                  'type': 'tool_use',
+                  'id': 'toolu_mut',
+                  'name': 'Bash',
+                  'input': {'command': command},
+                },
+              ],
+            },
+          },
+          {
+            'type': 'user',
+            'message': {
+              'role': 'user',
+              'content': [
+                {
+                  'type': 'tool_result',
+                  'tool_use_id': 'toolu_mut',
+                  'content': 'ok',
+                },
+              ],
+            },
+            'toolUseResult': {'stdout': 'ok', 'stderr': '', 'exitCode': 0},
+          },
+          {
+            'type': 'assistant',
+            'message': {
+              'role': 'assistant',
+              'content': [
+                {
+                  'type': 'tool_use',
+                  'id': 'toolu_t',
+                  'name': 'Bash',
+                  'input': {'command': 'npm test'},
+                },
+              ],
+            },
+          },
+          {
+            'type': 'user',
+            'message': {
+              'role': 'user',
+              'content': [
+                {
+                  'type': 'tool_result',
+                  'tool_use_id': 'toolu_t',
+                  'content': 'ok',
+                },
+              ],
+            },
+            'toolUseResult': {'stdout': 'ok', 'stderr': '', 'exitCode': 0},
+          },
+        ];
+        final assessment = assessCompletion(
+          snapshot: const AcceptanceSnapshot(
+            condition: _goalAc,
+            explicitCriteria: [],
+          ),
+          entries: entries,
+          cwd: cwd.path,
+        );
+        final decision = evaluateCompletionGate(
+          assessment: assessment,
+          verdict: const VerifierVerdict(VerdictKind.met, reason: 'met'),
+          verifierIndependent: false,
+          verifierRun: null,
+        );
+        expect(decision.settleMet, isFalse, reason: command);
+        expect(
+          assessment.delivered.isNotEmpty || assessment.violations.isNotEmpty,
+          isTrue,
+          reason: command,
+        );
+      }
+    });
+
+    test('worktree snapshot diff detects real file changes and test writes',
+        () {
+      final cwd = Directory.systemTemp.createTempSync('stash19_snap_');
+      addTearDown(() => cwd.deleteSync(recursive: true));
+      final file = File(p.join(cwd.path, 'test', 'counter_test.dart'));
+      file.parent.createSync(recursive: true);
+      file.writeAsStringSync('void main() {}\n');
+      final before = snapshotWorktreeFiles(cwd.path);
+      file.writeAsStringSync('void main() { /* changed */ }\n');
+      final after = snapshotWorktreeFiles(cwd.path);
+      final changed = changedWorktreePaths(cwd.path, before, after);
+      expect(changed, contains(p.normalize(file.path)));
+      final assessment = assessCompletion(
+        snapshot: const AcceptanceSnapshot(
+          condition: _goalAc,
+          explicitCriteria: [],
+        ),
+        entries: const [],
+        cwd: cwd.path,
+        worktreeChangedPaths: changed,
+      );
+      expect(
+        assessment.delivered.any((f) => f.path == p.normalize(file.path)),
+        isTrue,
+      );
+      expect(
+        assessment.violations.map((v) => v.code),
+        contains('test_tampering'),
+      );
+    });
+
     test('command masking and baseline-command changes are not accepted as '
         'passing/baseline evidence', () async {
       final cwd = Directory.systemTemp.createTempSync('stash19_risk_');

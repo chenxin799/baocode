@@ -1937,6 +1937,7 @@ class AgentEngine {
   AcceptanceSnapshot? _acceptanceSnapshot;
   int _goalStartIndex = 0;
   List<TestFailureRecord> _goalBaselineFailures = const [];
+  WorktreeFileSnapshot? _goalWorktreeBaseline;
   RepairBudget _repairBudget = RepairBudget();
   Future<void> _goalCheckTail = Future<void>.value();
   VerifierRunReport? _lastVerifierRun;
@@ -2070,6 +2071,7 @@ class AgentEngine {
       session.store.chain,
       beforeIndex: _goalStartIndex,
     );
+    _goalWorktreeBaseline = snapshotWorktreeFiles(session.cwd);
     _repairBudget = RepairBudget();
     _lastVerifierRun = null;
     _lastVerifierIndependent = false;
@@ -2161,6 +2163,7 @@ class AgentEngine {
     _acceptanceSnapshot = null;
     _goalStartIndex = 0;
     _goalBaselineFailures = const [];
+    _goalWorktreeBaseline = null;
     _repairBudget = RepairBudget();
     _lastVerifierRun = null;
     _lastVerifierIndependent = false;
@@ -2268,6 +2271,13 @@ class AgentEngine {
       session,
       cwd: session.cwd,
     );
+    final worktreeChanged = _goalWorktreeBaseline == null
+        ? const <String>[]
+        : changedWorktreePaths(
+            session.cwd,
+            _goalWorktreeBaseline!,
+            snapshotWorktreeFiles(session.cwd),
+          );
     final assessment = assessCompletion(
       snapshot: snapshot,
       entries: session.store.chain,
@@ -2276,6 +2286,7 @@ class AgentEngine {
       currentCondition: condition,
       baselineFailures: _goalBaselineFailures,
       deliveryLedger: ledger,
+      worktreeChangedPaths: worktreeChanged,
     );
     final requiresIndependent = assessment.requiresIndependentVerifier;
     final envSubagent =
@@ -2559,6 +2570,7 @@ class AgentEngine {
       session.store.chain,
       beforeIndex: _goalStartIndex,
     );
+    _goalWorktreeBaseline = snapshotWorktreeFiles(session.cwd);
     _repairBudget = RepairBudget();
     _lastVerifierRun = null;
     _lastVerifierIndependent = false;

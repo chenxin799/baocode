@@ -382,30 +382,309 @@ bool _looksLikeScriptWrite(String text) => RegExp(
   r'write_text|write_bytes|writeFile|writeFileSync|'
   r'File\([^)]*\)\.writeAsString|open\([^)]*[\x27\x22][wa]|'
   r'fs\.write|\.write\(|unlink|os\.remove|shutil|os\.rename|'
-  r'apply_patch|patch -p',
+  r'subprocess|os\.system|os\.popen|child_process|execSync|spawnSync|'
+  r'exec\(|eval\(|Runtime\.getRuntime|apply_patch|patch -p',
   caseSensitive: false,
 ).hasMatch(text);
+
+List<String> _commandSegments(String command) => [
+  for (final segment in command.split(
+    RegExp(r'\s*(?:&&|\|\||\||;|\n)\s*'),
+  ))
+    if (segment.trim().isNotEmpty) segment.trim(),
+];
+
+bool _isInterpreterHead(String head) => const {
+  'python',
+  'python3',
+  'node',
+  'perl',
+  'ruby',
+  'lua',
+  'php',
+  'dart',
+  'sh',
+  'bash',
+}.contains(head);
+
+/// Whether one shell segment is provably non-mutating (a read-only utility
+/// or a recognized test/analyze command). Anything else can write files and
+/// must fail closed unless its write targets were parsed.
+bool _provablyReadOnlySegment(String segment) {
+  final tokens = _shellTokens(segment);
+  if (tokens.isEmpty) return true;
+  final head = tokens.first.split('/').last;
+  final args = tokens.skip(1).toList();
+  if (_isInterpreterHead(head)) {
+    if (args.isNotEmpty &&
+        args.every(
+          (arg) =>
+              arg == '--version' || arg == '-V' || arg == '--help' || arg == '-h',
+        )) {
+      return true;
+    }
+    if ((head == 'python' || head == 'python3') &&
+        args.length >= 2 &&
+        args[0] == '-m' &&
+        const {'unittest', 'pytest'}.contains(args[1])) {
+      return true;
+    }
+    if (head == 'node' && args.contains('--test')) return true;
+    if (head == 'dart' && args.isNotEmpty && const {'test', 'analyze'}.contains(args.first)) {
+      return true;
+    }
+    return false;
+  }
+  switch (head) {
+    case 'ls':
+    case 'cat':
+    case 'head':
+    case 'tail':
+    case 'grep':
+    case 'rg':
+    case 'ag':
+    case 'pwd':
+    case 'echo':
+    case 'printf':
+    case 'wc':
+    case 'sort':
+    case 'uniq':
+    case 'diff':
+    case 'stat':
+    case 'file':
+    case 'which':
+    case 'basename':
+    case 'dirname':
+    case 'realpath':
+    case 'readlink':
+    case 'sleep':
+    case 'true':
+    case 'false':
+    case 'test':
+    case '[':
+    case 'seq':
+    case 'date':
+    case 'env':
+    case 'printenv':
+    case 'cd':
+    case 'export':
+    case 'set':
+      return true;
+    case 'find':
+      return !args.any(
+        (arg) =>
+            arg == '-exec' ||
+            arg == '-execdir' ||
+            arg == '-delete' ||
+            arg == '-ok' ||
+            arg == '-fprint' ||
+            arg == '-fprintf' ||
+            arg == '-fls',
+      );
+    case 'sed':
+      return !args.any(
+        (arg) => arg == '-i' || arg.startsWith('-i') || arg == '--in-place',
+      );
+    case 'awk':
+      return !args.any(
+        (arg) => arg == '-i' || arg == 'inplace' || arg.contains('inplace'),
+      );
+    case 'git':
+      final sub = args.isEmpty ? '' : args.first;
+      return const {
+        'status',
+        'log',
+        'diff',
+        'show',
+        'rev-parse',
+        'ls-files',
+        'blame',
+        'describe',
+        'remote',
+        'branch',
+      }.contains(sub) &&
+          !args.any((arg) => arg == '-D' || arg == '-d' || arg == '-m');
+    case 'npm':
+      if (args.isEmpty) return false;
+      if (args.first == 'test') return true;
+      if (args.first == 'run' && args.length >= 2 && args[1] == 'test') {
+        return true;
+      }
+      return const {
+        'ls',
+        'list',
+        'view',
+        'outdated',
+        '--version',
+      }.contains(args.first);
+    case 'flutter':
+      return args.isNotEmpty &&
+          const {
+            'test',
+            'analyze',
+            'doctor',
+            'devices',
+            '--version',
+          }.contains(args.first);
+    case 'pytest':
+      return true;
+    case 'cargo':
+      return args.isNotEmpty && args.first == 'test';
+    case 'go':
+      return args.isNotEmpty && args.first == 'test';
+    case 'make':
+      return args.isNotEmpty && args.first == 'test';
+    case 'perl':
+    case 'ruby':
+    case 'lua':
+    case 'php':
+      return false;
+    case 'dart':
+      return false;
+    default:
+      return false;
+  }
+}
 
 /// Whether a Bash command appears to write files through an interpreter or
 /// construct whose exact target paths could not be parsed. Such writes must
 /// fail closed instead of being treated as read-only.
 bool bashHasOpaqueWrite(String command) {
-  final interpreter = RegExp(
-    r'(^|[\s;&|])(?:python3?|node|perl|ruby|dart|sh|bash)(?=\s|$)',
-  ).hasMatch(command);
-  final inline = command.contains('<<') ||
-      RegExp(r'(?:^|\s)-(?:c|e|-)\b').hasMatch(command) ||
-      RegExp(r'\s-\s').hasMatch(command);
-  if (interpreter && inline && _looksLikeScriptWrite(command)) return true;
-  if (RegExp(r'\b(?:dd|install|patch|xargs)\b').hasMatch(command) &&
-      RegExp(r'>|\bof=|--in-place').hasMatch(command)) {
-    return true;
-  }
-  if (RegExp(r'\bperl\b|\bruby\b').hasMatch(command) &&
-      RegExp(r'\s-[a-z]*i').hasMatch(command)) {
-    return true;
+  for (final segment in _commandSegments(command)) {
+    final tokens = _shellTokens(segment);
+    if (tokens.isEmpty) continue;
+    final head = tokens.first.split('/').last;
+    if (_isInterpreterHead(head)) {
+      if (!_provablyReadOnlySegment(segment) ||
+          _looksLikeScriptWrite(command)) {
+        return true;
+      }
+      continue;
+    }
+    if (head == 'find' &&
+        tokens.any(
+          (arg) =>
+              arg == '-exec' ||
+              arg == '-execdir' ||
+              arg == '-delete' ||
+              arg == '-ok' ||
+              arg == '-fprint' ||
+              arg == '-fprintf' ||
+              arg == '-fls',
+        )) {
+      return true;
+    }
+    if (head == 'xargs') return true;
+    if ((head == 'perl' || head == 'ruby') &&
+        tokens.any((arg) => RegExp(r'^-[a-z]*i').hasMatch(arg))) {
+      return true;
+    }
   }
   return false;
+}
+
+/// A bounded content snapshot of a worktree: relative path to digest. Used
+/// by the goal lifecycle to detect real workspace changes (including Bash
+/// writes) independently of command-text heuristics.
+class WorktreeFileSnapshot {
+  const WorktreeFileSnapshot(this.files, {this.truncated = false});
+
+  final Map<String, String> files;
+  final bool truncated;
+}
+
+WorktreeFileSnapshot snapshotWorktreeFiles(
+  String cwd, {
+  int maxFiles = 8000,
+  int maxTotalBytes = 64 * 1024 * 1024,
+}) {
+  final root = Directory(p.normalize(p.absolute(cwd)));
+  final files = <String, String>{};
+  if (!root.existsSync()) return const WorktreeFileSnapshot({});
+  var truncated = false;
+  var hashedBytes = 0;
+  const skippedDirs = {
+    '.git',
+    '.dart_tool',
+    'build',
+    'node_modules',
+    '.venv',
+    '__pycache__',
+    '.idea',
+    '.gradle',
+  };
+
+  void walk(Directory dir) {
+    if (files.length >= maxFiles) {
+      truncated = true;
+      return;
+    }
+    List<FileSystemEntity> entries;
+    try {
+      entries = dir.listSync(followLinks: false)
+        ..sort((a, b) => a.path.compareTo(b.path));
+    } on FileSystemException {
+      return;
+    }
+    for (final entity in entries) {
+      if (files.length >= maxFiles) {
+        truncated = true;
+        return;
+      }
+      final name = p.basename(entity.path);
+      if (entity is Directory) {
+        if (skippedDirs.contains(name)) continue;
+        walk(entity);
+        continue;
+      }
+      if (entity is! File) continue;
+      final rel = p
+          .relative(entity.path, from: root.path)
+          .replaceAll(r'\', '/');
+      try {
+        final stat = entity.statSync();
+        final size = stat.size;
+        String digest;
+        if (size > 2 * 1024 * 1024 || hashedBytes + size > maxTotalBytes) {
+          digest = 'stat:$size:${stat.modified.microsecondsSinceEpoch}';
+          truncated = true;
+        } else {
+          final bytes = entity.readAsBytesSync();
+          hashedBytes += bytes.length;
+          digest = '${bytes.length}:${crypto.sha256.convert(bytes)}';
+        }
+        files[rel] = digest;
+      } on FileSystemException {
+        // A vanished/unreadable file is not part of the snapshot.
+      }
+    }
+  }
+
+  walk(root);
+  return WorktreeFileSnapshot(files, truncated: truncated);
+}
+
+/// The absolute paths that were created, changed or removed between two
+/// worktree snapshots.
+List<String> changedWorktreePaths(
+  String cwd,
+  WorktreeFileSnapshot before,
+  WorktreeFileSnapshot after,
+) {
+  final root = p.normalize(p.absolute(cwd));
+  final paths = <String>{};
+  for (final entry in after.files.entries) {
+    if (before.files[entry.key] != entry.value) {
+      paths.add(p.normalize(p.join(root, entry.key)));
+    }
+  }
+  for (final key in before.files.keys) {
+    if (!after.files.containsKey(key)) {
+      paths.add(p.normalize(p.join(root, key)));
+    }
+  }
+  final sorted = paths.toList()..sort();
+  return sorted;
 }
 
 /// The workspace paths a Bash [command] likely writes, from its syntax
@@ -439,12 +718,18 @@ List<String> bashWriteTargets(String command) {
   ).allMatches(command)) {
     add(match.group(1)!);
   }
-  final segments = command.split(RegExp(r'\s*(?:&&|;|\|\|)\s*'));
+  final segments = _commandSegments(command);
   for (final segment in segments) {
     final tokens = _shellTokens(segment);
     if (tokens.isEmpty) continue;
     final head = tokens.first.split('/').last;
     final args = tokens.skip(1).toList();
+    if (head == 'tee') {
+      for (final arg in args) {
+        if (!arg.startsWith('-')) add(arg);
+      }
+      continue;
+    }
     switch (head) {
       case 'sed':
         final inPlace = args.any(
@@ -524,7 +809,9 @@ List<BashWorkspaceMutation> extractBashWorkspaceMutations(
     final command = call.command.trim();
     if (command.isEmpty) continue;
     final targets = bashWriteTargets(command);
-    if (targets.isEmpty && bashHasOpaqueWrite(command)) {
+    final provablyReadOnly =
+        _commandSegments(command).every(_provablyReadOnlySegment);
+    if (targets.isEmpty && (bashHasOpaqueWrite(command) || !provablyReadOnly)) {
       final synthetic = p.join(root, '<bash-write>.dart');
       if (seen.add(synthetic)) {
         out.add(

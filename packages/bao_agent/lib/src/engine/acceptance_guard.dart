@@ -768,6 +768,7 @@ CompletionAssessment assessCompletion({
   List<TestEvidence>? claimedEvidence,
   DeliveryLedger? deliveryLedger,
   List<String>? claimedDelivered,
+  List<String> worktreeChangedPaths = const [],
 }) {
   final changes = extractFileChanges(entries, fromIndex: sinceIndex, cwd: cwd);
   final delivered = extractDeliveredFiles(
@@ -787,11 +788,39 @@ CompletionAssessment assessCompletion({
     0,
     (latest, index) => index > latest ? index : latest,
   );
+  // Real workspace snapshot diffs (when a goal baseline snapshot exists)
+  // are authoritative for changes made by Bash/scripts the command-text
+  // parser cannot see.
+  final recordedPaths = {for (final change in changes) change.path};
+  final snapshotOnly = <String>[];
+  final deliveredPaths = {for (final file in delivered) file.path};
+  for (final raw in worktreeChangedPaths) {
+    final abs = p.normalize(
+      p.isAbsolute(raw) || cwd.isEmpty ? raw : p.join(cwd, raw),
+    );
+    if (!deliveredPaths.add(abs)) continue;
+    delivered.add(
+      DeliveredFile(path: abs, kind: changeKindOf(abs), edits: 1),
+    );
+    if (!recordedPaths.contains(abs)) snapshotOnly.add(abs);
+  }
   final config = ProjectTestConfig.detect(
     cwd,
     deliveredPaths: [for (final file in delivered) file.path],
   );
   final violations = <IntegrityViolation>[];
+  for (final abs in snapshotOnly) {
+    if (changeKindOf(abs) == ChangeKind.test) {
+      violations.add(
+        IntegrityViolation(
+          'test_tampering',
+          'Test file ${p.relative(abs, from: cwd)} changed in the worktree '
+              'outside recorded Edit/Write calls.',
+          files: [abs],
+        ),
+      );
+    }
+  }
   final criteria = <DoneCriterion>[
     for (final line in snapshot.condition.split(RegExp(r'\r?\n')))
       if (line.contains('⟦check:'))
