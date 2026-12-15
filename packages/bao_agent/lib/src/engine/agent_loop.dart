@@ -22,6 +22,7 @@ import 'reply_loop_guard.dart';
 import 'runaway_reminder.dart';
 import 'session.dart';
 import 'session_store.dart';
+import 'single_flight.dart';
 import 'transcript.dart';
 
 /// The tools an agent has, by name.
@@ -242,6 +243,11 @@ class AgentLoop {
   /// stops a turn: it only decides whether to add one temporary reminder.
   final RunawayReminder _runaway = RunawayReminder();
 
+  /// Identical read-only calls in flight in this session's run share one
+  /// execution; nothing is kept once the flight ends.
+  final SingleFlightGroup<ToolOutput> _singleFlight =
+      SingleFlightGroup<ToolOutput>();
+
   /// Goal-turn state: whether the tool-less budget wrap-up already ran,
   /// and how many empty-final retries the accepted completion proposal
   /// has spent (at most one).
@@ -411,9 +417,8 @@ class AgentLoop {
   bool _endedInToolCalls() {
     for (final message in store.apiMessages().reversed) {
       if (message['role'] != 'assistant') continue;
-      return asList(message['content']).any(
-        (block) => asMap(block)['type'] == 'tool_use',
-      );
+      return asList(message['content'])
+          .any((block) => asMap(block)['type'] == 'tool_use');
     }
     return false;
   }
@@ -448,9 +453,7 @@ class AgentLoop {
     if (!isMain || session.goal == null) return null;
     final budget = session.goalBudget;
     if (budget == null || !budget.hasAny) return null;
-    return session
-        .goalBudgetStatusAt(session.goalClock())
-        .exhaustedDimension;
+    return session.goalBudgetStatusAt(session.goalClock()).exhaustedDimension;
   }
 
   /// The one tool-less request after a goal budget dimension is spent
@@ -1375,9 +1378,7 @@ class AgentLoop {
 
   int get _maxConcurrentTools {
     final fromEnv = asInt(session.environment['BAOCODE_MAX_CONCURRENT_TOOLS']);
-    return fromEnv != null && fromEnv > 0
-        ? fromEnv
-        : defaultMaxConcurrentTools;
+    return fromEnv != null && fromEnv > 0 ? fromEnv : defaultMaxConcurrentTools;
   }
 
   /// Runs [calls]: those that may run together at once, the others in
@@ -1488,50 +1489,101 @@ class AgentLoop {
       } else {
         var input = coerceInput(tool.inputSchema, call.input);
         input = _safelyMap(() => tool.observableInput(input, session)) ?? input;
-        final invalid =
-            validateSchema(tool.inputSchema, input) ??
-            await tool.validate(input, context);
-        if (invalid != null) {
-          output = ToolOutput.error(
-            '<tool_use_error>$invalid</tool_use_error>',
-          );
-        } else {
-          final verdict = await _authorize(tool, input, context);
-          switch (verdict) {
-            case PermissionAllow(:final updatedInput):
-              input = updatedInput ?? input;
-              call.input = input;
-              output = await _execute(tool, input, context);
-            case PermissionDeny(:final message, :final interrupt):
-              denials.add({
-                'tool_name': tool.name,
-                'tool_use_id': call.id,
-                'tool_input': input,
-              });
-              session.hooks.notify(HookEvent.permissionDenied, {
-                ..._who,
-                'tool_name': tool.name,
-                'tool_input': input,
-                'tool_use_id': call.id,
-                'reason': message,
-                'mcp_server': ?_mcpServer(tool),
-              }, query: tool.name);
-              session.emitSystem('permission_denied', {
-                'tool_use_id': call.id,
-                'tool_name': tool.name,
-                'message': message,
-              });
-              output = ToolOutput(message, isError: true);
-              if (interrupt) cancel.cancel('denied');
-              if (tool.endsTurnWhenDenied && verdict.reasonType == 'user') {
-                _endsTurn = true;
-              }
-            default:
-              output = ToolOutput.error('Permission was not granted.');
+        // Join before the first await: every call of a shard is registered
+        // before any of them reaches execution, so identical calls share it
+        // deterministically.
+        final ticket = _canJoinInFlight(tool, input)
+            ? _singleFlight.join(
+                key: singleFlightKey(
+                  sessionId: session.sessionId,
+                  toolName: tool.name,
+                  input: input,
+                  cwd: context.cwd,
+                ),
+                waiterId: call.id,
+                turnCancel: cancel,
+                waiterCancel: context.cancel,
+              )
+            : null;
+        try {
+          final invalid =
+              validateSchema(tool.inputSchema, input) ??
+              await tool.validate(input, context);
+          if (invalid != null) {
+            ticket?.abandon();
+            output = ToolOutput.error(
+              '<tool_use_error>$invalid</tool_use_error>',
+            );
+          } else {
+            PermissionDecision? sharedAllow;
+            if (ticket != null) {
+              sharedAllow = await _inFlightAllow(tool, input, context);
+              if (sharedAllow == null) ticket.abandon();
+            }
+            final verdict =
+                sharedAllow ?? await _authorize(tool, input, context);
+            switch (verdict) {
+              case PermissionAllow(:final updatedInput):
+                input = updatedInput ?? input;
+                call.input = input;
+                if (ticket != null && sharedAllow != null) {
+                  final key = singleFlightKey(
+                    sessionId: session.sessionId,
+                    toolName: tool.name,
+                    input: input,
+                    cwd: context.cwd,
+                  );
+                  if (key == ticket.key) {
+                    output = await _runShared(
+                      tool,
+                      input,
+                      context,
+                      call,
+                      ticket,
+                    );
+                  } else {
+                    ticket.abandon();
+                    output = await _execute(tool, input, context);
+                  }
+                } else {
+                  output = await _execute(tool, input, context);
+                }
+              case PermissionDeny(:final message, :final interrupt):
+                ticket?.abandon();
+                denials.add({
+                  'tool_name': tool.name,
+                  'tool_use_id': call.id,
+                  'tool_input': input,
+                });
+                session.hooks.notify(HookEvent.permissionDenied, {
+                  ..._who,
+                  'tool_name': tool.name,
+                  'tool_input': input,
+                  'tool_use_id': call.id,
+                  'reason': message,
+                  'mcp_server': ?_mcpServer(tool),
+                }, query: tool.name);
+                session.emitSystem('permission_denied', {
+                  'tool_use_id': call.id,
+                  'tool_name': tool.name,
+                  'message': message,
+                });
+                output = ToolOutput(message, isError: true);
+                if (interrupt) cancel.cancel('denied');
+                if (tool.endsTurnWhenDenied && verdict.reasonType == 'user') {
+                  _endsTurn = true;
+                }
+              default:
+                ticket?.abandon();
+                output = ToolOutput.error('Permission was not granted.');
+            }
+            if (verdict is PermissionDeny && verdict.reasonType == 'hookStop') {
+              stop = true;
+            }
           }
-          if (verdict is PermissionDeny && verdict.reasonType == 'hookStop') {
-            stop = true;
-          }
+        } on Object {
+          ticket?.abandon();
+          rethrow;
         }
       }
     } on Cancelled {
@@ -1545,7 +1597,8 @@ class AgentLoop {
     _appendResult(call, output);
     final reminder = _runaway.observe(
       RunawayObservation(
-        actionKey: '${tool?.name ?? call.name}\x00${actionFingerprint(call.input)}',
+        actionKey:
+            '${tool?.name ?? call.name}\x00${actionFingerprint(call.input)}',
         toolName: tool?.name ?? call.name,
         input: call.input,
         outputText: output.text,
@@ -1556,6 +1609,85 @@ class AgentLoop {
     );
     if (reminder != null) _appendUser(reminder, meta: true);
     return stop;
+  }
+
+  /// Whether [tool] explicitly opted in to in-flight sharing for [input],
+  /// with no hook that could see or change each call.
+  bool _canJoinInFlight(Tool tool, Map<String, Object?> input) {
+    if (!_safely(() => tool.allowsInFlightSharing(input))) return false;
+    if (tool.requiresUserInteraction || tool.changesMode) return false;
+    return !_hasPerCallHooks;
+  }
+
+  bool get _hasPerCallHooks =>
+      session.hooks.has(HookEvent.preToolUse) ||
+      session.hooks.has(HookEvent.postToolUse) ||
+      session.hooks.has(HookEvent.postToolUseFailure) ||
+      session.hooks.has(HookEvent.permissionRequest);
+
+  /// Sharing needs a permission answer that needs no user, classifier or
+  /// hook: a static allow, reused as the call's verdict so the permission
+  /// check is not run twice. Anything else runs each call on its own.
+  Future<PermissionAllow?> _inFlightAllow(
+    Tool tool,
+    Map<String, Object?> input,
+    ToolContext context,
+  ) async {
+    if (_hasPerCallHooks) return null;
+    try {
+      final verdict = await session.permissions.check(tool, input, context);
+      if (verdict is! PermissionAllow || _hasPerCallHooks) return null;
+      return verdict;
+    } on Object {
+      return null;
+    }
+  }
+
+  /// Runs [tool] once for [ticket]'s flight and marks a result that was
+  /// shared with its origin and the calls it was shared with.
+  Future<ToolOutput> _runShared(
+    Tool tool,
+    Map<String, Object?> input,
+    ToolContext context,
+    _Call call,
+    SingleFlightWaiter<ToolOutput> ticket,
+  ) async {
+    final outcome = await ticket.run((flightCancel) {
+      final sharedContext = ToolContext(
+        session: session,
+        run: run,
+        toolUseId: call.id,
+        cancel: flightCancel,
+      );
+      return _execute(tool, input, sharedContext);
+    });
+    final participants = outcome.participants;
+    if (!outcome.shared && participants.length <= 1) return outcome.value;
+    final origin = outcome.originToolUseId;
+    final others = [
+      for (final id in participants)
+        if (id != origin) id,
+    ];
+    final marker = <String, Object?>{
+      'sharedInFlight': true,
+      'originToolUseId': origin,
+      if (outcome.shared) 'sharedFromToolUseId': origin,
+      if (others.isNotEmpty) 'sharedWithToolUseIds': others,
+    };
+    final result = switch (outcome.value.result) {
+      final Map map => <String, Object?>{
+        for (final MapEntry(:key, :value) in map.entries) '$key': value,
+        ...marker,
+      },
+      null => marker,
+      final other => <String, Object?>{...marker, 'value': other},
+    };
+    return ToolOutput(
+      outcome.value.content,
+      isError: outcome.value.isError,
+      result: result,
+      followUp: outcome.value.followUp,
+    );
   }
 
   Future<ToolOutput> _execute(

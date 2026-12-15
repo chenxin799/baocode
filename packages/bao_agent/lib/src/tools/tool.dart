@@ -92,6 +92,20 @@ abstract class Tool {
   /// Whether calls of it may run at once with other such calls.
   bool isConcurrencySafe(Map<String, Object?> input) => isReadOnly(input);
 
+  /// Tools whose calls were reviewed as read-only, without side effects
+  /// and safe to share one in-flight execution with an identical call in
+  /// the same session. Conservative on purpose: Bash, edits, agents and
+  /// MCP tools are never here.
+  static const inFlightShareableTools = {'Read', 'Glob'};
+
+  /// Whether a call with [input] may share one in-flight execution with
+  /// another identical call. Explicit opt-in only, and the tool must
+  /// itself declare the call read-only and concurrency-safe.
+  bool allowsInFlightSharing(Map<String, Object?> input) =>
+      inFlightShareableTools.contains(name) &&
+      isReadOnly(input) &&
+      isConcurrencySafe(input);
+
   /// Whether the model is offered it at all.
   bool isEnabled(AgentSession session) => true;
 
