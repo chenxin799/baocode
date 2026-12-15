@@ -5,15 +5,18 @@ import 'dart:io';
 import 'package:path/path.dart' as p;
 
 import '../config/extensions.dart';
+import '../engine/acceptance_guard.dart';
 import '../engine/agent_loop.dart';
-import '../engine/done_checks.dart';
 import '../engine/agent_run.dart';
+import '../engine/done_checks.dart';
+import '../engine/risk_test_matrix.dart';
 import '../engine/session.dart';
 import '../engine/session_store.dart';
 import '../engine/tasks.dart';
 import '../engine/worktrees.dart';
 import '../hooks/hooks.dart';
 import '../permissions/decision.dart';
+import '../permissions/shell_command.dart';
 import '../util/cancel.dart';
 import '../util/ids.dart';
 import '../util/json.dart';
@@ -66,8 +69,7 @@ class _ReadOnlyTool extends Tool {
   bool isReadOnly(Map<String, Object?> input) => inner.isReadOnly(input);
 
   @override
-  bool isConcurrencySafe(Map<String, Object?> input) =>
-      inner.isReadOnly(input);
+  bool isConcurrencySafe(Map<String, Object?> input) => inner.isReadOnly(input);
 
   @override
   bool isEnabled(AgentSession session) => inner.isEnabled(session);
@@ -91,10 +93,8 @@ class _ReadOnlyTool extends Tool {
   ) => inner.observableInput(input, session);
 
   @override
-  Future<String?> validate(
-    Map<String, Object?> input,
-    ToolContext context,
-  ) => inner.validate(input, context);
+  Future<String?> validate(Map<String, Object?> input, ToolContext context) =>
+      inner.validate(input, context);
 
   @override
   Future<PermissionDecision> checkPermissions(
@@ -656,8 +656,8 @@ class SubagentOutcome {
     final stored = job._doneChecks;
     final ({List<DoneCheckResult> checks, String? precheck}) resolved =
         stored == null
-            ? job._preparePrecheckSync()
-            : (checks: stored, precheck: job._precheck);
+        ? job._preparePrecheckSync()
+        : (checks: stored, precheck: job._precheck);
     final checks = resolved.checks;
     final precheck = resolved.precheck;
     final failed = _failedMachineChecks(checks);
@@ -673,7 +673,16 @@ class SubagentOutcome {
         'failed_criteria': [for (final check in failed) check.criterion],
       },
       'user_words': ?job.userWords,
+      if (job._riskMatrix case final matrix?)
+        'risk_test_matrix': matrix.toJson(),
+      if (job._completionRejection case final rejection?) ...{
+        'completion_rejected': true,
+        'rejection_reasons': rejection,
+      },
     };
+    final rejectionDirective = job._completionRejection == null
+        ? null
+        : '完成被拒绝，不能被标记为通过：\n${job._completionRejection!.map((r) => '- $r').join('\n')}';
     final structured = {
       'status': result.ok ? 'completed' : result.reason,
       'agentId': job.agentId,
@@ -690,6 +699,7 @@ class SubagentOutcome {
       if (job.worktree case final worktree?) ...Worktrees.toJson(worktree),
       ...precheckFields,
     };
+    final rejected = job._completionRejection?.isNotEmpty ?? false;
     if (!result.ok && result.reason != 'max_turns') {
       final message =
           result.error ??
@@ -697,21 +707,26 @@ class SubagentOutcome {
               ? '[Request interrupted by user for tool use]'
               : 'The agent stopped before it finished (${result.reason}).');
       return ToolOutput.error(
-        directive == null ? message : '$message\n\n$directive',
+        [message, ?directive, ?rejectionDirective].join('\n\n'),
         result: structured,
       );
     }
-    return ToolOutput([
-      {
-        'type': 'text',
-        'text': [
-          ?worktreeNote,
-          handBack(text.isEmpty ? '(The agent gave no report.)' : text),
-          ?precheck,
-          ?directive,
-        ].join('\n\n'),
-      },
-    ], isError: failed.isNotEmpty, result: structured);
+    return ToolOutput(
+      [
+        {
+          'type': 'text',
+          'text': [
+            ?worktreeNote,
+            handBack(text.isEmpty ? '(The agent gave no report.)' : text),
+            ?precheck,
+            ?directive,
+            ?rejectionDirective,
+          ].join('\n\n'),
+        },
+      ],
+      isError: failed.isNotEmpty || rejected,
+      result: structured,
+    );
   }
 }
 
@@ -780,6 +795,12 @@ class SubagentJob {
   /// precheck section made from them, kept for [SubagentOutcome.output].
   List<DoneCheckResult>? _doneChecks;
   String? _precheck;
+
+  /// The risk test matrix of its delivery, and any integrity reason its
+  /// completion report is rejected (weakened tests/assertions or a verifier
+  /// that wrote).
+  RiskTestMatrix? _riskMatrix;
+  List<String>? _completionRejection;
 
   /// The folder machine checks run against: its worktree when kept, else
   /// the folder of the dispatch.
@@ -926,10 +947,9 @@ class SubagentJob {
       agentId: agentId,
       parentToolUseId: toolUseId,
       agentType: agent.name,
-      modeOverride: _isVerifier(agent)
-          ? 'dontAsk'
-          : agent.permissionMode,
+      modeOverride: _isVerifier(agent) ? 'dontAsk' : agent.permissionMode,
       readOnly: _isVerifier(agent),
+      independent: _isVerifier(agent),
       readFiles: parentReads.copy(),
       cwd: worktree?.path,
       effort: effort,
@@ -1028,6 +1048,35 @@ class SubagentJob {
       ..tokens = run.tokens;
     final note = await _settleWorktree();
     final report = result.lastText;
+    // The risk test matrix and integrity guard for this delivery: recorded
+    // edits and Bash results only, never re-running commands.
+    final changes = extractFileChanges(store.chain, cwd: checkBase);
+    final lastEditIndex = changes.fold<int>(
+      0,
+      (latest, change) =>
+          change.entryIndex > latest ? change.entryIndex : latest,
+    );
+    final delivered = extractDeliveredFiles(store.chain, cwd: checkBase);
+    final evidence = markStaleEvidence(
+      extractTestEvidence(store.chain),
+      lastEditIndex,
+    );
+    _riskMatrix = RiskTestMatrix.build(
+      delivered: delivered,
+      config: ProjectTestConfig.detect(checkBase),
+      evidence: evidence,
+    );
+    final rejections = <String>[
+      for (final violation in detectTestTampering(changes))
+        '${violation.code}: ${violation.detail}',
+      if (_isVerifier(agent))
+        for (final write in verifierWriteDetails(
+          store.chain,
+          isReadOnlyCommand: isReadOnlyCommand,
+        ))
+          'read_only_bypass: the verifier wrote $write',
+    ];
+    _completionRejection = rejections.isEmpty ? null : rejections;
     // Machine precheck appended to the report, for foreground and background
     // alike; failed machine checks add the repair instruction.
     final prepared = await _preparePrecheck(store);

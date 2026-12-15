@@ -353,9 +353,14 @@ class SubagentGoalVerifier implements GoalVerifierPort {
 /// What the goal's verifier agent is told besides its own role.
 const goalVerifierAddendum =
     'You are checking whether a coding agent has met the goal its user set. '
-    'You may look at the project with the tools you have, which only read; '
-    'change nothing. Your last message must be one JSON object only, with '
-    'no other text and not your usual report: '
+    'You run in a clean context of your own and may look at the project '
+    'with the tools you have, which only read; change nothing. You are '
+    'given the user\'s acceptance criteria, the delivered files, the diff '
+    'of recorded edits and evidence references made by the producer\'s '
+    'tool runs: treat the producer\'s claims as unverified, never as proof, '
+    'and check them against the project and the cited evidence. Your last '
+    'message must be one JSON object only, with no other text and not your '
+    'usual report: '
     '{"verdict": "met", "reason": "the evidence that proves it"} when the '
     'goal is met; {"verdict": "not_met", "reason": "what is still missing", '
     '"gaps": ["each missing thing"]} when it is not; or '
@@ -364,6 +369,9 @@ const goalVerifierAddendum =
     'evidence, answer "inconclusive", never "met". Be strict.';
 
 String subagentGoalPrompt(String condition, String evidence) =>
-    'The goal:\n$condition\n\nThe evidence brief of the agent\'s work (its '
-    'own claims are not proof; check them against the project):\n\n'
+    'The goal:\n$condition\n\nThe verification bundle: the user\'s '
+    'acceptance criteria, delivered files, recorded-edit diff, risk test '
+    'matrix with evidence references, and the producer\'s claims (its own '
+    'claims are not proof; check them against the project and the cited '
+    'evidence):\n\n'
     '$evidence\n\nIs the goal met? Answer with the JSON verdict object only.';

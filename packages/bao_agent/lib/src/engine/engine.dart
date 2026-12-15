@@ -11,6 +11,7 @@ import '../config/memory.dart';
 import '../config/output_styles.dart';
 import '../config/settings.dart';
 import '../hooks/hooks.dart';
+import '../permissions/shell_command.dart';
 import '../prompts/system_prompt.dart';
 import '../prompts/task_prompts.dart';
 import '../tools/agent_tool.dart';
@@ -21,14 +22,16 @@ import '../tools/skill_tool.dart';
 import '../util/cancel.dart';
 import '../util/ids.dart';
 import '../util/json.dart';
+import 'acceptance_guard.dart';
 import 'agent_loop.dart';
 import 'agent_run.dart';
 import 'compaction.dart';
 import 'context.dart';
-import 'evidence_brief.dart';
 import 'goal_contract.dart';
 import 'goal_verifier.dart';
+import 'repair_budget.dart';
 import 'reply_fingerprint.dart';
+import 'risk_test_matrix.dart';
 import 'session.dart';
 import 'session_store.dart';
 import 'tasks.dart';
@@ -1580,8 +1583,7 @@ class AgentEngine {
         toInfo.contextWindow * 0.65;
     final crossModel = !toInfo.thinkingCompatibleWith(fromInfo);
     if (!crossModel && !overWaterline) return null;
-    final trimmed =
-        overWaterline && !toInfo.thinkingPrefixBinding
+    final trimmed = overWaterline && !toInfo.thinkingPrefixBinding
         ? ' Earlier images and long tool outputs will be trimmed from '
               'the request to fit the new context window.'
         : '';
@@ -1931,14 +1933,27 @@ class AgentEngine {
   /// agent instead of the small-model errand.
   static const goalVerifierEnv = 'BAOCODE_GOAL_VERIFIER';
 
+  AcceptanceSnapshot? _acceptanceSnapshot;
+  int _goalStartIndex = 0;
+  List<TestFailureRecord> _goalBaselineFailures = const [];
+  RepairBudget _repairBudget = RepairBudget();
+  Future<void> _goalCheckTail = Future<void>.value();
+  VerifierRunReport? _lastVerifierRun;
+  bool _lastVerifierIndependent = false;
+
   /// The verifier that settles goals: the injected one; else, when
-  /// [goalVerifierEnv] says `subagent`, the read-only `verifier` agent; else
-  /// the small-model errand over the session's `quickQuery`.
-  GoalVerifierPort get _goalVerifier =>
-      _injectedGoalVerifier ??
-      (session.environment[goalVerifierEnv]?.trim().toLowerCase() == 'subagent'
-          ? SubagentGoalVerifier(_runVerifierAgent)
-          : _quickGoalVerifier);
+  /// [goalVerifierEnv] says `subagent` or the completion needs the
+  /// independent verifier (code/test/config change or explicit AC), the
+  /// read-only `verifier` agent in a clean context; else the small-model
+  /// errand over the session's `quickQuery` (the low-cost factual path).
+  GoalVerifierPort _goalVerifierFor({required bool requiresIndependent}) {
+    if (_injectedGoalVerifier case final verifier?) return verifier;
+    final env = session.environment[goalVerifierEnv]?.trim().toLowerCase();
+    if (env == 'subagent' || requiresIndependent) {
+      return SubagentGoalVerifier(_runVerifierAgent);
+    }
+    return _quickGoalVerifier;
+  }
 
   /// Runs [agent] quietly, in don't-ask mode so that nothing but what its
   /// read-only tools may do goes through, and returns its last message.
@@ -1958,6 +1973,7 @@ class AgentEngine {
       agentType: agent.name,
       modeOverride: 'dontAsk',
       readOnly: true,
+      independent: true,
     )..quiet = true;
     final store = SessionStore(sessionId: session.sessionId, cwd: session.cwd);
     store.append({
@@ -1976,27 +1992,45 @@ class AgentEngine {
       model: model,
       maxTurns: maxTurns,
     ).runTurn(cancel);
+    final writeDetails = verifierWriteDetails(
+      store.chain,
+      isReadOnlyCommand: isReadOnlyCommand,
+    );
+    _lastVerifierRun = VerifierRunReport(
+      agentName: agent.name,
+      readOnly: run.readOnly && SubagentGoalVerifier.isReadOnly(agent),
+      cleanContext: run.isIndependentReadOnlyVerifier,
+      toolNames: [for (final tool in tools.tools) tool.name],
+      wrote: writeDetails.isNotEmpty,
+      writeDetails: writeDetails,
+      contextMessageCount: 1,
+    );
     if (result.reason == 'interrupted') throw Cancelled(cancel.reason);
+    if (writeDetails.isNotEmpty) {
+      throw StateError(
+        'The read-only verifier wrote during verification: '
+        '${writeDetails.join(', ')}',
+      );
+    }
     if (result.reason == 'error') {
       throw StateError(result.error ?? 'the verifier agent failed');
     }
     return result.lastText;
   }
 
-  GoalVerifierPort get _quickGoalVerifier =>
-      QuickQueryGoalVerifier(
-        ({
-          required String system,
-          required String prompt,
-          CancelToken? cancel,
-          int maxTokens = 600,
-        }) => session.quickQuery(
-          system: system,
-          prompt: prompt,
-          cancel: cancel,
-          maxTokens: maxTokens,
-        ),
-      );
+  GoalVerifierPort get _quickGoalVerifier => QuickQueryGoalVerifier(
+    ({
+      required String system,
+      required String prompt,
+      CancelToken? cancel,
+      int maxTokens = 600,
+    }) => session.quickQuery(
+      system: system,
+      prompt: prompt,
+      cancel: cancel,
+      maxTokens: maxTokens,
+    ),
+  );
 
   /// Sets [condition] as the session's goal: a Stop hook of the session's
   /// that checks it each time the agent would stop.
@@ -2011,6 +2045,15 @@ class AgentEngine {
     session.resetGoalProposal();
     session.goalBudgetExhausted = null;
     session.resetGoalCircuitBreaker();
+    _acceptanceSnapshot = AcceptanceSnapshot.fromCondition(condition);
+    _goalStartIndex = session.store.chain.length;
+    _goalBaselineFailures = extractBaselineFailures(
+      session.store.chain,
+      beforeIndex: _goalStartIndex,
+    );
+    _repairBudget = RepairBudget();
+    _lastVerifierRun = null;
+    _lastVerifierIndependent = false;
     session.hooks.sessionHooks
       ..removeWhere(
         (hook) => hook.source == 'sessionHook' && hook.event == HookEvent.stop,
@@ -2055,6 +2098,9 @@ class AgentEngine {
     bool sentinel = false,
     bool failed = false,
     String? reason,
+    bool needsHuman = false,
+    List<String> residualRisks = const [],
+    Map<String, Object?>? details,
   }) {
     final condition = session.goal;
     if (condition == null) return;
@@ -2066,7 +2112,16 @@ class AgentEngine {
       'met': met,
       if (sentinel) 'sentinel': true,
       if (failed) 'failed': true,
+      if (needsHuman) 'needsHuman': true,
+      'status': sentinel
+          ? (met ? 'cleared' : 'active')
+          : met
+          ? 'met'
+          : needsHuman
+          ? 'needs_human'
+          : 'failed',
       'reason': ?reason,
+      if (residualRisks.isNotEmpty) 'residualRisks': residualRisks,
       if (session.goalBudget case final budget?) 'budget': budget.toJson(),
       if (!sentinel) ...{
         'iterations': session.goalChecks,
@@ -2074,6 +2129,7 @@ class AgentEngine {
           'durationMs': DateTime.now().difference(at).inMilliseconds,
         'tokens': _tokensSoFar - session.goalTokensAtStart,
       },
+      ...?details,
     });
     session.goal = null;
     session.goalSetAt = null;
@@ -2083,25 +2139,32 @@ class AgentEngine {
     session.resetGoalProposal();
     session.goalBudgetExhausted = null;
     session.resetGoalCircuitBreaker();
+    _acceptanceSnapshot = null;
+    _goalStartIndex = 0;
+    _goalBaselineFailures = const [];
+    _repairBudget = RepairBudget();
+    _lastVerifierRun = null;
+    _lastVerifierIndependent = false;
   }
 
-  /// Runs the verifier on a bounded brief of the work; a failing verifier is
+  /// Runs the verifier on a bounded bundle of the work (AC, delivered
+  /// files, recorded-edit diff, risk test matrix and evidence references,
+  /// plus the bounded conversation brief); a failing verifier is
   /// inconclusive, never a pass and never an error that ends the turn as if
   /// the goal were done. Cancellation propagates.
   Future<VerifierVerdict> _verdictFor(
     String condition,
     CancelToken cancel,
-  ) async {
+    CompletionAssessment assessment, {
+    required bool requiresIndependent,
+  }) async {
     try {
-      final brief = EvidenceBrief.fromMessages(
-        condition,
-        session.store.apiMessages(),
+      final bundle = VerificationBundle.render(
+        assessment: assessment,
+        messages: session.store.apiMessages(),
       );
-      return await _goalVerifier.verify(
-        condition,
-        brief.render(),
-        cancel: cancel,
-      );
+      return await _goalVerifierFor(requiresIndependent: requiresIndependent)
+          .verify(condition, bundle, cancel: cancel);
     } on Cancelled {
       rethrow;
     } on Object catch (error) {
@@ -2112,7 +2175,25 @@ class AgentEngine {
     }
   }
 
+  /// Serializes goal checks: concurrent stop hooks cannot double-spend the
+  /// repair budget or run overlapping verifiers on one goal.
   Future<HookResult> _checkGoal(
+    Map<String, Object?> input,
+    CancelToken cancel,
+  ) async {
+    final previous = _goalCheckTail;
+    final gate = Completer<void>();
+    _goalCheckTail = gate.future;
+    try {
+      await previous;
+      if (cancel.isCancelled) throw Cancelled(cancel.reason);
+      return await _checkGoalNow(input, cancel);
+    } finally {
+      if (!gate.isCompleted) gate.complete();
+    }
+  }
+
+  Future<HookResult> _checkGoalNow(
     Map<String, Object?> input,
     CancelToken cancel,
   ) async {
@@ -2162,18 +2243,105 @@ class AgentEngine {
       _endGoal(met: false, failed: true, reason: reason);
       return const HookResult();
     }
-    final verdict = await _verdictFor(condition, cancel);
+    final snapshot =
+        _acceptanceSnapshot ?? AcceptanceSnapshot.fromCondition(condition);
+    final assessment = assessCompletion(
+      snapshot: snapshot,
+      entries: session.store.chain,
+      sinceIndex: _goalStartIndex,
+      cwd: session.cwd,
+      currentCondition: condition,
+      baselineFailures: _goalBaselineFailures,
+    );
+    final requiresIndependent = assessment.requiresIndependentVerifier;
+    final envSubagent =
+        session.environment[goalVerifierEnv]?.trim().toLowerCase() ==
+        'subagent';
+    _lastVerifierRun = null;
+    _lastVerifierIndependent =
+        _injectedGoalVerifier != null || requiresIndependent || envSubagent;
+    final verdict = await _verdictFor(
+      condition,
+      cancel,
+      assessment,
+      requiresIndependent: requiresIndependent,
+    );
     final reason = verdict.reason;
+    final decision = evaluateCompletionGate(
+      assessment: assessment,
+      verdict: verdict,
+      verifierIndependent: _lastVerifierIndependent,
+      verifierRun: _lastVerifierRun,
+    );
 
     if (verdict.kind == VerdictKind.met) {
-      session.resetGoalCircuitBreaker();
-      _replyFingerprintTracker.reset();
-      _endGoal(met: true, reason: reason);
-      return const HookResult();
+      if (decision.settleMet) {
+        session.resetGoalCircuitBreaker();
+        _replyFingerprintTracker.reset();
+        _endGoal(
+          met: true,
+          reason: reason,
+          residualRisks: decision.residualRisks,
+          details: _assessmentDetails(assessment, verdict: verdict),
+        );
+        return const HookResult();
+      }
+      if (decision.needsHuman) {
+        _replyFingerprintTracker.reset();
+        _endGoal(
+          met: false,
+          failed: true,
+          needsHuman: true,
+          reason: decision.reason,
+          residualRisks: decision.residualRisks,
+          details: {
+            ..._assessmentDetails(assessment, verdict: verdict),
+            'gate': decision.toJson(),
+          },
+        );
+        return const HookResult();
+      }
+      // The verifier said met, but the machine precheck/test evidence bound
+      // to it is incomplete: send the explicit gaps back within budget.
+      return _reworkForGaps(
+        condition: condition,
+        assessment: assessment,
+        decision: decision,
+        verdict: verdict,
+      );
     }
 
     if (verdict.kind == VerdictKind.notMet) {
       session.inconclusiveStreak = 0;
+      if (requiresIndependent) {
+        final gaps = RepairBudget.gapsFor(verdict);
+        if (gaps.isEmpty) {
+          _replyFingerprintTracker.reset();
+          _endGoal(
+            met: false,
+            failed: true,
+            needsHuman: true,
+            reason:
+                'unrepairable: the verifier reported not_met without '
+                'explicit gaps',
+            residualRisks: [reason],
+            details: _assessmentDetails(assessment, verdict: verdict),
+          );
+          return const HookResult();
+        }
+        final decisionForGaps = CompletionDecision(
+          settleMet: false,
+          reason: reason,
+          reworkGaps: gaps,
+          residualRisks: gaps,
+        );
+        return _reworkForGaps(
+          condition: condition,
+          assessment: assessment,
+          decision: decisionForGaps,
+          verdict: verdict,
+        );
+      }
       final fingerprint = gapFingerprint(verdict.gaps);
       if (fingerprint == session.lastGapFingerprint) {
         session.notMetStreak++;
@@ -2218,6 +2386,7 @@ class AgentEngine {
         met: false,
         failed: true,
         reason: '${verdict.code ?? 'inconclusive'}: $reason',
+        details: _assessmentDetails(assessment, verdict: verdict),
       );
       return const HookResult();
     }
@@ -2231,6 +2400,84 @@ class AgentEngine {
     });
     session.resetGoalProposal();
     return HookResult(blocked: true, reason: reason);
+  }
+
+  Map<String, Object?> _assessmentDetails(
+    CompletionAssessment assessment, {
+    VerifierVerdict? verdict,
+  }) => {
+    if (verdict != null) 'verdict': verdict.kind.wire,
+    'repairRounds': _repairBudget.used,
+    'independentVerifier': _lastVerifierIndependent,
+    if (_lastVerifierRun case final run?) 'verificationRun': run.toJson(),
+    'riskMatrix': assessment.matrix.toJson(),
+  };
+
+  /// Sends explicit, repairable gaps back to the producer while the repair
+  /// budget lasts; when it is spent the goal ends as not met / needs human
+  /// with the remaining risks, never looping without end.
+  HookResult _reworkForGaps({
+    required String condition,
+    required CompletionAssessment assessment,
+    required CompletionDecision decision,
+    required VerifierVerdict verdict,
+  }) {
+    final gaps = normalizeGaps(decision.reworkGaps);
+    if (gaps.isEmpty) {
+      _replyFingerprintTracker.reset();
+      _endGoal(
+        met: false,
+        failed: true,
+        needsHuman: true,
+        reason: 'unrepairable: completion rejected without explicit gaps',
+        residualRisks: [decision.reason],
+        details: _assessmentDetails(assessment, verdict: verdict),
+      );
+      return const HookResult();
+    }
+    final fingerprint = gapFingerprint(gaps);
+    if (fingerprint == session.lastGapFingerprint) {
+      session.notMetStreak++;
+    } else {
+      session.notMetStreak = 1;
+      session.lastGapFingerprint = fingerprint;
+    }
+    if (!_repairBudget.consume() ||
+        session.notMetStreak >= _repeatedNotMetLimit ||
+        session.goalChecks >= _maxGoalChecks) {
+      _replyFingerprintTracker.reset();
+      _endGoal(
+        met: false,
+        failed: true,
+        needsHuman: true,
+        reason: 'repair_budget_exhausted: ${decision.reason}',
+        residualRisks: gaps,
+        details: {
+          ..._assessmentDetails(assessment, verdict: verdict),
+          'gate': decision.toJson(),
+          'repairBudget': _repairBudget.toJson(),
+        },
+      );
+      return const HookResult();
+    }
+    _goalRecord({
+      'condition': condition,
+      'met': false,
+      'verdict': 'not_met',
+      if (decision.violations.isEmpty) 'code': 'completion_evidence_incomplete',
+      'reason': decision.reason,
+      'gaps': gaps,
+      'repairRound': _repairBudget.used,
+      'repairRoundsRemaining': _repairBudget.remaining,
+      'repairBudget': _repairBudget.toJson(),
+      'verdictDetail': verdict.toJson(),
+      'riskMatrix': assessment.matrix.toJson(),
+    });
+    session.resetGoalProposal();
+    final feedback =
+        '${decision.reason}\nGaps:\n'
+        '${gaps.map((gap) => '- $gap').join('\n')}';
+    return HookResult(blocked: true, reason: feedback);
   }
 
   /// Takes up the goal the session had when it was left, as kept.
@@ -2263,6 +2510,15 @@ class AgentEngine {
     session.resetGoalProposal();
     session.goalBudgetExhausted = null;
     session.resetGoalCircuitBreaker();
+    _acceptanceSnapshot = AcceptanceSnapshot.fromCondition(active);
+    _goalStartIndex = session.store.chain.length;
+    _goalBaselineFailures = extractBaselineFailures(
+      session.store.chain,
+      beforeIndex: _goalStartIndex,
+    );
+    _repairBudget = RepairBudget();
+    _lastVerifierRun = null;
+    _lastVerifierIndependent = false;
     session.hooks.sessionHooks.add(
       Hook(
         event: HookEvent.stop,

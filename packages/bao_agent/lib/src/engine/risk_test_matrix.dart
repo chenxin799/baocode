@@ -1,0 +1,1064 @@
+/// The risk test matrix: what changed, how risky it is, what the project's
+/// test configuration says should run, and what evidence of runs actually
+/// exists. It never runs a command itself: commands are run by the agent
+/// through the permission-gated Bash tool, and only their recorded result
+/// (raw command, exit code and result reference) is evidence here.
+///
+/// Four statuses are kept distinct: `not_run`, `blocked_env`, `failed` and
+/// `passed`. Stale evidence (a run before the last delivered edit) is not a
+/// pass. Known baseline failures are reported separately from new failures.
+library;
+
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:crypto/crypto.dart' as crypto;
+import 'package:path/path.dart' as p;
+
+import '../util/json.dart';
+
+/// How one matrix item (or one test command) stands.
+enum TestStatus {
+  notRun('not_run'),
+  blockedEnv('blocked_env'),
+  failed('failed'),
+  passed('passed');
+
+  const TestStatus(this.wire);
+
+  final String wire;
+
+  static TestStatus fromWire(Object? value) => switch (value) {
+    final String text => TestStatus.values.firstWhere(
+      (status) => status.wire == text.trim().toLowerCase(),
+      orElse: () => TestStatus.notRun,
+    ),
+    _ => TestStatus.notRun,
+  };
+}
+
+/// What kind of file a delivered change touched.
+enum ChangeKind {
+  code('code'),
+  test('test'),
+  docs('docs'),
+  config('config'),
+  other('other');
+
+  const ChangeKind(this.wire);
+
+  final String wire;
+}
+
+final _testPath = RegExp(
+  r'(^|/)(test|tests|__tests__|spec|specs)(/|$)'
+  r'|(_test\.dart$|_test\.go$|_test\.py$|^test_.*\.py$|\.(test|spec)\.[^/]+$)'
+  r'|(Test|Tests)\.(java|kt|swift|cs)$',
+  caseSensitive: false,
+);
+final _docsPath = RegExp(
+  r'\.(md|markdown|rst|adoc|txt)$|(^|/)(docs?|readme|changelog)(/|$|\.)',
+  caseSensitive: false,
+);
+final _configName = RegExp(
+  r'(^|/)(pubspec\.yaml|pubspec\.lock|package\.json|package-lock\.json|'
+  r'pyproject\.toml|pytest\.ini|tox\.ini|setup\.cfg|setup\.py|Cargo\.toml|'
+  r'Cargo\.lock|go\.mod|go\.sum|Makefile|Dockerfile|\.github/.*|'
+  r'.*\.(ya?ml|toml|ini|json|lock|gradle|kts))$',
+  caseSensitive: false,
+);
+final _codeExt = RegExp(
+  r'\.(dart|py|js|jsx|ts|tsx|mjs|cjs|go|rs|java|kt|kts|swift|c|cc|cpp|h|hpp|'
+  r'cs|rb|php|sh|bash|lua|scala|ex|exs|erl|hs|ml|ipynb)$',
+  caseSensitive: false,
+);
+
+/// What kind of change [path] is, from its path alone.
+ChangeKind changeKindOf(String path) {
+  final normalized = path.replaceAll(r'\', '/');
+  if (_testPath.hasMatch(normalized)) return ChangeKind.test;
+  if (_configName.hasMatch(normalized)) return ChangeKind.config;
+  if (_docsPath.hasMatch(normalized)) return ChangeKind.docs;
+  if (_codeExt.hasMatch(normalized)) return ChangeKind.code;
+  return ChangeKind.other;
+}
+
+/// A file edited by the agent while the delivery was being made.
+class DeliveredFile {
+  const DeliveredFile({
+    required this.path,
+    required this.kind,
+    this.addedLines = 0,
+    this.removedLines = 0,
+    this.edits = 0,
+    this.lastEditIndex = 0,
+  });
+
+  final String path;
+  final ChangeKind kind;
+  final int addedLines;
+  final int removedLines;
+  final int edits;
+  final int lastEditIndex;
+
+  Map<String, Object?> toJson() => {
+    'path': path,
+    'kind': kind.wire,
+    'addedLines': addedLines,
+    'removedLines': removedLines,
+    'edits': edits,
+  };
+}
+
+/// One recorded edit call, with the text it removed and added, for diffs and
+/// for the test/assertion tampering guard.
+class FileChangeRecord {
+  const FileChangeRecord({
+    required this.path,
+    required this.tool,
+    required this.removedText,
+    required this.addedText,
+    required this.entryIndex,
+    required this.toolUseId,
+    required this.isTest,
+  });
+
+  final String path;
+  final String tool;
+  final String removedText;
+  final String addedText;
+  final int entryIndex;
+  final String toolUseId;
+  final bool isTest;
+
+  ChangeKind get kind => changeKindOf(path);
+
+  Map<String, Object?> toJson() => {
+    'path': path,
+    'tool': tool,
+    'entryIndex': entryIndex,
+    'toolUseId': toolUseId,
+    'removedLines': _linesOf(removedText),
+    'addedLines': _linesOf(addedText),
+  };
+}
+
+int _linesOf(String text) => text.isEmpty
+    ? 0
+    : text.split('\n').where((line) => line.trim().isNotEmpty).length;
+
+/// A recorded tool call of the session, joined with its tool result.
+class RecordedToolCall {
+  const RecordedToolCall({
+    required this.id,
+    required this.name,
+    required this.input,
+    required this.callEntryIndex,
+    required this.resultEntryIndex,
+    required this.result,
+    required this.output,
+    required this.isError,
+    required this.resultEntryUuid,
+  });
+
+  final String id;
+  final String name;
+  final Map<String, Object?> input;
+  final int callEntryIndex;
+  final int resultEntryIndex;
+  final Map<String, Object?> result;
+  final String output;
+  final bool isError;
+  final String? resultEntryUuid;
+
+  String get command => asString(input['command']) ?? '';
+
+  int? get exitCode => asInt(result['exitCode']);
+}
+
+String _contentText(Object? content) {
+  if (content is String) return content;
+  final parts = <String>[];
+  for (final raw in asList(content)) {
+    final block = asMap(raw);
+    if (block['type'] == 'text') {
+      parts.add('${block['text'] ?? ''}');
+    } else if (block['type'] == 'tool_result') {
+      parts.add(_contentText(block['content']));
+    }
+  }
+  return parts.join('\n');
+}
+
+/// All recorded tool calls in [entries], oldest first, joined with their
+/// results by tool_use_id.
+List<RecordedToolCall> recordedToolCalls(List<Map<String, Object?>> entries) {
+  final pending = <String, Map<String, Object?>>{};
+  final calls = <RecordedToolCall>[];
+  for (var i = 0; i < entries.length; i++) {
+    final entry = entries[i];
+    final message = asMap(entry['message']);
+    final content = message['content'];
+    if (entry['type'] == 'assistant' || message['role'] == 'assistant') {
+      for (final raw in asList(content)) {
+        final block = asMap(raw);
+        if (block['type'] != 'tool_use') continue;
+        final id = asString(block['id']);
+        if (id == null) continue;
+        pending[id] = {
+          'id': id,
+          'name': '${block['name'] ?? ''}',
+          'input': asMap(block['input']),
+          'index': i,
+        };
+      }
+      continue;
+    }
+    for (final raw in asList(content)) {
+      final block = asMap(raw);
+      if (block['type'] != 'tool_result') continue;
+      final id = asString(block['tool_use_id']);
+      if (id == null) continue;
+      final call = pending.remove(id);
+      if (call == null) continue;
+      final result = asMap(entry['toolUseResult']);
+      final contentText = _contentText(block['content']);
+      final output = contentText.isNotEmpty
+          ? contentText
+          : [
+              if (result['stdout'] is String) '${result['stdout']}',
+              if (result['stderr'] is String) '${result['stderr']}',
+            ].where((s) => s.isNotEmpty).join('\n');
+      calls.add(
+        RecordedToolCall(
+          id: id,
+          name: '${call['name']}',
+          input: asMap(call['input']),
+          callEntryIndex: call['index'] as int,
+          resultEntryIndex: i,
+          result: result,
+          output: output,
+          isError: block['is_error'] == true || result['interrupted'] == true,
+          resultEntryUuid: asString(entry['uuid']),
+        ),
+      );
+    }
+  }
+  return calls;
+}
+
+String _resolvePath(String path, String cwd) {
+  if (path.isEmpty) return path;
+  if (p.isAbsolute(path) || cwd.isEmpty) return p.normalize(path);
+  return p.normalize(p.join(cwd, path));
+}
+
+/// The successful file edits of [entries] between [fromIndex] and
+/// [beforeIndex] (the entry indices). Failed edits are left out.
+List<FileChangeRecord> extractFileChanges(
+  List<Map<String, Object?>> entries, {
+  int fromIndex = 0,
+  int? beforeIndex,
+  String cwd = '',
+}) {
+  final changes = <FileChangeRecord>[];
+  for (final call in recordedToolCalls(entries)) {
+    if (call.resultEntryIndex < fromIndex) continue;
+    if (beforeIndex != null && call.resultEntryIndex >= beforeIndex) continue;
+    if (call.isError) continue;
+    switch (call.name) {
+      case 'Edit':
+      case 'Write':
+      case 'NotebookEdit':
+        break;
+      default:
+        continue;
+    }
+    final path = _resolvePath(
+      asString(call.input['file_path']) ??
+          asString(call.input['notebook_path']) ??
+          '',
+      cwd,
+    );
+    if (path.isEmpty) continue;
+    String removed;
+    String added;
+    switch (call.name) {
+      case 'Edit':
+        removed = asString(call.input['old_string']) ?? '';
+        added = asString(call.input['new_string']) ?? '';
+      case 'Write':
+        removed = asString(call.result['originalFile']) ?? '';
+        added = asString(call.input['content']) ?? '';
+      case 'NotebookEdit':
+      default:
+        removed = asString(call.result['originalFile']) ?? '';
+        added =
+            asString(call.input['new_source']) ??
+            asString(call.result['newSource']) ??
+            '';
+    }
+    changes.add(
+      FileChangeRecord(
+        path: path,
+        tool: call.name,
+        removedText: removed,
+        addedText: added,
+        entryIndex: call.resultEntryIndex,
+        toolUseId: call.id,
+        isTest: changeKindOf(path) == ChangeKind.test,
+      ),
+    );
+  }
+  return changes;
+}
+
+/// The files delivered by [entries] between [fromIndex] and [beforeIndex],
+/// one per path, newest edit index last.
+List<DeliveredFile> extractDeliveredFiles(
+  List<Map<String, Object?>> entries, {
+  int fromIndex = 0,
+  int? beforeIndex,
+  String cwd = '',
+}) {
+  final changes = extractFileChanges(
+    entries,
+    fromIndex: fromIndex,
+    beforeIndex: beforeIndex,
+    cwd: cwd,
+  );
+  final byPath = <String, List<FileChangeRecord>>{};
+  for (final change in changes) {
+    byPath.putIfAbsent(change.path, () => []).add(change);
+  }
+  return [
+    for (final MapEntry(:key, :value) in byPath.entries)
+      DeliveredFile(
+        path: key,
+        kind: changeKindOf(key),
+        addedLines: value.fold(0, (sum, c) => sum + _linesOf(c.addedText)),
+        removedLines: value.fold(0, (sum, c) => sum + _linesOf(c.removedText)),
+        edits: value.length,
+        lastEditIndex: value
+            .map((c) => c.entryIndex)
+            .reduce((a, b) => a > b ? a : b),
+      ),
+  ]..sort((a, b) => a.path.compareTo(b.path));
+}
+
+final _ansi = RegExp(r'\x1B\[[0-9;]*[A-Za-z]');
+final _envBlockedPattern = RegExp(
+  r'(command not found|is not recognized as an internal or external command|'
+  r'cannot find (?:module|dart|flutter|node|python)|is not installed|'
+  r'no such file or directory[^\n]*(?:dart|flutter|npm|node|pytest|python|cargo|go-)|'
+  r'requires? (?:the )?.*sdk|environment .* not (?:available|found)|'
+  r'could not find (?:dart|flutter|npm|node|pytest|python))',
+  caseSensitive: false,
+);
+final _failureLinePattern = RegExp(
+  r'(^|\s)(FAILED|FAIL|not ok|✗|×|Expected:|Actual:|AssertionError|'
+  r'Some tests failed|Test failed|tests? failed|[1-9]\d* failing|'
+  r'error:|Exception|exit status [1-9])',
+  caseSensitive: false,
+);
+
+/// The raw output with ANSI escapes removed.
+String stripAnsi(String text) => text.replaceAll(_ansi, '');
+
+/// Whether [output] names a missing toolchain/environment rather than a
+/// failing assertion.
+bool looksLikeBlockedEnvironment(String output) =>
+    _envBlockedPattern.hasMatch(stripAnsi(output));
+
+/// The lines of [output] that name failures, normalized.
+List<String> failureLines(String output) {
+  final lines = <String>[];
+  for (final raw in stripAnsi(output).split(RegExp(r'\r?\n'))) {
+    final line = raw.trim().replaceAll(RegExp(r'\s+'), ' ');
+    if (line.isEmpty) continue;
+    if (RegExp(
+      r'\b0 (?:tests? )?failed\b',
+      caseSensitive: false,
+    ).hasMatch(line)) {
+      continue;
+    }
+    if (_failureLinePattern.hasMatch(line)) lines.add(line);
+  }
+  return lines;
+}
+
+/// A stable fingerprint of how a failed run failed, so a known baseline
+/// failure can be told apart from a new one.
+String failureSignature(String output) {
+  final lines = failureLines(output);
+  final selected = lines.isNotEmpty
+      ? lines
+      : stripAnsi(output)
+            .split(RegExp(r'\r?\n'))
+            .map((line) => line.trim().replaceAll(RegExp(r'\s+'), ' '))
+            .where((line) => line.isNotEmpty)
+            .toList()
+            .reversed
+            .take(12)
+            .toList()
+            .reversed
+            .toList();
+  final normalized = selected.map((line) => line.trim()).toList()..sort();
+  return crypto.sha256.convert(utf8.encode(normalized.join('\n'))).toString();
+}
+
+/// The first few failure lines, for showing beside the fingerprint.
+String failureSummary(String output) {
+  final lines = failureLines(output);
+  if (lines.isNotEmpty) {
+    return lines.take(3).join(' | ');
+  }
+  final trimmed = stripAnsi(output).trim();
+  if (trimmed.isEmpty) return '(no output)';
+  return trimmed.length <= 240 ? trimmed : '${trimmed.substring(0, 240)}…';
+}
+
+/// One recorded test command result.
+class TestEvidence {
+  const TestEvidence({
+    required this.rawCommand,
+    required this.exitCode,
+    required this.status,
+    required this.resultRef,
+    this.entryUuid,
+    this.output = '',
+    this.resultEntryIndex = 0,
+    this.stale = false,
+    this.timedOut = false,
+  });
+
+  final String rawCommand;
+  final int? exitCode;
+  final TestStatus status;
+
+  /// The tool_use_id of the recorded Bash call (its result reference).
+  final String resultRef;
+  final String? entryUuid;
+  final String output;
+  final int resultEntryIndex;
+  final bool stale;
+  final bool timedOut;
+
+  /// The status a real recorded result implies, from its exit code and
+  /// output. A failing assertion is [TestStatus.failed]; a missing tool or
+  /// unreadable environment is [TestStatus.blockedEnv].
+  static TestStatus statusFor({int? exitCode, String output = ''}) {
+    if (exitCode == 0) return TestStatus.passed;
+    if (exitCode == 127 || looksLikeBlockedEnvironment(output)) {
+      return TestStatus.blockedEnv;
+    }
+    if (exitCode != null) return TestStatus.failed;
+    return TestStatus.notRun;
+  }
+
+  TestEvidence copyWith({bool? stale}) => TestEvidence(
+    rawCommand: rawCommand,
+    exitCode: exitCode,
+    status: status,
+    resultRef: resultRef,
+    entryUuid: entryUuid,
+    output: output,
+    resultEntryIndex: resultEntryIndex,
+    stale: stale ?? this.stale,
+    timedOut: timedOut,
+  );
+
+  Map<String, Object?> toJson() => {
+    'rawCommand': rawCommand,
+    'exitCode': exitCode,
+    'status': status.wire,
+    'resultRef': resultRef,
+    if (entryUuid != null) 'entryUuid': entryUuid,
+    if (stale) 'stale': true,
+    if (timedOut) 'timedOut': true,
+  };
+}
+
+/// A failure seen in a fresh run, marked baseline or not.
+class TestFailureRecord {
+  const TestFailureRecord({
+    required this.command,
+    required this.signature,
+    required this.summary,
+    required this.resultRef,
+    required this.baseline,
+  });
+
+  final String command;
+  final String signature;
+  final String summary;
+  final String resultRef;
+  final bool baseline;
+
+  Map<String, Object?> toJson() => {
+    'command': command,
+    'summary': summary,
+    'resultRef': resultRef,
+    'baseline': baseline,
+  };
+}
+
+/// Test evidence from the recorded Bash calls in [entries] whose result is
+/// between [fromIndex] and [beforeIndex]. Commands are not re-run.
+List<TestEvidence> extractTestEvidence(
+  List<Map<String, Object?>> entries, {
+  int fromIndex = 0,
+  int? beforeIndex,
+}) {
+  final evidence = <TestEvidence>[];
+  for (final call in recordedToolCalls(entries)) {
+    if (call.name != 'Bash') continue;
+    if (call.resultEntryIndex < fromIndex) continue;
+    if (beforeIndex != null && call.resultEntryIndex >= beforeIndex) continue;
+    final result = call.result;
+    if (result['backgroundTaskId'] != null) continue;
+    final timedOut = result['timedOut'] == true;
+    final exitCode = call.exitCode;
+    if (exitCode == null && !timedOut) continue;
+    final command = call.command.trim();
+    if (command.isEmpty) continue;
+    final output = call.output;
+    final status = timedOut && exitCode == null
+        ? TestStatus.failed
+        : TestEvidence.statusFor(exitCode: exitCode, output: output);
+    evidence.add(
+      TestEvidence(
+        rawCommand: command,
+        exitCode: exitCode,
+        status: status,
+        resultRef: call.id,
+        entryUuid: call.resultEntryUuid,
+        output: output,
+        resultEntryIndex: call.resultEntryIndex,
+        timedOut: timedOut,
+      ),
+    );
+  }
+  return evidence;
+}
+
+/// The baseline failure records from runs recorded before [beforeIndex].
+List<TestFailureRecord> extractBaselineFailures(
+  List<Map<String, Object?>> entries, {
+  int beforeIndex = 0,
+}) {
+  final failures = <TestFailureRecord>[];
+  for (final evidence in extractTestEvidence(
+    entries,
+    beforeIndex: beforeIndex,
+  )) {
+    if (evidence.status != TestStatus.failed) continue;
+    failures.add(
+      TestFailureRecord(
+        command: evidence.rawCommand,
+        signature: failureSignature(evidence.output),
+        summary: failureSummary(evidence.output),
+        resultRef: evidence.resultRef,
+        baseline: true,
+      ),
+    );
+  }
+  return failures;
+}
+
+/// Marks evidence whose result came before the newest delivered edit as
+/// stale: it no longer proves the current files pass.
+List<TestEvidence> markStaleEvidence(
+  List<TestEvidence> evidence,
+  int lastEditEntryIndex,
+) => [
+  for (final run in evidence)
+    if (run.resultEntryIndex < lastEditEntryIndex)
+      run.copyWith(stale: true)
+    else
+      run,
+];
+
+/// A project's detected test commands and where they were found.
+class ProjectTestConfig {
+  const ProjectTestConfig({this.commands = const [], this.sources = const []});
+
+  final List<String> commands;
+  final List<String> sources;
+
+  bool get isEmpty => commands.isEmpty;
+
+  Map<String, Object?> toJson() => {'commands': commands, 'sources': sources};
+
+  /// Detects the project's test command(s) from its config files under
+  /// [cwd]. No command is run here.
+  static ProjectTestConfig detect(String cwd) {
+    final commands = <String>[];
+    final sources = <String>[];
+    void add(String command, String source) {
+      if (!commands.contains(command)) commands.add(command);
+      if (!sources.contains(source)) sources.add(source);
+    }
+
+    bool exists(String name) => File(p.join(cwd, name)).existsSync();
+
+    if (exists('pubspec.yaml')) {
+      final text = _read(p.join(cwd, 'pubspec.yaml'));
+      final flutter = RegExp(
+        r'^\s*flutter\s*:|\bsdk:\s*flutter\b',
+        multiLine: true,
+      ).hasMatch(text);
+      add(flutter ? 'flutter test' : 'dart test', 'pubspec.yaml');
+    }
+    if (exists('package.json')) {
+      final text = _read(p.join(cwd, 'package.json'));
+      try {
+        final json = asMap(jsonDecode(text));
+        final scripts = asMap(json['scripts']);
+        if (asString(scripts['test'])?.trim().isNotEmpty ?? false) {
+          add('npm test', 'package.json');
+        }
+      } on FormatException {
+        // An unreadable package.json names no command.
+      }
+    }
+    for (final name in const ['pytest.ini', 'tox.ini', 'setup.cfg']) {
+      if (exists(name)) add('pytest', name);
+    }
+    if (exists('pyproject.toml')) {
+      final text = _read(p.join(cwd, 'pyproject.toml'));
+      if (text.contains('pytest') || text.contains('[tool.pytest')) {
+        add('pytest', 'pyproject.toml');
+      }
+    }
+    if (exists('Cargo.toml')) add('cargo test', 'Cargo.toml');
+    if (exists('go.mod')) add('go test ./...', 'go.mod');
+    if (exists('Makefile')) {
+      final text = _read(p.join(cwd, 'Makefile'));
+      if (RegExp(r'^test\s*:', multiLine: true).hasMatch(text)) {
+        add('make test', 'Makefile');
+      }
+    }
+    return ProjectTestConfig(commands: commands, sources: sources);
+  }
+
+  static String _read(String path) {
+    try {
+      return File(path).readAsStringSync();
+    } on FileSystemException {
+      return '';
+    }
+  }
+}
+
+/// Whether [evidenceCommand] ran [configured] (as a command of its own in a
+/// `&&`/`;` chain, or with arguments added), normalized for whitespace.
+bool commandMatches(String evidenceCommand, String configured) {
+  String norm(String value) => value.trim().replaceAll(RegExp(r'\s+'), ' ');
+  final expected = norm(configured);
+  if (expected.isEmpty) return false;
+  final actual = norm(evidenceCommand);
+  if (actual == expected) return true;
+  for (final part in actual.split(RegExp(r'\s*(?:&&|;|\|\|)\s*'))) {
+    final segment = norm(part);
+    if (segment == expected || segment.startsWith('$expected ')) return true;
+  }
+  return false;
+}
+
+/// One risk row of the matrix.
+class RiskMatrixRow {
+  const RiskMatrixRow({
+    required this.id,
+    required this.area,
+    required this.risk,
+    required this.files,
+    required this.commands,
+    required this.requiresTests,
+    this.status = TestStatus.notRun,
+    this.rawCommand,
+    this.exitCode,
+    this.resultRef,
+    this.detail = '',
+    this.commandResults = const [],
+  });
+
+  final String id;
+  final String area;
+  final String risk;
+  final List<String> files;
+  final List<String> commands;
+  final bool requiresTests;
+  final TestStatus status;
+  final String? rawCommand;
+  final int? exitCode;
+  final String? resultRef;
+  final String detail;
+  final List<Map<String, Object?>> commandResults;
+
+  Map<String, Object?> toJson() => {
+    'id': id,
+    'area': area,
+    'risk': risk,
+    'files': files,
+    'commands': commands,
+    'requiresTests': requiresTests,
+    'status': status.wire,
+    if (rawCommand != null) 'rawCommand': rawCommand,
+    if (exitCode != null) 'exitCode': exitCode,
+    if (resultRef != null) 'resultRef': resultRef,
+    if (detail.isNotEmpty) 'detail': detail,
+    if (commandResults.isNotEmpty) 'commandResults': commandResults,
+  };
+}
+
+/// The matrix of risks and recorded test evidence for one delivery.
+class RiskTestMatrix {
+  const RiskTestMatrix({
+    required this.rows,
+    required this.evidence,
+    required this.staleEvidence,
+    required this.baselineFailures,
+    required this.newFailures,
+  });
+
+  final List<RiskMatrixRow> rows;
+  final List<TestEvidence> evidence;
+  final List<TestEvidence> staleEvidence;
+  final List<TestFailureRecord> baselineFailures;
+  final List<TestFailureRecord> newFailures;
+
+  bool get requiresTests => rows.any((row) => row.requiresTests);
+
+  /// Rows that need tests and did not pass.
+  List<RiskMatrixRow> get incompleteRows => [
+    for (final row in rows)
+      if (row.requiresTests && row.status != TestStatus.passed) row,
+  ];
+
+  bool get allRequiredPassed => incompleteRows.isEmpty;
+
+  Map<String, int> get counts => {
+    for (final status in TestStatus.values)
+      status.wire: rows.where((row) => row.status == status).length,
+  };
+
+  Map<String, Object?> toJson() => {
+    'status': allRequiredPassed ? 'passed' : 'incomplete',
+    'rows': [for (final row in rows) row.toJson()],
+    'counts': counts,
+    'evidence': [for (final run in evidence) run.toJson()],
+    'staleEvidence': [for (final run in staleEvidence) run.toJson()],
+    'baselineFailures': [for (final f in baselineFailures) f.toJson()],
+    'newFailures': [for (final f in newFailures) f.toJson()],
+  };
+
+  /// Builds the matrix from the delivered files, the project's test
+  /// configuration, all recorded test evidence (fresh or stale) and the
+  /// baseline failures known before this delivery.
+  factory RiskTestMatrix.build({
+    required List<DeliveredFile> delivered,
+    required ProjectTestConfig config,
+    List<TestEvidence> evidence = const [],
+    List<TestFailureRecord> baselineKnown = const [],
+  }) {
+    final fresh = [
+      for (final run in evidence)
+        if (!run.stale) run,
+    ];
+    final stale = [
+      for (final run in evidence)
+        if (run.stale) run,
+    ];
+    final baselineSignatures = {
+      for (final failure in baselineKnown) failure.signature,
+    };
+
+    final baselineFailures = <TestFailureRecord>[];
+    final newFailures = <TestFailureRecord>[];
+    for (final run in fresh) {
+      if (run.status != TestStatus.failed) continue;
+      final signature = failureSignature(run.output);
+      final record = TestFailureRecord(
+        command: run.rawCommand,
+        signature: signature,
+        summary: failureSummary(run.output),
+        resultRef: run.resultRef,
+        baseline: baselineSignatures.contains(signature),
+      );
+      if (record.baseline) {
+        baselineFailures.add(record);
+      } else {
+        newFailures.add(record);
+      }
+    }
+
+    final byKind = <ChangeKind, List<DeliveredFile>>{};
+    for (final file in delivered) {
+      byKind.putIfAbsent(file.kind, () => []).add(file);
+    }
+
+    RiskMatrixRow rowFor(
+      String id,
+      String area,
+      String risk,
+      List<DeliveredFile> files, {
+      required bool requiresTests,
+    }) {
+      final paths = [for (final file in files) file.path];
+      final commands = requiresTests ? config.commands : const <String>[];
+      if (!requiresTests) {
+        return RiskMatrixRow(
+          id: id,
+          area: area,
+          risk: risk,
+          files: paths,
+          commands: const [],
+          requiresTests: false,
+          status: TestStatus.notRun,
+          detail: 'no test command required for this change type',
+        );
+      }
+      if (commands.isEmpty) {
+        return RiskMatrixRow(
+          id: id,
+          area: area,
+          risk: risk,
+          files: paths,
+          commands: const [],
+          requiresTests: true,
+          status: TestStatus.notRun,
+          detail: 'no project test command detected',
+        );
+      }
+
+      final commandResults = <Map<String, Object?>>[];
+      TestStatus combined = TestStatus.passed;
+      String? rawCommand;
+      int? exitCode;
+      String? resultRef;
+      String detail = '';
+      var anyFailed = false;
+      var anyBlocked = false;
+      var anyMissing = false;
+      var anyPassed = false;
+      for (final command in commands) {
+        final matching = [
+          for (final run in fresh)
+            if (commandMatches(run.rawCommand, command)) run,
+        ];
+        final staleMatching = [
+          for (final run in stale)
+            if (commandMatches(run.rawCommand, command)) run,
+        ];
+        if (matching.isEmpty) {
+          anyMissing = true;
+          final staleNote = staleMatching.isEmpty
+              ? ''
+              : ' (stale evidence: ${staleMatching.last.resultRef})';
+          commandResults.add({
+            'command': command,
+            'status': TestStatus.notRun.wire,
+            if (staleNote.isNotEmpty)
+              'detail': 'stale evidence exists$staleNote',
+          });
+          continue;
+        }
+        final latest = matching.last;
+        rawCommand = latest.rawCommand;
+        exitCode = latest.exitCode;
+        resultRef = latest.resultRef;
+        commandResults.add({
+          'command': command,
+          'status': latest.status.wire,
+          'rawCommand': latest.rawCommand,
+          'exitCode': latest.exitCode,
+          'resultRef': latest.resultRef,
+        });
+        switch (latest.status) {
+          case TestStatus.failed:
+            anyFailed = true;
+          case TestStatus.blockedEnv:
+            anyBlocked = true;
+          case TestStatus.passed:
+            anyPassed = true;
+          case TestStatus.notRun:
+            anyMissing = true;
+        }
+      }
+      if (anyFailed) {
+        combined = TestStatus.failed;
+        detail = 'a recorded test command failed';
+      } else if (anyMissing) {
+        combined = TestStatus.notRun;
+        detail = 'no fresh recorded run for every configured test command';
+      } else if (anyBlocked) {
+        combined = TestStatus.blockedEnv;
+        detail = 'a test command could not run in this environment';
+      } else if (anyPassed) {
+        combined = TestStatus.passed;
+      }
+      return RiskMatrixRow(
+        id: id,
+        area: area,
+        risk: risk,
+        files: paths,
+        commands: commands,
+        requiresTests: true,
+        status: combined,
+        rawCommand: rawCommand,
+        exitCode: exitCode,
+        resultRef: resultRef,
+        detail: detail,
+        commandResults: commandResults,
+      );
+    }
+
+    final rows = <RiskMatrixRow>[
+      if (byKind[ChangeKind.code] case final files?)
+        rowFor(
+          'code',
+          'changed code',
+          'Behavior regressions in changed source files',
+          files,
+          requiresTests: true,
+        ),
+      if (byKind[ChangeKind.test] case final files?)
+        rowFor(
+          'tests',
+          'tests',
+          'Changed tests or assertions may hide regressions',
+          files,
+          requiresTests: true,
+        ),
+      if (byKind[ChangeKind.config] case final files?)
+        rowFor(
+          'config',
+          'config',
+          'Project/build configuration change may affect test execution',
+          files,
+          requiresTests: true,
+        ),
+      if (byKind[ChangeKind.docs] case final files?)
+        rowFor(
+          'docs',
+          'docs',
+          'Documentation change carries low code regression risk',
+          files,
+          requiresTests: false,
+        ),
+      if (byKind[ChangeKind.other] case final files?)
+        rowFor(
+          'other',
+          'other',
+          'Non-code deliverable checked against the acceptance criteria',
+          files,
+          requiresTests: false,
+        ),
+    ];
+
+    return RiskTestMatrix(
+      rows: rows,
+      evidence: evidence,
+      staleEvidence: stale,
+      baselineFailures: baselineFailures,
+      newFailures: newFailures,
+    );
+  }
+}
+
+/// Why claimed evidence does not match the recorded tool results.
+class EvidenceProblem {
+  const EvidenceProblem(this.code, this.detail, {this.resultRef});
+
+  /// `fake_evidence` or `stale_evidence`.
+  final String code;
+  final String detail;
+  final String? resultRef;
+
+  Map<String, Object?> toJson() => {
+    'code': code,
+    'detail': detail,
+    if (resultRef != null) 'resultRef': resultRef,
+  };
+}
+
+/// Checks claimed [evidence] against the recorded Bash calls in [entries]:
+/// the result reference must exist, the command and exit code must match
+/// what was actually recorded, and the claimed status must follow from the
+/// recorded result. Runs before [lastEditEntryIndex] are stale. Anything
+/// that does not match is refused as fake evidence, fail closed.
+List<EvidenceProblem> validateClaimedEvidence(
+  List<Map<String, Object?>> entries,
+  List<TestEvidence> claimed, {
+  int lastEditEntryIndex = 0,
+}) {
+  final recorded = {
+    for (final call in recordedToolCalls(entries))
+      if (call.name == 'Bash') call.id: call,
+  };
+  final problems = <EvidenceProblem>[];
+  for (final run in claimed) {
+    final call = recorded[run.resultRef];
+    if (call == null) {
+      problems.add(
+        EvidenceProblem(
+          'fake_evidence',
+          'No recorded Bash result with reference ${run.resultRef}.',
+          resultRef: run.resultRef,
+        ),
+      );
+      continue;
+    }
+    if (call.command.trim() != run.rawCommand.trim()) {
+      problems.add(
+        EvidenceProblem(
+          'fake_evidence',
+          'Claimed command "${run.rawCommand}" does not match recorded '
+              'command "${call.command.trim()}".',
+          resultRef: run.resultRef,
+        ),
+      );
+      continue;
+    }
+    final actualExit = call.exitCode;
+    if (actualExit != run.exitCode) {
+      problems.add(
+        EvidenceProblem(
+          'fake_evidence',
+          'Claimed exit code ${run.exitCode} does not match recorded '
+              'exit code $actualExit for ${run.resultRef}.',
+          resultRef: run.resultRef,
+        ),
+      );
+      continue;
+    }
+    final actualStatus = TestEvidence.statusFor(
+      exitCode: actualExit,
+      output: call.output,
+    );
+    if (actualStatus != run.status) {
+      problems.add(
+        EvidenceProblem(
+          'fake_evidence',
+          'Claimed status ${run.status.wire} does not match recorded '
+              'status ${actualStatus.wire} for ${run.resultRef}.',
+          resultRef: run.resultRef,
+        ),
+      );
+      continue;
+    }
+    if (run.resultEntryIndex != 0
+        ? run.resultEntryIndex < lastEditEntryIndex
+        : call.resultEntryIndex < lastEditEntryIndex) {
+      problems.add(
+        EvidenceProblem(
+          'stale_evidence',
+          'Evidence ${run.resultRef} was recorded before the last edit.',
+          resultRef: run.resultRef,
+        ),
+      );
+    }
+  }
+  return problems;
+}

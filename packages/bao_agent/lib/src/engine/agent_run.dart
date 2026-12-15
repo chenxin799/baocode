@@ -15,6 +15,7 @@ class AgentRun {
     this.modeOverride,
     this.effort,
     this.readOnly = false,
+    this.independent = false,
     ReadFileState? readFiles,
   }) : _cwd = cwd ?? session.cwd,
        readFiles = readFiles ?? ReadFileState();
@@ -57,6 +58,15 @@ class AgentRun {
   /// Whether it may only read: a verifier never writes, whatever the
   /// session's mode is.
   final bool readOnly;
+
+  /// Whether it runs in a clean context of its own (a verifier started
+  /// from the goal completion gate): its store starts at the verification
+  /// prompt and carries none of the producer's conversation.
+  final bool independent;
+
+  /// Whether this is the independent, clean-context read-only verifier.
+  bool get isIndependentReadOnlyVerifier =>
+      readOnly && independent && agentType?.toLowerCase() == 'verifier';
 
   final ReadFileState readFiles;
 
