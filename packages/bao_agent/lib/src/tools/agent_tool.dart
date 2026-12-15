@@ -683,8 +683,11 @@ class SubagentOutcome {
     final rejectionDirective = job._completionRejection == null
         ? null
         : '完成被拒绝，不能被标记为通过：\n${job._completionRejection!.map((r) => '- $r').join('\n')}';
+    final rejected = job._completionRejection?.isNotEmpty ?? false;
     final structured = {
-      'status': result.ok ? 'completed' : result.reason,
+      'status': rejected
+          ? 'rejected'
+          : (result.ok ? 'completed' : result.reason),
       'agentId': job.agentId,
       'agentType': job.agent.name,
       'prompt': job.prompt,
@@ -699,7 +702,6 @@ class SubagentOutcome {
       if (job.worktree case final worktree?) ...Worktrees.toJson(worktree),
       ...precheckFields,
     };
-    final rejected = job._completionRejection?.isNotEmpty ?? false;
     if (!result.ok && result.reason != 'max_turns') {
       final message =
           result.error ??
@@ -960,6 +962,7 @@ class SubagentJob {
         ..tokens = run.tokens;
       session.tasks.agentProgress(task, lastTool: tool, summary: description);
     };
+    final baselineSnapshot = snapshotWorktreeFiles(checkBase);
     LoopResult result;
     try {
       // The first task message carries the criteria and the user's own
@@ -1046,10 +1049,17 @@ class SubagentJob {
     task
       ..toolUses = run.toolUses
       ..tokens = run.tokens;
+    final afterSnapshot = snapshotWorktreeFiles(checkBase);
+    final worktreeChanged = changedWorktreePaths(
+      checkBase,
+      baselineSnapshot,
+      afterSnapshot,
+    );
     final note = await _settleWorktree();
     final report = result.lastText;
     // The risk test matrix and integrity guard for this delivery: recorded
-    // edits and Bash results only, never re-running commands.
+    // edits, Bash results and the real worktree snapshot, never re-running
+    // commands.
     final changes = extractFileChanges(store.chain, cwd: checkBase);
     final lastEditIndex = changes.fold<int>(
       0,
@@ -1057,18 +1067,53 @@ class SubagentJob {
           change.entryIndex > latest ? change.entryIndex : latest,
     );
     final delivered = extractDeliveredFiles(store.chain, cwd: checkBase);
+    final recordedPaths = {for (final change in changes) change.path};
+    final deliveredPaths = {for (final file in delivered) file.path};
+    final snapshotOnly = <String>[];
+    for (final raw in worktreeChanged) {
+      final abs = p.normalize(
+        p.isAbsolute(raw) || checkBase.isEmpty ? raw : p.join(checkBase, raw),
+      );
+      if (!deliveredPaths.add(abs)) continue;
+      delivered.add(
+        DeliveredFile(path: abs, kind: changeKindOf(abs), edits: 1),
+      );
+      if (!recordedPaths.contains(abs)) snapshotOnly.add(abs);
+    }
     final evidence = markStaleEvidence(
       extractTestEvidence(store.chain),
       lastEditIndex,
     );
     _riskMatrix = RiskTestMatrix.build(
       delivered: delivered,
-      config: ProjectTestConfig.detect(checkBase),
+      config: ProjectTestConfig.detect(
+        checkBase,
+        deliveredPaths: [for (final file in delivered) file.path],
+      ),
       evidence: evidence,
+    );
+    final bashMutations = extractBashWorkspaceMutations(
+      store.chain,
+      cwd: checkBase,
     );
     final rejections = <String>[
       for (final violation in detectTestTampering(changes))
         '${violation.code}: ${violation.detail}',
+      if (baselineSnapshot.truncated || afterSnapshot.truncated)
+        'workspace_snapshot_truncated: the worktree baseline snapshot was '
+            'truncated; actual changes cannot be fully proven',
+      for (final mutation in bashMutations)
+        if (mutation.opaque)
+          'workspace_mutation_unverified: a Bash command may write '
+              'workspace files whose targets could not be determined '
+              '(${mutation.command})'
+        else if (changeKindOf(mutation.path) == ChangeKind.test)
+          'test_tampering: test file ${mutation.path} was modified through '
+              'Bash (${mutation.command})',
+      for (final abs in snapshotOnly)
+        if (changeKindOf(abs) == ChangeKind.test)
+          'test_tampering: test file ${p.relative(abs, from: checkBase)} '
+              'changed in the worktree outside recorded Edit/Write calls',
       if (_isVerifier(agent))
         for (final write in verifierWriteDetails(
           store.chain,
@@ -1077,6 +1122,35 @@ class SubagentJob {
           'read_only_bypass: the verifier wrote $write',
     ];
     _completionRejection = rejections.isEmpty ? null : rejections;
+    if (rejections.isNotEmpty) {
+      _riskMatrix = RiskTestMatrix(
+        rows: [
+          for (final row in _riskMatrix!.rows)
+            if (row.requiresTests && row.status == TestStatus.passed)
+              RiskMatrixRow(
+                id: row.id,
+                area: row.area,
+                risk: row.risk,
+                files: row.files,
+                commands: row.commands,
+                requiresTests: row.requiresTests,
+                status: TestStatus.failed,
+                rawCommand: row.rawCommand,
+                exitCode: row.exitCode,
+                resultRef: row.resultRef,
+                detail: 'completion integrity rejected',
+                commandResults: row.commandResults,
+              )
+            else
+              row,
+        ],
+        evidence: _riskMatrix!.evidence,
+        staleEvidence: _riskMatrix!.staleEvidence,
+        baselineFailures: _riskMatrix!.baselineFailures,
+        newFailures: _riskMatrix!.newFailures,
+        integrityRejected: true,
+      );
+    }
     // Machine precheck appended to the report, for foreground and background
     // alike; failed machine checks add the repair instruction.
     final prepared = await _preparePrecheck(store);

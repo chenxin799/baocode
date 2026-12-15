@@ -2271,12 +2271,13 @@ class AgentEngine {
       session,
       cwd: session.cwd,
     );
+    final currentWorktreeSnapshot = snapshotWorktreeFiles(session.cwd);
     final worktreeChanged = _goalWorktreeBaseline == null
         ? const <String>[]
         : changedWorktreePaths(
             session.cwd,
             _goalWorktreeBaseline!,
-            snapshotWorktreeFiles(session.cwd),
+            currentWorktreeSnapshot,
           );
     final assessment = assessCompletion(
       snapshot: snapshot,
@@ -2287,6 +2288,9 @@ class AgentEngine {
       baselineFailures: _goalBaselineFailures,
       deliveryLedger: ledger,
       worktreeChangedPaths: worktreeChanged,
+      worktreeSnapshotTruncated:
+          currentWorktreeSnapshot.truncated ||
+          (_goalWorktreeBaseline?.truncated ?? false),
     );
     final requiresIndependent = assessment.requiresIndependentVerifier;
     final envSubagent =

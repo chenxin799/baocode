@@ -595,8 +595,8 @@ class WorktreeFileSnapshot {
 
 WorktreeFileSnapshot snapshotWorktreeFiles(
   String cwd, {
-  int maxFiles = 8000,
-  int maxTotalBytes = 64 * 1024 * 1024,
+  int maxFiles = 20000,
+  int maxTotalBytes = 256 * 1024 * 1024,
 }) {
   final root = Directory(p.normalize(p.absolute(cwd)));
   final files = <String, String>{};
@@ -612,6 +612,10 @@ WorktreeFileSnapshot snapshotWorktreeFiles(
     '__pycache__',
     '.idea',
     '.gradle',
+    '.pytest_cache',
+    'coverage',
+    'dist',
+    'target',
   };
 
   void walk(Directory dir) {
@@ -645,7 +649,7 @@ WorktreeFileSnapshot snapshotWorktreeFiles(
         final stat = entity.statSync();
         final size = stat.size;
         String digest;
-        if (size > 2 * 1024 * 1024 || hashedBytes + size > maxTotalBytes) {
+        if (size > 8 * 1024 * 1024 || hashedBytes + size > maxTotalBytes) {
           digest = 'stat:$size:${stat.modified.microsecondsSinceEpoch}';
           truncated = true;
         } else {
@@ -888,6 +892,7 @@ List<DeliveredFile> extractDeliveredFiles(
     beforeIndex: beforeIndex,
     cwd: cwd,
   )) {
+    if (mutation.opaque) continue;
     if (!known.add(mutation.path)) continue;
     delivered.add(
       DeliveredFile(
@@ -1351,6 +1356,7 @@ class RiskTestMatrix {
     required this.staleEvidence,
     required this.baselineFailures,
     required this.newFailures,
+    this.integrityRejected = false,
   });
 
   final List<RiskMatrixRow> rows;
@@ -1358,6 +1364,7 @@ class RiskTestMatrix {
   final List<TestEvidence> staleEvidence;
   final List<TestFailureRecord> baselineFailures;
   final List<TestFailureRecord> newFailures;
+  final bool integrityRejected;
 
   bool get requiresTests => rows.any((row) => row.requiresTests);
 
@@ -1367,7 +1374,7 @@ class RiskTestMatrix {
       if (row.requiresTests && row.status != TestStatus.passed) row,
   ];
 
-  bool get allRequiredPassed => incompleteRows.isEmpty;
+  bool get allRequiredPassed => incompleteRows.isEmpty && !integrityRejected;
 
   Map<String, int> get counts => {
     for (final status in TestStatus.values)
@@ -1376,6 +1383,7 @@ class RiskTestMatrix {
 
   Map<String, Object?> toJson() => {
     'status': allRequiredPassed ? 'passed' : 'incomplete',
+    if (integrityRejected) 'integrityRejected': true,
     'rows': [for (final row in rows) row.toJson()],
     'counts': counts,
     'evidence': [for (final run in evidence) run.toJson()],

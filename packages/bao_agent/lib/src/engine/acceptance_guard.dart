@@ -769,6 +769,7 @@ CompletionAssessment assessCompletion({
   DeliveryLedger? deliveryLedger,
   List<String>? claimedDelivered,
   List<String> worktreeChangedPaths = const [],
+  bool worktreeSnapshotTruncated = false,
 }) {
   final changes = extractFileChanges(entries, fromIndex: sinceIndex, cwd: cwd);
   final delivered = extractDeliveredFiles(
@@ -809,6 +810,15 @@ CompletionAssessment assessCompletion({
     deliveredPaths: [for (final file in delivered) file.path],
   );
   final violations = <IntegrityViolation>[];
+  if (worktreeSnapshotTruncated) {
+    violations.add(
+      const IntegrityViolation(
+        'workspace_snapshot_truncated',
+        'The worktree baseline snapshot was truncated (file count/size '
+            'budget); actual workspace changes cannot be fully proven.',
+      ),
+    );
+  }
   for (final abs in snapshotOnly) {
     if (changeKindOf(abs) == ChangeKind.test) {
       violations.add(
