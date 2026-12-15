@@ -144,15 +144,20 @@ abstract final class ChatCodec {
           shown,
   ];
 
-  /// [text] (a bot's reply without any closed showable tag) as its
-  /// message, if it reads as one: [text] with the handoff
+  /// [text] (a bot's reply without any closed non-empty showable tag) as
+  /// its message, if it reads as one: [text] with the handoff
   /// ([botSuggestTag], [botNextTag]) and any leftover bot tag shell taken
   /// off, trimmed. Null when it has a showable tag ([botParts]), when
   /// nothing is left, or when it is a transport failure (`API Error…`)
   /// rather than something said.
   static String? botFallbackSay(String text) {
     final tokens = _botTokens(_normalizeBotTags(text));
-    if (tokens.any((t) => t.kind == 'tag' && _showable.contains(t.tag))) {
+    if (tokens.any(
+      (t) =>
+          t.kind == 'tag' &&
+          _showable.contains(t.tag) &&
+          t.body.trim().isNotEmpty,
+    )) {
       return null;
     }
     final plain = tokens
@@ -195,8 +200,8 @@ abstract final class ChatCodec {
   );
 
   /// [botSays], with a fallback for a bot that answered in plain text:
-  /// when [fallback] is true and [text] has no closed showable tag
-  /// ([botParts]), the stripped plain reply ([botFallbackSay]) as one
+  /// when [fallback] is true and [text] has no closed non-empty showable
+  /// tag ([botParts]), the stripped plain reply ([botFallbackSay]) as one
   /// message ([withoutVoiceCues]). False by default: strict tag parsing.
   static List<String> botSaysOf(String text, {bool fallback = false}) {
     if (!fallback) return botSays(text);
@@ -233,9 +238,10 @@ abstract final class ChatCodec {
   /// frame never sends words a later chunk would have to take back —
   /// [LinkSessionSlimmer]'s append patch keeps the sent prefix as it was.
   /// A tag still being written is held back too, so no frame exposes a
-  /// bare `<bot_`. On the final reply an untagged plain reply still gets
-  /// its `<bot_say>` fallback, and a transport failure still passes
-  /// through as it is.
+  /// bare `<bot_`. Empty showable tags are stray markup and are dropped.
+  /// On the final reply an untagged plain reply — or one whose showable
+  /// tags are all empty — still gets its `<bot_say>` fallback, and a
+  /// transport failure still passes through as it is.
   static String sanitizeBotReply(String text, {bool finalReply = false}) {
     final tokens = _botTokens(_normalizeBotTags(text));
     // Only tags go out: every word outside one is monologue. Plain words
@@ -254,6 +260,9 @@ abstract final class ChatCodec {
           // words are still counted for an untagged final reply's fallback.
           words.write(body);
         case 'tag':
+          // An empty showable tag is stray markup, not a message: skip it
+          // so the text outside can fall back instead of being dropped.
+          if (_showable.contains(tag) && body.trim().isEmpty) continue;
           // A placeholder for keeping quiet is no message.
           if (_showable.contains(tag) && isSilentPlaceholder(body)) {
             silenced = true;

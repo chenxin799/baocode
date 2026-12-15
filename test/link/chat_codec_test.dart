@@ -316,6 +316,71 @@ void main() {
       }
     });
 
+    test('empty bot_say tags fall back to words outside and are cleaned', () {
+      // A reply with only an empty bot_say (and a spaced one): the words
+      // outside are the message, not an empty bubble or raw tags.
+      const outside = '先说个状态变化…<bot_say></bot_say>'
+          '<bot_say> </bot_say>后面好了'
+          '<bot_suggest>晚安</bot_suggest>';
+      expect(ChatCodec.botParts(outside), isEmpty);
+      expect(ChatCodec.botSays(outside), isEmpty);
+      expect(ChatCodec.botFallbackSay(outside), '先说个状态变化…后面好了');
+      expect(
+        ChatCodec.botSaysOf(outside, fallback: true),
+        ['先说个状态变化…后面好了'],
+      );
+      final cleaned = ChatCodec.sanitizeBotReply(outside, finalReply: true);
+      expect(
+        cleaned,
+        '<bot_say>先说个状态变化…后面好了</bot_say>'
+        '<bot_suggest>晚安</bot_suggest>',
+      );
+      expect(ChatCodec.botSuggestions(cleaned), ['晚安']);
+      // Streaming keeps plain words held back until the final reply.
+      expect(ChatCodec.sanitizeBotReply(outside), isEmpty);
+      // An empty tag alone is nothing.
+      expect(ChatCodec.botFallbackSay('<bot_say></bot_say>'), isNull);
+      expect(ChatCodec.sanitizeBotReply('<bot_say> </bot_say>'), isEmpty);
+      expect(
+        ChatCodec.sanitizeBotReply('<bot_say></bot_say>', finalReply: true),
+        isEmpty,
+      );
+      // The phone gets the wrapped fallback, not the empty shell.
+      expect(
+        ChatCodec.encode(
+          const AssistantTextItem(outside, finalReply: true),
+          botFallback: true,
+        )['text'],
+        '<bot_say>先说个状态变化…后面好了</bot_say>'
+        '<bot_suggest>晚安</bot_suggest>',
+      );
+
+      // Normal multiple tags keep their order and segmentation.
+      const normal = '<bot_say>第一段</bot_say><bot_say>第二段</bot_say>';
+      expect(ChatCodec.botSays(normal), ['第一段', '第二段']);
+      expect(ChatCodec.botSaysOf(normal, fallback: true), ['第一段', '第二段']);
+      expect(ChatCodec.sanitizeBotReply(normal, finalReply: true), normal);
+
+      // No tags at all: plain text still falls back as before.
+      expect(ChatCodec.botSays('纯文本'), isEmpty);
+      expect(ChatCodec.botSaysOf('纯文本', fallback: true), ['纯文本']);
+      expect(
+        ChatCodec.sanitizeBotReply('纯文本', finalReply: true),
+        '<bot_say>纯文本</bot_say>',
+      );
+
+      // A spaced empty tag mixed among normal tags is dropped; the real
+      // messages keep their own bubbles.
+      const mixed = '<bot_say>第一段</bot_say><bot_say> </bot_say>'
+          '<bot_say>第二段</bot_say>';
+      expect(ChatCodec.botSays(mixed), ['第一段', '第二段']);
+      expect(ChatCodec.botSaysOf(mixed, fallback: true), ['第一段', '第二段']);
+      expect(
+        ChatCodec.sanitizeBotReply(mixed, finalReply: true),
+        '<bot_say>第一段</bot_say><bot_say>第二段</bot_say>',
+      );
+    });
+
     test('its messages are its reply\'s bot_say tags, once closed', () {
       final said = ChatCodec.decode(
         ChatCodec.encode(
