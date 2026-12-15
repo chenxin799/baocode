@@ -681,29 +681,34 @@ class DeliveryLedger {
   }) {
     final list = [...events];
     int byteSize() => utf8.encode(list.map(jsonEncode).join('\n')).length;
-    const dropOrder = [
-      'decision',
-      'risk',
-      'verification',
-      'change',
-      'exemption',
-      'evidence',
-    ];
     while (list.length > maxCount ||
         (list.length > 1 && byteSize() > maxBytesLimit)) {
-      var removed = false;
-      for (final kind in dropOrder) {
-        final index = list.indexWhere((event) => event['kind'] == kind);
-        if (index >= 0) {
-          list.removeAt(index);
-          removed = true;
+      // Keep the newest event of every kind (so a fresh verification /
+      // decision / risk / evidence / change is never evicted by an older
+      // pile of another kind), and keep all exemptions; evict the oldest
+      // remaining event instead.
+      final latestByKind = <String, int>{};
+      for (var i = 0; i < list.length; i++) {
+        final kind = asText(list[i]['kind']) ?? '';
+        latestByKind[kind] = i;
+      }
+      final protected = <int>{
+        for (final index in latestByKind.values) index,
+        for (var i = 0; i < list.length; i++)
+          if (list[i]['kind'] == 'exemption') i,
+      };
+      int? drop;
+      for (var i = 0; i < list.length; i++) {
+        if (!protected.contains(i)) {
+          drop = i;
           break;
         }
       }
-      if (!removed) {
+      if (drop == null) {
         if (list.length <= 1) break;
-        list.removeAt(0);
+        drop = 0;
       }
+      list.removeAt(drop);
     }
     return list;
   }
@@ -1790,9 +1795,15 @@ class DeliveryLedger {
       'because it is',
       'just because',
       'as is',
+      'make it better',
+      'make it work',
+      'make it nicer',
+      'please make it better',
       'whatever',
       'anything',
       'misc',
+      '做得更好',
+      '改得更好',
       '琐碎',
       '机械',
       '小修改',
@@ -1857,6 +1868,17 @@ class DeliveryLedger {
       'there',
       'only',
       'one',
+      'make',
+      'made',
+      'better',
+      'more',
+      'good',
+      'nice',
+      'improve',
+      'improved',
+      'quick',
+      'easy',
+      'properly',
     };
     final tokens = [
       for (final match

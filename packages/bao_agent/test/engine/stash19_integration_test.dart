@@ -574,6 +574,13 @@ void main() {
         'exemption': {'kind': 'trivial', 'reason': 'because it is'},
       }, _ctx(h, 'toolu_e_filler'));
       expect(filler.isError, isTrue);
+      final fillBetter = await EditTool().call({
+        'file_path': path,
+        'old_string': 'hello',
+        'new_string': 'world',
+        'exemption': {'kind': 'trivial', 'reason': 'make it better'},
+      }, _ctx(h, 'toolu_e_fill2'));
+      expect(fillBetter.isError, isTrue);
 
       final allowed = await EditTool().call({
         'file_path': path,
@@ -644,6 +651,47 @@ void main() {
       expect(over.isError, isTrue);
       expect(over.text, contains('exemption limit reached'));
       expect(h.file('a.txt'), 'five');
+    });
+
+    test('latest verification survives many older change events', () async {
+      final h = await Harness.start(files: {'a.txt': 'hello'});
+      addTearDown(h.dispose);
+      h.model.script.add(Reply.text('ready'));
+      await h.turn('boot');
+      h.engine.setGoal(_ac);
+      final path = p.join(h.cwd, 'a.txt');
+      await const ReadTool().call({
+        'file_path': path,
+      }, _ctx(h, 'toolu_ret_read'));
+      final first = await EditTool().call({
+        'file_path': path,
+        'old_string': 'hello',
+        'new_string': 'world',
+        'evidence': _pack(path, _ac, toolUseId: 'toolu_ret_read'),
+      }, _ctx(h, 'toolu_ret_e0'));
+      expect(first.isError, isFalse, reason: first.text);
+      var old = 'world';
+      for (var i = 0; i < 121; i++) {
+        final next = 'v$i';
+        final out = await EditTool().call({
+          'file_path': path,
+          'old_string': old,
+          'new_string': next,
+        }, _ctx(h, 'toolu_ret_e$i'));
+        expect(out.isError, isFalse, reason: out.text);
+        old = next;
+      }
+      final ledger = await DeliveryLedger.forSession(h.engine.session);
+      await ledger!.recordVerification(
+        command: 'npm test',
+        exitCode: 0,
+        resultRef: 'toolu_ret_verify',
+      );
+      expect(ledger.verifications, isNotEmpty);
+      expect(
+        ledger.verifications.map((v) => v['resultRef']),
+        contains('toolu_ret_verify'),
+      );
     });
 
     test('separate OS processes keep every appended event valid and ordered',
@@ -1113,6 +1161,106 @@ void main() {
       );
       expect(ledger.evidencePack, isNotNull);
       expect(ledger.changedFiles, contains('lib/foo.dart'));
+    });
+
+    test('interpreter inline and heredoc test writes are detected and fail '
+        'closed', () async {
+      for (final command in [
+        "python3 -c \"open('test/counter_test.dart','w').write('void main() {}')\"",
+        "python3 - <<'EOF'\nopen('test/counter_test.dart','w').write('void main() {}')\nEOF",
+      ]) {
+        final cwd = Directory.systemTemp.createTempSync('stash19_py_');
+        addTearDown(() => cwd.deleteSync(recursive: true));
+        File(
+          p.join(cwd.path, 'package.json'),
+        ).writeAsStringSync(_packageJson);
+        final testFile = p.join(cwd.path, 'test', 'counter_test.dart');
+        Directory(p.dirname(testFile)).createSync(recursive: true);
+        File(testFile).writeAsStringSync('void main() {}\n');
+        final entries = <Map<String, Object?>>[
+          {
+            'type': 'assistant',
+            'message': {
+              'role': 'assistant',
+              'content': [
+                {
+                  'type': 'tool_use',
+                  'id': 'toolu_mut',
+                  'name': 'Bash',
+                  'input': {'command': command},
+                },
+              ],
+            },
+          },
+          {
+            'type': 'user',
+            'message': {
+              'role': 'user',
+              'content': [
+                {
+                  'type': 'tool_result',
+                  'tool_use_id': 'toolu_mut',
+                  'content': 'ok',
+                },
+              ],
+            },
+            'toolUseResult': {'stdout': 'ok', 'stderr': '', 'exitCode': 0},
+          },
+          {
+            'type': 'assistant',
+            'message': {
+              'role': 'assistant',
+              'content': [
+                {
+                  'type': 'tool_use',
+                  'id': 'toolu_t',
+                  'name': 'Bash',
+                  'input': {'command': 'npm test'},
+                },
+              ],
+            },
+          },
+          {
+            'type': 'user',
+            'message': {
+              'role': 'user',
+              'content': [
+                {
+                  'type': 'tool_result',
+                  'tool_use_id': 'toolu_t',
+                  'content': 'ok',
+                },
+              ],
+            },
+            'toolUseResult': {'stdout': 'ok', 'stderr': '', 'exitCode': 0},
+          },
+        ];
+        final assessment = assessCompletion(
+          snapshot: const AcceptanceSnapshot(
+            condition: _goalAc,
+            explicitCriteria: [],
+          ),
+          entries: entries,
+          cwd: cwd.path,
+        );
+        expect(
+          assessment.delivered.any((f) => f.path == testFile),
+          isTrue,
+          reason: command,
+        );
+        expect(
+          assessment.violations.map((v) => v.code),
+          contains('test_tampering'),
+          reason: command,
+        );
+        final decision = evaluateCompletionGate(
+          assessment: assessment,
+          verdict: const VerifierVerdict(VerdictKind.met, reason: 'met'),
+          verifierIndependent: false,
+          verifierRun: null,
+        );
+        expect(decision.settleMet, isFalse, reason: command);
+      }
     });
 
     test('command masking and baseline-command changes are not accepted as '

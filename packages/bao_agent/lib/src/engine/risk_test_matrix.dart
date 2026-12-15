@@ -330,12 +330,17 @@ class BashWorkspaceMutation {
     required this.command,
     required this.toolUseId,
     required this.entryIndex,
+    this.opaque = false,
   });
 
   final String path;
   final String command;
   final String toolUseId;
   final int entryIndex;
+
+  /// A write command whose target paths could not be determined: completion
+  /// fails closed requiring an independent verifier and explicit evidence.
+  final bool opaque;
 }
 
 List<String> _shellTokens(String segment) {
@@ -352,11 +357,55 @@ bool _pathLikeToken(String token) {
   if (token.isEmpty ||
       token.startsWith('-') ||
       token.contains('://') ||
-      token.contains('=')) {
+      token.contains('=') ||
+      RegExp(r'[\s(){};`$]').hasMatch(token) ||
+      RegExp(r'^[sgy]/.*/$').hasMatch(token)) {
     return false;
   }
   if (token == '/dev/null' || token.startsWith('/dev/')) return false;
   return token.contains('/') || token.contains('.') || token.contains(r'\');
+}
+
+Iterable<String> _quotedScriptPaths(String command) sync* {
+  for (final pattern in const [
+    r"'([^'\n]*)'",
+    r'"([^"\n]*)"',
+  ]) {
+    for (final match in RegExp(pattern).allMatches(command)) {
+      final value = match.group(1)!;
+      if (_pathLikeToken(value)) yield value;
+    }
+  }
+}
+
+bool _looksLikeScriptWrite(String text) => RegExp(
+  r'write_text|write_bytes|writeFile|writeFileSync|'
+  r'File\([^)]*\)\.writeAsString|open\([^)]*[\x27\x22][wa]|'
+  r'fs\.write|\.write\(|unlink|os\.remove|shutil|os\.rename|'
+  r'apply_patch|patch -p',
+  caseSensitive: false,
+).hasMatch(text);
+
+/// Whether a Bash command appears to write files through an interpreter or
+/// construct whose exact target paths could not be parsed. Such writes must
+/// fail closed instead of being treated as read-only.
+bool bashHasOpaqueWrite(String command) {
+  final interpreter = RegExp(
+    r'(^|[\s;&|])(?:python3?|node|perl|ruby|dart|sh|bash)(?=\s|$)',
+  ).hasMatch(command);
+  final inline = command.contains('<<') ||
+      RegExp(r'(?:^|\s)-(?:c|e|-)\b').hasMatch(command) ||
+      RegExp(r'\s-\s').hasMatch(command);
+  if (interpreter && inline && _looksLikeScriptWrite(command)) return true;
+  if (RegExp(r'\b(?:dd|install|patch|xargs)\b').hasMatch(command) &&
+      RegExp(r'>|\bof=|--in-place').hasMatch(command)) {
+    return true;
+  }
+  if (RegExp(r'\bperl\b|\bruby\b').hasMatch(command) &&
+      RegExp(r'\s-[a-z]*i').hasMatch(command)) {
+    return true;
+  }
+  return false;
 }
 
 /// The workspace paths a Bash [command] likely writes, from its syntax
@@ -382,6 +431,11 @@ List<String> bashWriteTargets(String command) {
 
   for (final match in RegExp(
     r'(?:^|[^0-9>])>>?\s*([^\s;&|]+)',
+  ).allMatches(command)) {
+    add(match.group(1)!);
+  }
+  for (final match in RegExp(
+    r'\bdd\b[^;&|\n]*\bof=([^\s;&|]+)',
   ).allMatches(command)) {
     add(match.group(1)!);
   }
@@ -414,6 +468,7 @@ List<String> bashWriteTargets(String command) {
         break;
       case 'mv':
       case 'cp':
+      case 'install':
         final positional = [
           for (final arg in args)
             if (!arg.startsWith('-')) arg,
@@ -437,16 +492,13 @@ List<String> bashWriteTargets(String command) {
       case 'dart':
       case 'sh':
       case 'bash':
-        final inline = args.any((arg) => arg == '-c' || arg == '-e');
+        final inline = command.contains('<<') ||
+            args.any((arg) => arg == '-c' || arg == '-e' || arg == '-') ||
+            RegExp(r'\s-\s').hasMatch(segment);
         if (!inline) break;
-        final script = args.join(' ');
-        if (RegExp(
-          r'write_text|write_bytes|writeFile|File\([^)]*\)\.writeAsString|'
-          r'open\([^)]*[\x27\x22][wa]|fs\.write|\.write\(|sed -i|'
-          r'apply_patch|patch -p',
-        ).hasMatch(script)) {
-          for (final token in _shellTokens(script)) {
-            if (_pathLikeToken(token)) add(token);
+        if (_looksLikeScriptWrite(command)) {
+          for (final path in _quotedScriptPaths(command)) {
+            add(path);
           }
         }
         break;
@@ -471,7 +523,23 @@ List<BashWorkspaceMutation> extractBashWorkspaceMutations(
     if (beforeIndex != null && call.resultEntryIndex >= beforeIndex) continue;
     final command = call.command.trim();
     if (command.isEmpty) continue;
-    for (final raw in bashWriteTargets(command)) {
+    final targets = bashWriteTargets(command);
+    if (targets.isEmpty && bashHasOpaqueWrite(command)) {
+      final synthetic = p.join(root, '<bash-write>.dart');
+      if (seen.add(synthetic)) {
+        out.add(
+          BashWorkspaceMutation(
+            path: synthetic,
+            command: command,
+            toolUseId: call.id,
+            entryIndex: call.resultEntryIndex,
+            opaque: true,
+          ),
+        );
+      }
+      continue;
+    }
+    for (final raw in targets) {
       final resolved = p.normalize(
         p.isAbsolute(raw) ? raw : p.join(root, raw),
       );

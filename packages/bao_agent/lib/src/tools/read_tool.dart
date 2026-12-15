@@ -167,6 +167,9 @@ class ReadTool extends Tool {
             _sameLineNumber(previous.offset, offset) &&
             previous.limit == limit &&
             file.lastModifiedSync() == previous.modified) {
+      // A repeated Read is a real observation for this tool_use_id too:
+      // record it as an alias so AC4 evidence can cite either call.
+      context.run.readFiles[path] = previous.alsoShownBy(context.toolUseId);
       return ToolOutput(
         previous.shownBy == mentioned
             ? '<system-reminder>This file is already in your context (see '

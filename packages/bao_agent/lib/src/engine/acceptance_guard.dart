@@ -817,6 +817,17 @@ CompletionAssessment assessCompletion({
     }
   }
   for (final mutation in bashMutations) {
+    if (mutation.opaque) {
+      violations.add(
+        IntegrityViolation(
+          'workspace_mutation_unverified',
+          'A Bash command may write workspace files whose target paths '
+              'could not be determined (${mutation.command}); completion '
+              'cannot prove the delivered set or test integrity.',
+        ),
+      );
+      continue;
+    }
     if (changeKindOf(mutation.path) == ChangeKind.test) {
       violations.add(
         IntegrityViolation(
