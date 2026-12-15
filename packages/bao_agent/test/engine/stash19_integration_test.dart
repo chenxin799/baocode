@@ -1356,7 +1356,36 @@ void main() {
           isTrue,
           reason: command,
         );
+        expect(
+          assessment.delivered.any((f) => f.path.contains('<bash-write>')),
+          isFalse,
+        );
       }
+    });
+
+    test('truncated worktree snapshot fails closed', () {
+      final cwd = Directory.systemTemp.createTempSync('stash19_trunc_');
+      addTearDown(() => cwd.deleteSync(recursive: true));
+      final assessment = assessCompletion(
+        snapshot: const AcceptanceSnapshot(
+          condition: _goalAc,
+          explicitCriteria: [],
+        ),
+        entries: const [],
+        cwd: cwd.path,
+        worktreeSnapshotTruncated: true,
+      );
+      expect(
+        assessment.violations.map((v) => v.code),
+        contains('workspace_snapshot_truncated'),
+      );
+      final decision = evaluateCompletionGate(
+        assessment: assessment,
+        verdict: const VerifierVerdict(VerdictKind.met, reason: 'met'),
+        verifierIndependent: false,
+        verifierRun: null,
+      );
+      expect(decision.settleMet, isFalse);
     });
 
     test('worktree snapshot diff detects real file changes and test writes',

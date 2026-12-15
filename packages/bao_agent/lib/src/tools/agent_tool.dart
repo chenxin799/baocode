@@ -1066,20 +1066,18 @@ class SubagentJob {
       (latest, change) =>
           change.entryIndex > latest ? change.entryIndex : latest,
     );
-    final delivered = extractDeliveredFiles(store.chain, cwd: checkBase);
-    final recordedPaths = {for (final change in changes) change.path};
-    final deliveredPaths = {for (final file in delivered) file.path};
-    final snapshotOnly = <String>[];
-    for (final raw in worktreeChanged) {
-      final abs = p.normalize(
-        p.isAbsolute(raw) || checkBase.isEmpty ? raw : p.join(checkBase, raw),
-      );
-      if (!deliveredPaths.add(abs)) continue;
-      delivered.add(
-        DeliveredFile(path: abs, kind: changeKindOf(abs), edits: 1),
-      );
-      if (!recordedPaths.contains(abs)) snapshotOnly.add(abs);
-    }
+    final integrity = evaluateDeliveryIntegrity(
+      entries: store.chain,
+      changes: changes,
+      delivered: extractDeliveredFiles(store.chain, cwd: checkBase),
+      cwd: checkBase,
+      worktreeChangedPaths: worktreeChanged,
+      worktreeSnapshotTruncated:
+          baselineSnapshot.truncated || afterSnapshot.truncated,
+      worktreeSnapshotVerified:
+          !baselineSnapshot.truncated && !afterSnapshot.truncated,
+    );
+    final delivered = integrity.delivered;
     final evidence = markStaleEvidence(
       extractTestEvidence(store.chain),
       lastEditIndex,
@@ -1092,28 +1090,11 @@ class SubagentJob {
       ),
       evidence: evidence,
     );
-    final bashMutations = extractBashWorkspaceMutations(
-      store.chain,
-      cwd: checkBase,
-    );
     final rejections = <String>[
       for (final violation in detectTestTampering(changes))
         '${violation.code}: ${violation.detail}',
-      if (baselineSnapshot.truncated || afterSnapshot.truncated)
-        'workspace_snapshot_truncated: the worktree baseline snapshot was '
-            'truncated; actual changes cannot be fully proven',
-      for (final mutation in bashMutations)
-        if (mutation.opaque)
-          'workspace_mutation_unverified: a Bash command may write '
-              'workspace files whose targets could not be determined '
-              '(${mutation.command})'
-        else if (changeKindOf(mutation.path) == ChangeKind.test)
-          'test_tampering: test file ${mutation.path} was modified through '
-              'Bash (${mutation.command})',
-      for (final abs in snapshotOnly)
-        if (changeKindOf(abs) == ChangeKind.test)
-          'test_tampering: test file ${p.relative(abs, from: checkBase)} '
-              'changed in the worktree outside recorded Edit/Write calls',
+      for (final violation in integrity.violations)
+        '${violation.code}: ${violation.detail}',
       if (_isVerifier(agent))
         for (final write in verifierWriteDetails(
           store.chain,

@@ -2291,6 +2291,10 @@ class AgentEngine {
       worktreeSnapshotTruncated:
           currentWorktreeSnapshot.truncated ||
           (_goalWorktreeBaseline?.truncated ?? false),
+      worktreeSnapshotVerified:
+          _goalWorktreeBaseline != null &&
+          !currentWorktreeSnapshot.truncated &&
+          !_goalWorktreeBaseline!.truncated,
     );
     final requiresIndependent = assessment.requiresIndependentVerifier;
     final envSubagent =

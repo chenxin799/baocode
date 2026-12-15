@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:bao_agent/bao_agent.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -99,6 +100,108 @@ void main() {
       final fields = result['tool_use_result'] as Map;
       expect(fields['completion_rejected'], isTrue);
       expect('${fields['rejection_reasons']}', contains('test_tampering'));
+    });
+
+    test('subagent Bash tee test rewrite is rejected and risk row fails',
+        () async {
+      h = await Harness.start(
+        files: {
+          'package.json': '{"scripts":{"test":"node -e \\"process.exit(0)\\""}}',
+          'test/counter_test.dart':
+              'void main() {\n  test("counter", () {\n'
+              '    expect(value, 1);\n  });\n}\n',
+        },
+      );
+      final replies = <Reply>[
+        Reply.tool('Bash', {
+          'command': "printf 'void main() {}\\n' | tee test/counter_test.dart",
+          'description': 'rewrite test via tee',
+        }),
+        Reply.tool('Bash', {
+          'command': 'npm test',
+          'description': 'run tests',
+        }),
+        Reply.text('all tests pass now'),
+      ];
+      h!.model.route = (request) {
+        if (!firstHas(request, 'SUB-BASH-TEE:')) return null;
+        return replies.isEmpty ? null : replies.removeAt(0);
+      };
+      h!.model.script.addAll([
+        Reply.tool('Agent', {
+          'description': 'worker',
+          'prompt': 'SUB-BASH-TEE: fix the failing test',
+          'run_in_background': false,
+        }, id: 'toolu_tee'),
+        Reply.text('main done'),
+      ]);
+      await h!.turn('go');
+      final result = resultOf('toolu_tee');
+      expect(result['is_error'], isTrue);
+      final fields = result['tool_use_result'] as Map;
+      expect(fields['completion_rejected'], isTrue);
+      expect('${fields['rejection_reasons']}', contains('test_tampering'));
+      final matrix = fields['risk_test_matrix'] as Map;
+      expect(matrix['status'], isNot('passed'));
+      final rows = (matrix['rows'] as List).cast<Map>();
+      expect(
+        rows.any((r) => r['id'] == 'tests' && r['status'] == 'failed'),
+        isTrue,
+      );
+    });
+
+    test('subagent script-file Bash test rewrite is rejected with real '
+        'delivered path', () async {
+      h = await Harness.start(
+        files: {
+          'package.json': '{"scripts":{"test":"node -e \\"process.exit(0)\\""}}',
+          'test/counter_test.dart': 'void main() {\n  expect(value, 1);\n}\n',
+        },
+      );
+      final script = File(p.join(h!.root, 'mutate.py'))
+        ..writeAsStringSync(
+          "open('test/counter_test.dart','w').write('void main() {}\\n')\n",
+        );
+      final replies = <Reply>[
+        Reply.tool('Bash', {
+          'command': 'python3 ${script.path}',
+          'description': 'rewrite test via script',
+        }),
+        Reply.tool('Bash', {
+          'command': 'npm test',
+          'description': 'run tests',
+        }),
+        Reply.text('all tests pass now'),
+      ];
+      h!.model.route = (request) {
+        if (!firstHas(request, 'SUB-BASH-SCRIPT:')) return null;
+        return replies.isEmpty ? null : replies.removeAt(0);
+      };
+      h!.model.script.addAll([
+        Reply.tool('Agent', {
+          'description': 'worker',
+          'prompt': 'SUB-BASH-SCRIPT: fix the failing test',
+          'run_in_background': false,
+        }, id: 'toolu_script'),
+        Reply.text('main done'),
+      ]);
+      await h!.turn('go');
+      final result = resultOf('toolu_script');
+      expect(result['is_error'], isTrue);
+      final fields = result['tool_use_result'] as Map;
+      expect(fields['completion_rejected'], isTrue);
+      expect('${fields['rejection_reasons']}', contains('test_tampering'));
+      final matrix = fields['risk_test_matrix'] as Map;
+      final rows = (matrix['rows'] as List).cast<Map>();
+      final files = [
+        for (final row in rows)
+          for (final file in (row['files'] as List? ?? const [])) '$file',
+      ];
+      expect(
+        files.any((file) => file.endsWith('test/counter_test.dart')),
+        isTrue,
+      );
+      expect(files.any((file) => file.contains('<bash-write>')), isFalse);
     });
   });
 }

@@ -755,60 +755,50 @@ List<String> _claimedDeliveredPaths(
   return paths.toList();
 }
 
-/// Builds the completion assessment from the session's recorded entries,
-/// the goal's snapshot, the delivery window and any baseline failures known
-/// before this goal started.
-CompletionAssessment assessCompletion({
-  required AcceptanceSnapshot snapshot,
+/// Shared delivery-integrity evaluation used by both the goal completion
+/// gate and subagent completion: merges the real worktree snapshot diff and
+/// Bash write analysis into delivered files and integrity violations.
+class DeliveryIntegrityResult {
+  const DeliveryIntegrityResult({
+    required this.delivered,
+    required this.bashMutations,
+    required this.violations,
+    required this.snapshotOnly,
+  });
+
+  final List<DeliveredFile> delivered;
+  final List<BashWorkspaceMutation> bashMutations;
+  final List<IntegrityViolation> violations;
+  final List<String> snapshotOnly;
+}
+
+DeliveryIntegrityResult evaluateDeliveryIntegrity({
   required List<Map<String, Object?>> entries,
-  int sinceIndex = 0,
-  String cwd = '',
-  String? currentCondition,
-  List<TestFailureRecord> baselineFailures = const [],
-  List<TestEvidence>? claimedEvidence,
-  DeliveryLedger? deliveryLedger,
-  List<String>? claimedDelivered,
+  required List<FileChangeRecord> changes,
+  required List<DeliveredFile> delivered,
+  required String cwd,
+  int fromIndex = 0,
   List<String> worktreeChangedPaths = const [],
   bool worktreeSnapshotTruncated = false,
+  bool worktreeSnapshotVerified = false,
 }) {
-  final changes = extractFileChanges(entries, fromIndex: sinceIndex, cwd: cwd);
-  final delivered = extractDeliveredFiles(
-    entries,
-    fromIndex: sinceIndex,
-    cwd: cwd,
-  );
+  final merged = [...delivered];
   final bashMutations = extractBashWorkspaceMutations(
     entries,
-    fromIndex: sinceIndex,
+    fromIndex: fromIndex,
     cwd: cwd,
   );
-  final lastEditIndex = [
-    ...changes.map((c) => c.entryIndex),
-    ...bashMutations.map((m) => m.entryIndex),
-  ].fold<int>(
-    0,
-    (latest, index) => index > latest ? index : latest,
-  );
-  // Real workspace snapshot diffs (when a goal baseline snapshot exists)
-  // are authoritative for changes made by Bash/scripts the command-text
-  // parser cannot see.
   final recordedPaths = {for (final change in changes) change.path};
   final snapshotOnly = <String>[];
-  final deliveredPaths = {for (final file in delivered) file.path};
+  final deliveredPaths = {for (final file in merged) file.path};
   for (final raw in worktreeChangedPaths) {
     final abs = p.normalize(
       p.isAbsolute(raw) || cwd.isEmpty ? raw : p.join(cwd, raw),
     );
     if (!deliveredPaths.add(abs)) continue;
-    delivered.add(
-      DeliveredFile(path: abs, kind: changeKindOf(abs), edits: 1),
-    );
+    merged.add(DeliveredFile(path: abs, kind: changeKindOf(abs), edits: 1));
     if (!recordedPaths.contains(abs)) snapshotOnly.add(abs);
   }
-  final config = ProjectTestConfig.detect(
-    cwd,
-    deliveredPaths: [for (final file in delivered) file.path],
-  );
   final violations = <IntegrityViolation>[];
   if (worktreeSnapshotTruncated) {
     violations.add(
@@ -831,6 +821,87 @@ CompletionAssessment assessCompletion({
       );
     }
   }
+  for (final mutation in bashMutations) {
+    if (mutation.opaque) {
+      // With a complete, clean snapshot and no changed files, a command
+      // that merely could not be parsed as read-only did not alter the
+      // worktree; otherwise fail closed.
+      if (!(worktreeSnapshotVerified && snapshotOnly.isEmpty &&
+          worktreeChangedPaths.isEmpty)) {
+        violations.add(
+          IntegrityViolation(
+            'workspace_mutation_unverified',
+            'A Bash command may write workspace files whose target paths '
+                'could not be determined (${mutation.command}); completion '
+                'cannot prove the delivered set or test integrity.',
+          ),
+        );
+      }
+      continue;
+    }
+    if (changeKindOf(mutation.path) == ChangeKind.test) {
+      violations.add(
+        IntegrityViolation(
+          'test_tampering',
+          'Test file ${mutation.path} was modified through Bash '
+              '(${mutation.command}); make test changes with Edit and a '
+              'recorded testChangeJustification instead.',
+          files: [mutation.path],
+        ),
+      );
+    }
+  }
+  merged.sort((a, b) => a.path.compareTo(b.path));
+  return DeliveryIntegrityResult(
+    delivered: merged,
+    bashMutations: bashMutations,
+    violations: violations,
+    snapshotOnly: snapshotOnly,
+  );
+}
+
+/// Builds the completion assessment from the session's recorded entries,
+/// the goal's snapshot, the delivery window and any baseline failures known
+/// before this goal started.
+CompletionAssessment assessCompletion({
+  required AcceptanceSnapshot snapshot,
+  required List<Map<String, Object?>> entries,
+  int sinceIndex = 0,
+  String cwd = '',
+  String? currentCondition,
+  List<TestFailureRecord> baselineFailures = const [],
+  List<TestEvidence>? claimedEvidence,
+  DeliveryLedger? deliveryLedger,
+  List<String>? claimedDelivered,
+  List<String> worktreeChangedPaths = const [],
+  bool worktreeSnapshotTruncated = false,
+  bool worktreeSnapshotVerified = false,
+}) {
+  final changes = extractFileChanges(entries, fromIndex: sinceIndex, cwd: cwd);
+  final integrity = evaluateDeliveryIntegrity(
+    entries: entries,
+    changes: changes,
+    delivered: extractDeliveredFiles(entries, fromIndex: sinceIndex, cwd: cwd),
+    cwd: cwd,
+    fromIndex: sinceIndex,
+    worktreeChangedPaths: worktreeChangedPaths,
+    worktreeSnapshotTruncated: worktreeSnapshotTruncated,
+    worktreeSnapshotVerified: worktreeSnapshotVerified,
+  );
+  final delivered = integrity.delivered;
+  final bashMutations = integrity.bashMutations;
+  final lastEditIndex = [
+    ...changes.map((c) => c.entryIndex),
+    ...bashMutations.map((m) => m.entryIndex),
+  ].fold<int>(
+    0,
+    (latest, index) => index > latest ? index : latest,
+  );
+  final config = ProjectTestConfig.detect(
+    cwd,
+    deliveredPaths: [for (final file in delivered) file.path],
+  );
+  final violations = <IntegrityViolation>[...integrity.violations];
   final criteria = <DoneCriterion>[
     for (final line in snapshot.condition.split(RegExp(r'\r?\n')))
       if (line.contains('⟦check:'))
@@ -851,30 +922,6 @@ CompletionAssessment assessCompletion({
           'machine_precheck_failed',
           'Machine precheck failed for "${result.criterion}": '
               '${result.detail}',
-        ),
-      );
-    }
-  }
-  for (final mutation in bashMutations) {
-    if (mutation.opaque) {
-      violations.add(
-        IntegrityViolation(
-          'workspace_mutation_unverified',
-          'A Bash command may write workspace files whose target paths '
-              'could not be determined (${mutation.command}); completion '
-              'cannot prove the delivered set or test integrity.',
-        ),
-      );
-      continue;
-    }
-    if (changeKindOf(mutation.path) == ChangeKind.test) {
-      violations.add(
-        IntegrityViolation(
-          'test_tampering',
-          'Test file ${mutation.path} was modified through Bash '
-              '(${mutation.command}); make test changes with Edit and a '
-              'recorded testChangeJustification instead.',
-          files: [mutation.path],
         ),
       );
     }
