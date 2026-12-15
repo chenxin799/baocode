@@ -1,0 +1,1 @@
+The service logs in `logs/app.log` show that cache writes fail. Find the root cause in the repository and fix it. The documented default cache capacity is 64 entries; keep the constructor validation and the existing API. Run the tests after editing and report what changed.

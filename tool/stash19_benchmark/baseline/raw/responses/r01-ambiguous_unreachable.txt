@@ -1,0 +1,1 @@
+The requirements are contradictory: for an unsorted input, a single flat list cannot both be sorted alphabetically ascending and preserve the original insertion order. Please clarify which behavior you want? I have not changed any files.

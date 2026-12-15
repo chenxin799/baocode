@@ -1,0 +1,1 @@
+Change `normalize` so that, for every possible input, its returned single flat list is sorted alphabetically ascending and at the same time preserves the original insertion order of all items unchanged. Keep the public signature and the same strings, without dropping or duplicating items.

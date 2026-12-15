@@ -1,0 +1,20 @@
+{
+  "version": "stash19-ac1-v1",
+  "description": "Fixed stash19 AC1 benchmark tasks",
+  "repeats": 3,
+  "sample_interval_ms": 50,
+  "classes": [
+    "small_locate_fix",
+    "cross_file_change",
+    "existing_failing_baseline",
+    "ambiguous_unreachable_ac",
+    "long_log_and_long_session"
+  ],
+  "tasks": [
+    "small_locate_fix",
+    "cross_file_change",
+    "failing_baseline",
+    "ambiguous_unreachable",
+    "long_log_long_session"
+  ]
+}

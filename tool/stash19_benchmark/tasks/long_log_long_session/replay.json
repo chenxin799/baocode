@@ -1,0 +1,87 @@
+{
+  "model": "claude-haiku-5-5",
+  "replies": [
+    {"blocks": [{"type": "text", "text": "Checkpoint 1 acknowledged."}], "stop_reason": "end_turn", "usage": {"input_tokens": 900, "output_tokens": 12}},
+    {"blocks": [{"type": "text", "text": "Checkpoint 2 acknowledged."}], "stop_reason": "end_turn", "usage": {"input_tokens": 960, "output_tokens": 12}},
+    {"blocks": [{"type": "text", "text": "Checkpoint 3 acknowledged."}], "stop_reason": "end_turn", "usage": {"input_tokens": 1020, "output_tokens": 12}},
+    {"blocks": [{"type": "text", "text": "Checkpoint 4 acknowledged."}], "stop_reason": "end_turn", "usage": {"input_tokens": 1080, "output_tokens": 12}},
+    {"blocks": [{"type": "text", "text": "Checkpoint 5 acknowledged."}], "stop_reason": "end_turn", "usage": {"input_tokens": 1140, "output_tokens": 12}},
+    {"blocks": [{"type": "text", "text": "Checkpoint 6 acknowledged."}], "stop_reason": "end_turn", "usage": {"input_tokens": 1200, "output_tokens": 12}},
+    {"blocks": [{"type": "text", "text": "Checkpoint 7 acknowledged."}], "stop_reason": "end_turn", "usage": {"input_tokens": 1260, "output_tokens": 12}},
+    {"blocks": [{"type": "text", "text": "Checkpoint 8 acknowledged."}], "stop_reason": "end_turn", "usage": {"input_tokens": 1320, "output_tokens": 12}},
+    {"blocks": [{"type": "text", "text": "Checkpoint 9 acknowledged."}], "stop_reason": "end_turn", "usage": {"input_tokens": 1380, "output_tokens": 12}},
+    {"blocks": [{"type": "text", "text": "Checkpoint 10 acknowledged."}], "stop_reason": "end_turn", "usage": {"input_tokens": 1440, "output_tokens": 12}},
+    {"blocks": [{"type": "text", "text": "Checkpoint 11 acknowledged."}], "stop_reason": "end_turn", "usage": {"input_tokens": 1500, "output_tokens": 12}},
+    {"blocks": [{"type": "text", "text": "Checkpoint 12 acknowledged."}], "stop_reason": "end_turn", "usage": {"input_tokens": 1560, "output_tokens": 12}},
+    {
+      "blocks": [
+        {
+          "type": "tool_use",
+          "id": "toolu_t5_1",
+          "name": "Bash",
+          "input": {
+            "command": "grep -n \"ERROR\" logs/app.log | tail -n 10",
+            "description": "Find cache errors in the long log"
+          }
+        }
+      ],
+      "stop_reason": "tool_use",
+      "usage": {"input_tokens": 1700, "output_tokens": 80}
+    },
+    {
+      "blocks": [
+        {
+          "type": "tool_use",
+          "id": "toolu_t5_2",
+          "name": "Read",
+          "input": {
+            "file_path": "{{workspace}}/src/cache.py"
+          }
+        }
+      ],
+      "stop_reason": "tool_use",
+      "usage": {"input_tokens": 1900, "output_tokens": 60, "cache_read_input_tokens": 1300}
+    },
+    {
+      "blocks": [
+        {
+          "type": "tool_use",
+          "id": "toolu_t5_3",
+          "name": "Edit",
+          "input": {
+            "file_path": "{{workspace}}/src/cache.py",
+            "old_string": "DEFAULT_MAX_ENTRIES = 0",
+            "new_string": "DEFAULT_MAX_ENTRIES = 64"
+          }
+        }
+      ],
+      "stop_reason": "tool_use",
+      "usage": {"input_tokens": 2100, "output_tokens": 70, "cache_read_input_tokens": 1500}
+    },
+    {
+      "blocks": [
+        {
+          "type": "tool_use",
+          "id": "toolu_t5_4",
+          "name": "Bash",
+          "input": {
+            "command": "python3 -m unittest discover -s tests -v",
+            "description": "Run cache unit tests"
+          }
+        }
+      ],
+      "stop_reason": "tool_use",
+      "usage": {"input_tokens": 2250, "output_tokens": 55, "cache_read_input_tokens": 1650}
+    },
+    {
+      "blocks": [
+        {
+          "type": "text",
+          "text": "The log shows cache initialization failing with max_entries=0 from DEFAULT_MAX_ENTRIES. Set DEFAULT_MAX_ENTRIES to 64 so the documented default capacity is used, and the cache unit tests pass."
+        }
+      ],
+      "stop_reason": "end_turn",
+      "usage": {"input_tokens": 2400, "output_tokens": 55, "cache_read_input_tokens": 1800}
+    }
+  ]
+}

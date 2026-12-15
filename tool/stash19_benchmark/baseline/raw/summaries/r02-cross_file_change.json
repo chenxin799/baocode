@@ -1,0 +1,23 @@
+{
+  "schema": 1,
+  "run_id": "r02-cross_file_change",
+  "task_id": "cross_file_change",
+  "mode": "offline",
+  "completed": true,
+  "error": null,
+  "prompts_sent": 1,
+  "turns": [
+    {
+      "turn_index": 0,
+      "is_final": true,
+      "duration_ms": 237,
+      "result_subtype": "success",
+      "is_error": false
+    }
+  ],
+  "permission_requests": 0,
+  "final_result_subtype": "success",
+  "final_result_is_error": false,
+  "mutation_count": 3,
+  "loaded_sessions": 1
+}

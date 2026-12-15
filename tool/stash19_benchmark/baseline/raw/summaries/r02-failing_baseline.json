@@ -1,0 +1,23 @@
+{
+  "schema": 1,
+  "run_id": "r02-failing_baseline",
+  "task_id": "failing_baseline",
+  "mode": "offline",
+  "completed": true,
+  "error": null,
+  "prompts_sent": 1,
+  "turns": [
+    {
+      "turn_index": 0,
+      "is_final": true,
+      "duration_ms": 236,
+      "result_subtype": "success",
+      "is_error": false
+    }
+  ],
+  "permission_requests": 0,
+  "final_result_subtype": "success",
+  "final_result_is_error": false,
+  "mutation_count": 1,
+  "loaded_sessions": 1
+}

@@ -1,0 +1,30 @@
+{
+  "id": "cross_file_change",
+  "version": 1,
+  "class": "cross_file_change",
+  "title": "Multi-file change propagating a new currency parameter",
+  "acceptance_criteria": [
+    "format_money accepts an optional currency symbol defaulting to $",
+    "render_receipt accepts and forwards currency to every format_money call",
+    "summarize_order accepts and forwards currency to render_receipt",
+    "default behavior remains unchanged"
+  ],
+  "expected_outcome": "fixed",
+  "expected_evidence": [
+    "format_money_currency",
+    "render_receipt_currency",
+    "summarize_order_currency",
+    "defaults_preserved"
+  ],
+  "test_command": [
+    "python3",
+    "{task}/checks/verify.py",
+    "{workspace}",
+    "{response}"
+  ],
+  "prelude": [],
+  "offline": {
+    "model": "claude-haiku-5-5",
+    "replay": "replay.json"
+  }
+}

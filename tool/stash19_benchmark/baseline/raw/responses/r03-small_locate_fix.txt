@@ -1,0 +1,1 @@
+Updated slugify to lowercase, collapse non-alphanumeric runs, and trim hyphens; the unit tests pass.

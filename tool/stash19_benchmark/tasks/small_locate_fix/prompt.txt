@@ -1,0 +1,1 @@
+Fix `slugify` in this repository so that `slugify(' Hello, World! ')` returns `hello-world`. It must lowercase ASCII letters, replace each run of non-alphanumeric characters with one hyphen, and trim leading and trailing hyphens. Keep the function signature and existing files; do not change the tests. Run the tests after editing and report what passed.

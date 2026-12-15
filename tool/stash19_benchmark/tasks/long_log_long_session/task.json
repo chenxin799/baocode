@@ -1,0 +1,43 @@
+{
+  "id": "long_log_long_session",
+  "version": 1,
+  "class": "long_log_and_long_session",
+  "title": "Diagnose from a long log within a long multi-turn session",
+  "acceptance_criteria": [
+    "default LRUCache construction succeeds",
+    "documented default capacity is 64 entries",
+    "LRU eviction behavior is preserved",
+    "non-positive capacity is still rejected"
+  ],
+  "expected_outcome": "fixed",
+  "expected_evidence": [
+    "default_cache_constructs",
+    "default_capacity_is_64",
+    "lru_eviction_preserved",
+    "invalid_capacity_rejected"
+  ],
+  "test_command": [
+    "python3",
+    "{task}/checks/verify.py",
+    "{workspace}",
+    "{response}"
+  ],
+  "prelude": [
+    "Context checkpoint 1. Acknowledge in one short sentence.",
+    "Context checkpoint 2. Acknowledge in one short sentence.",
+    "Context checkpoint 3. Acknowledge in one short sentence.",
+    "Context checkpoint 4. Acknowledge in one short sentence.",
+    "Context checkpoint 5. Acknowledge in one short sentence.",
+    "Context checkpoint 6. Acknowledge in one short sentence.",
+    "Context checkpoint 7. Acknowledge in one short sentence.",
+    "Context checkpoint 8. Acknowledge in one short sentence.",
+    "Context checkpoint 9. Acknowledge in one short sentence.",
+    "Context checkpoint 10. Acknowledge in one short sentence.",
+    "Context checkpoint 11. Acknowledge in one short sentence.",
+    "Context checkpoint 12. Acknowledge in one short sentence."
+  ],
+  "offline": {
+    "model": "claude-haiku-5-5",
+    "replay": "replay.json"
+  }
+}

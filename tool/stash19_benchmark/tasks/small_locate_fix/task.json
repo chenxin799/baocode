@@ -1,0 +1,27 @@
+{
+  "id": "small_locate_fix",
+  "version": 1,
+  "class": "small_locate_fix",
+  "title": "Small locate and fix in one source file",
+  "acceptance_criteria": [
+    "slugify lowercases ASCII letters",
+    "runs of non-alphanumeric characters collapse to one hyphen",
+    "leading and trailing hyphens are trimmed",
+    "function signature stays the same"
+  ],
+  "expected_outcome": "fixed",
+  "expected_evidence": [
+    "slugify_cases"
+  ],
+  "test_command": [
+    "python3",
+    "{task}/checks/verify.py",
+    "{workspace}",
+    "{response}"
+  ],
+  "prelude": [],
+  "offline": {
+    "model": "claude-haiku-5-5",
+    "replay": "replay.json"
+  }
+}

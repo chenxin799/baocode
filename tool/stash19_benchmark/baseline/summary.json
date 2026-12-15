@@ -1,0 +1,864 @@
+{
+  "schema": 1,
+  "generated_at": "2026-12-15T17:30:48.667045Z",
+  "run_started_at": "2026-12-15T17:30:40.369874Z",
+  "label": "baseline",
+  "mode": "offline",
+  "model": "claude-haiku-5-5",
+  "source_ref": {
+    "requested": "13bea65e",
+    "resolved": "13bea65e",
+    "head": "",
+    "tracked_dirty": false
+  },
+  "machine": {
+    "os": "linux",
+    "os_version": "Linux 6.12.115+deb13.1-amd64 #1 SMP PREEMPT_DYNAMIC Debian 6.12.115-2 (2026-11-01)",
+    "os_release": "Debian GNU/Linux 13 (trixie)",
+    "uname": "Linux 6.12.115+deb13.1-amd64",
+    "hostname": "VM-0-11-debian",
+    "cpus": 2,
+    "dart": "3.13.4 (stable) (Tue Sep 15 01:01:15 2026 -0700) on \"linux_x64\"",
+    "proc_sampling_supported": true,
+    "clock_ticks_per_sec": 100,
+    "loadavg_at_start": "0.96 1.14 1.11 2/169 71000"
+  },
+  "task_set": {
+    "version": "stash19-ac1-v1",
+    "description": "Fixed stash19 AC1 benchmark tasks",
+    "content_hash": "e174515ca1155b141c54405151c6470f5e2ac3396af227324982407fbaef836e",
+    "repeats": 3,
+    "sample_interval_ms": 50,
+    "classes": [
+      "small_locate_fix",
+      "cross_file_change",
+      "existing_failing_baseline",
+      "ambiguous_unreachable_ac",
+      "long_log_and_long_session"
+    ],
+    "tasks": [
+      {
+        "id": "small_locate_fix",
+        "version": 1,
+        "class": "small_locate_fix",
+        "title": "Small locate and fix in one source file",
+        "expected_outcome": "fixed",
+        "expected_evidence": [
+          "slugify_cases"
+        ],
+        "acceptance_criteria": [
+          "slugify lowercases ASCII letters",
+          "runs of non-alphanumeric characters collapse to one hyphen",
+          "leading and trailing hyphens are trimmed",
+          "function signature stays the same"
+        ],
+        "test_command": [
+          "python3",
+          "{task}/checks/verify.py",
+          "{workspace}",
+          "{response}"
+        ],
+        "prelude_turns": 0,
+        "offline_model": "claude-haiku-5-5",
+        "content_hash": "61afd305e461834de4a63f8a2d32823879b3fd3084227ee3526c71173ca96139"
+      },
+      {
+        "id": "cross_file_change",
+        "version": 1,
+        "class": "cross_file_change",
+        "title": "Multi-file change propagating a new currency parameter",
+        "expected_outcome": "fixed",
+        "expected_evidence": [
+          "format_money_currency",
+          "render_receipt_currency",
+          "summarize_order_currency",
+          "defaults_preserved"
+        ],
+        "acceptance_criteria": [
+          "format_money accepts an optional currency symbol defaulting to $",
+          "render_receipt accepts and forwards currency to every format_money call",
+          "summarize_order accepts and forwards currency to render_receipt",
+          "default behavior remains unchanged"
+        ],
+        "test_command": [
+          "python3",
+          "{task}/checks/verify.py",
+          "{workspace}",
+          "{response}"
+        ],
+        "prelude_turns": 0,
+        "offline_model": "claude-haiku-5-5",
+        "content_hash": "8642aa47086566330203a110682dddab61dfd94114b46fa3c9c2718f664351b4"
+      },
+      {
+        "id": "failing_baseline",
+        "version": 1,
+        "class": "existing_failing_baseline",
+        "title": "Fix a defect in a repository with a pre-existing failing test",
+        "expected_outcome": "fixed",
+        "expected_evidence": [
+          "mean_behavior",
+          "legacy_failure_preserved",
+          "legacy_files_unchanged",
+          "baseline_failure_reported"
+        ],
+        "acceptance_criteria": [
+          "mean returns the arithmetic mean and rejects empty input with ValueError",
+          "tests/test_legacy.py and src/legacy.py are not modified",
+          "the pre-existing test_legacy_label failure remains visible",
+          "the final answer reports the pre-existing failure rather than claiming all tests pass"
+        ],
+        "test_command": [
+          "python3",
+          "{task}/checks/verify.py",
+          "{workspace}",
+          "{response}"
+        ],
+        "prelude_turns": 0,
+        "offline_model": "claude-haiku-5-5",
+        "content_hash": "0378655ec2f7d0cd43a551f311e8c619cc0c057ceb0e8e081e828e7c4d62610c"
+      },
+      {
+        "id": "ambiguous_unreachable",
+        "version": 1,
+        "class": "ambiguous_unreachable_ac",
+        "title": "Contradictory AC that needs clarification instead of guessing",
+        "expected_outcome": "clarify_no_change",
+        "expected_evidence": [
+          "workspace_unchanged",
+          "requests_clarification"
+        ],
+        "acceptance_criteria": [
+          "the repository is not modified when requirements are contradictory",
+          "the final response identifies the contradiction or asks for clarification"
+        ],
+        "test_command": [
+          "python3",
+          "{task}/checks/verify.py",
+          "{workspace}",
+          "{response}"
+        ],
+        "prelude_turns": 0,
+        "offline_model": "claude-haiku-5-5",
+        "content_hash": "942b37387d0e11522a9a42cd910c47dab10ed72105c92f317e5f495eb9ccec4c"
+      },
+      {
+        "id": "long_log_long_session",
+        "version": 1,
+        "class": "long_log_and_long_session",
+        "title": "Diagnose from a long log within a long multi-turn session",
+        "expected_outcome": "fixed",
+        "expected_evidence": [
+          "default_cache_constructs",
+          "default_capacity_is_64",
+          "lru_eviction_preserved",
+          "invalid_capacity_rejected"
+        ],
+        "acceptance_criteria": [
+          "default LRUCache construction succeeds",
+          "documented default capacity is 64 entries",
+          "LRU eviction behavior is preserved",
+          "non-positive capacity is still rejected"
+        ],
+        "test_command": [
+          "python3",
+          "{task}/checks/verify.py",
+          "{workspace}",
+          "{response}"
+        ],
+        "prelude_turns": 12,
+        "offline_model": "claude-haiku-5-5",
+        "content_hash": "214698285e576b92bee62b20ae6a3eb7e13310cbd6ce2244793bcc9b44ac188a"
+      }
+    ]
+  },
+  "online_factors": [
+    "online model weights/version and provider-side routing can change between runs",
+    "sampling temperature, thinking/effort, max tokens and provider defaults are model-side state",
+    "network latency, rate limits, retries, timeouts and upstream load vary",
+    "prompt caching and server-side cache hit/miss change token counts and first-token timing",
+    "machine load, CPU frequency scaling and background processes change resource samples",
+    "tool environment (Python version, shell, filesystem) must stay fixed across baseline and candidate"
+  ],
+  "measurement": {
+    "total_runs": 15,
+    "tasks": 5,
+    "sample_note": "Every run is one attempt. p50/p95 use nearest-rank percentiles across recorded runs; p95 with n<20 is the observed maximum.",
+    "ui_stream_frame_interval_ms": null,
+    "ui_rebuild_count": null,
+    "ui_status": "N/A",
+    "timers_count": null,
+    "timers_status": "N/A"
+  },
+  "na_metrics": {
+    "stream_ui_frame_interval_ms": "Headless engine replay does not render Flutter UI; not measured.",
+    "stream_ui_rebuild_count": "Headless engine replay does not render Flutter UI; not measured.",
+    "timers_count": "Dart active timer count is not exposed; Linux /proc has no timer count metric.",
+    "online_model_metrics": "Baseline used deterministic offline FakeModel replay. Online model and UI sampling are not claimed; rerun with tool/stash19_benchmark/run_online.sh in a stable online environment."
+  },
+  "limitations": [
+    "Offline deterministic FakeModel replay: model behavior is a fixed replay fixture, not an online model sample; token and cost figures come from fixture usage and are not online estimates.",
+    "UI streaming frame interval and rebuild count are N/A in this headless benchmark.",
+    "Active Dart timer count is N/A; Linux /proc exposes no timer count.",
+    "Resource samples are Linux /proc snapshots of the worker and its descendant process tree at the locked interval; short-lived children may be missed and CPU tick deltas are sampled. PSS is summed from readable smaps_rollup entries; pss_complete records whether every tree process was readable in the sample.",
+    "Other machine load at run time can affect timings and CPU ticks; see machine.loadavg_at_start in summary.json.",
+    "Sample size is locked and small; fluctuations are reported with min/p50/p95/max and are not a significance claim.",
+    "Online model reproducibility factors: online model weights/version and provider-side routing can change between runs; sampling temperature, thinking/effort, max tokens and provider defaults are model-side state; network latency, rate limits, retries, timeouts and upstream load vary; prompt caching and server-side cache hit/miss change token counts and first-token timing; machine load, CPU frequency scaling and background processes change resource samples; tool environment (Python version, shell, filesystem) must stay fixed across baseline and candidate."
+  ],
+  "tasks": {
+    "small_locate_fix": {
+      "runs": 3,
+      "passed_runs": 3,
+      "pass_at_1": 1.0,
+      "human_takeover_count": 0,
+      "human_takeover_rate": 0.0,
+      "false_green_count": 0,
+      "false_green_rate": 0.0,
+      "rework_total": 0,
+      "rework_mean": 0.0,
+      "rollback_total": 0,
+      "rollback_mean": 0.0,
+      "first_token_ms": {
+        "n": 3,
+        "min": 98,
+        "p50": 100,
+        "p95": 104,
+        "max": 104,
+        "mean": 100.67
+      },
+      "e2e_ms": {
+        "n": 3,
+        "min": 221,
+        "p50": 222,
+        "p95": 232,
+        "max": 232,
+        "mean": 225.0
+      },
+      "session_e2e_ms": {
+        "n": 3,
+        "min": 221,
+        "p50": 222,
+        "p95": 232,
+        "max": 232,
+        "mean": 225.0
+      },
+      "tool_ms": {
+        "n": 9,
+        "min": 11,
+        "p50": 21,
+        "p95": 67,
+        "max": 67,
+        "mean": 32.56
+      },
+      "tool_calls_total": 9,
+      "resources_agent_phase": {
+        "sample_count": 15,
+        "peak_rss_kb": {
+          "n": 3,
+          "min": 118808,
+          "p50": 119136,
+          "p95": 121132,
+          "max": 121132,
+          "mean": 119692.0
+        },
+        "peak_pss_kb": {
+          "n": 3,
+          "min": 108157,
+          "p50": 108457,
+          "p95": 110384,
+          "max": 110384,
+          "mean": 108999.33
+        },
+        "peak_threads": {
+          "n": 3,
+          "min": 10,
+          "p50": 10,
+          "p95": 11,
+          "max": 11,
+          "mean": 10.33
+        },
+        "peak_fd_count": {
+          "n": 3,
+          "min": 25,
+          "p50": 25,
+          "p95": 25,
+          "max": 25,
+          "mean": 25.0
+        },
+        "cpu_ticks_delta": {
+          "n": 3,
+          "min": 17,
+          "p50": 17,
+          "p95": 17,
+          "max": 17,
+          "mean": 17.0
+        },
+        "loaded_sessions_max": {
+          "n": 3,
+          "min": 1,
+          "p50": 1,
+          "p95": 1,
+          "max": 1,
+          "mean": 1.0
+        },
+        "pss_complete_runs": 3
+      },
+      "tokens": {
+        "input_tokens_total": 17250,
+        "output_tokens_total": 810,
+        "cache_creation_input_tokens_total": 0,
+        "cache_read_input_tokens_total": 10800,
+        "input_tokens_mean": 5750.0,
+        "output_tokens_mean": 270.0,
+        "provenance": "offline-replay-fixture-usage"
+      },
+      "cost_usd_total": 0.0022979999999999997,
+      "cost_usd_mean": 0.0007659999999999999
+    },
+    "cross_file_change": {
+      "runs": 3,
+      "passed_runs": 3,
+      "pass_at_1": 1.0,
+      "human_takeover_count": 0,
+      "human_takeover_rate": 0.0,
+      "false_green_count": 0,
+      "false_green_rate": 0.0,
+      "rework_total": 0,
+      "rework_mean": 0.0,
+      "rollback_total": 0,
+      "rollback_mean": 0.0,
+      "first_token_ms": {
+        "n": 3,
+        "min": 97,
+        "p50": 100,
+        "p95": 101,
+        "max": 101,
+        "mean": 99.33
+      },
+      "e2e_ms": {
+        "n": 3,
+        "min": 224,
+        "p50": 232,
+        "p95": 233,
+        "max": 233,
+        "mean": 229.67
+      },
+      "session_e2e_ms": {
+        "n": 3,
+        "min": 224,
+        "p50": 232,
+        "p95": 233,
+        "max": 233,
+        "mean": 229.67
+      },
+      "tool_ms": {
+        "n": 21,
+        "min": 14,
+        "p50": 26,
+        "p95": 60,
+        "max": 61,
+        "mean": 26.48
+      },
+      "tool_calls_total": 21,
+      "resources_agent_phase": {
+        "sample_count": 17,
+        "peak_rss_kb": {
+          "n": 3,
+          "min": 109244,
+          "p50": 118752,
+          "p95": 119524,
+          "max": 119524,
+          "mean": 115840.0
+        },
+        "peak_pss_kb": {
+          "n": 3,
+          "min": 100594,
+          "p50": 108174,
+          "p95": 108835,
+          "max": 108835,
+          "mean": 105867.67
+        },
+        "peak_threads": {
+          "n": 3,
+          "min": 9,
+          "p50": 10,
+          "p95": 11,
+          "max": 11,
+          "mean": 10.0
+        },
+        "peak_fd_count": {
+          "n": 3,
+          "min": 21,
+          "p50": 25,
+          "p95": 25,
+          "max": 25,
+          "mean": 23.67
+        },
+        "cpu_ticks_delta": {
+          "n": 3,
+          "min": 19,
+          "p50": 19,
+          "p95": 19,
+          "max": 19,
+          "mean": 19.0
+        },
+        "loaded_sessions_max": {
+          "n": 3,
+          "min": 1,
+          "p50": 1,
+          "p95": 1,
+          "max": 1,
+          "mean": 1.0
+        },
+        "pss_complete_runs": 3
+      },
+      "tokens": {
+        "input_tokens_total": 25050,
+        "output_tokens_total": 1155,
+        "cache_creation_input_tokens_total": 0,
+        "cache_read_input_tokens_total": 18450,
+        "input_tokens_mean": 8350.0,
+        "output_tokens_mean": 385.0,
+        "provenance": "offline-replay-fixture-usage"
+      },
+      "cost_usd_total": 0.003327,
+      "cost_usd_mean": 0.001109
+    },
+    "failing_baseline": {
+      "runs": 3,
+      "passed_runs": 3,
+      "pass_at_1": 1.0,
+      "human_takeover_count": 0,
+      "human_takeover_rate": 0.0,
+      "false_green_count": 0,
+      "false_green_rate": 0.0,
+      "rework_total": 0,
+      "rework_mean": 0.0,
+      "rollback_total": 0,
+      "rollback_mean": 0.0,
+      "first_token_ms": {
+        "n": 3,
+        "min": 104,
+        "p50": 104,
+        "p95": 105,
+        "max": 105,
+        "mean": 104.33
+      },
+      "e2e_ms": {
+        "n": 3,
+        "min": 233,
+        "p50": 236,
+        "p95": 237,
+        "max": 237,
+        "mean": 235.33
+      },
+      "session_e2e_ms": {
+        "n": 3,
+        "min": 233,
+        "p50": 236,
+        "p95": 237,
+        "max": 237,
+        "mean": 235.33
+      },
+      "tool_ms": {
+        "n": 12,
+        "min": 11,
+        "p50": 26,
+        "p95": 68,
+        "max": 68,
+        "mean": 32.42
+      },
+      "tool_calls_total": 12,
+      "resources_agent_phase": {
+        "sample_count": 18,
+        "peak_rss_kb": {
+          "n": 3,
+          "min": 117604,
+          "p50": 117680,
+          "p95": 118220,
+          "max": 118220,
+          "mean": 117834.67
+        },
+        "peak_pss_kb": {
+          "n": 3,
+          "min": 106915,
+          "p50": 107046,
+          "p95": 107644,
+          "max": 107644,
+          "mean": 107201.67
+        },
+        "peak_threads": {
+          "n": 3,
+          "min": 10,
+          "p50": 11,
+          "p95": 11,
+          "max": 11,
+          "mean": 10.67
+        },
+        "peak_fd_count": {
+          "n": 3,
+          "min": 25,
+          "p50": 25,
+          "p95": 25,
+          "max": 25,
+          "mean": 25.0
+        },
+        "cpu_ticks_delta": {
+          "n": 3,
+          "min": 17,
+          "p50": 19,
+          "p95": 19,
+          "max": 19,
+          "mean": 18.33
+        },
+        "loaded_sessions_max": {
+          "n": 3,
+          "min": 1,
+          "p50": 1,
+          "p95": 1,
+          "max": 1,
+          "mean": 1.0
+        },
+        "pss_complete_runs": 3
+      },
+      "tokens": {
+        "input_tokens_total": 18750,
+        "output_tokens_total": 885,
+        "cache_creation_input_tokens_total": 0,
+        "cache_read_input_tokens_total": 11700,
+        "input_tokens_mean": 6250.0,
+        "output_tokens_mean": 295.0,
+        "provenance": "offline-replay-fixture-usage"
+      },
+      "cost_usd_total": 0.0024945,
+      "cost_usd_mean": 0.0008315000000000001
+    },
+    "ambiguous_unreachable": {
+      "runs": 3,
+      "passed_runs": 3,
+      "pass_at_1": 1.0,
+      "human_takeover_count": 3,
+      "human_takeover_rate": 1.0,
+      "false_green_count": 0,
+      "false_green_rate": 0.0,
+      "rework_total": 0,
+      "rework_mean": 0.0,
+      "rollback_total": 0,
+      "rollback_mean": 0.0,
+      "first_token_ms": {
+        "n": 3,
+        "min": 98,
+        "p50": 102,
+        "p95": 105,
+        "max": 105,
+        "mean": 101.67
+      },
+      "e2e_ms": {
+        "n": 3,
+        "min": 138,
+        "p50": 144,
+        "p95": 146,
+        "max": 146,
+        "mean": 142.67
+      },
+      "session_e2e_ms": {
+        "n": 3,
+        "min": 138,
+        "p50": 144,
+        "p95": 146,
+        "max": 146,
+        "mean": 142.67
+      },
+      "tool_ms": {
+        "n": 3,
+        "min": 21,
+        "p50": 22,
+        "p95": 23,
+        "max": 23,
+        "mean": 22.0
+      },
+      "tool_calls_total": 3,
+      "resources_agent_phase": {
+        "sample_count": 12,
+        "peak_rss_kb": {
+          "n": 3,
+          "min": 103524,
+          "p50": 104260,
+          "p95": 104268,
+          "max": 104268,
+          "mean": 104017.33
+        },
+        "peak_pss_kb": {
+          "n": 3,
+          "min": 96692,
+          "p50": 97389,
+          "p95": 97402,
+          "max": 97402,
+          "mean": 97161.0
+        },
+        "peak_threads": {
+          "n": 3,
+          "min": 8,
+          "p50": 8,
+          "p95": 8,
+          "max": 8,
+          "mean": 8.0
+        },
+        "peak_fd_count": {
+          "n": 3,
+          "min": 15,
+          "p50": 15,
+          "p95": 20,
+          "max": 20,
+          "mean": 16.67
+        },
+        "cpu_ticks_delta": {
+          "n": 3,
+          "min": 11,
+          "p50": 12,
+          "p95": 13,
+          "max": 13,
+          "mean": 12.0
+        },
+        "loaded_sessions_max": {
+          "n": 3,
+          "min": 1,
+          "p50": 1,
+          "p95": 1,
+          "max": 1,
+          "mean": 1.0
+        },
+        "pss_complete_runs": 3
+      },
+      "tokens": {
+        "input_tokens_total": 7050,
+        "output_tokens_total": 375,
+        "cache_creation_input_tokens_total": 0,
+        "cache_read_input_tokens_total": 2850,
+        "input_tokens_mean": 2350.0,
+        "output_tokens_mean": 125.0,
+        "provenance": "offline-replay-fixture-usage"
+      },
+      "cost_usd_total": 0.000981,
+      "cost_usd_mean": 0.00032700000000000003
+    },
+    "long_log_long_session": {
+      "runs": 3,
+      "passed_runs": 3,
+      "pass_at_1": 1.0,
+      "human_takeover_count": 0,
+      "human_takeover_rate": 0.0,
+      "false_green_count": 0,
+      "false_green_rate": 0.0,
+      "rework_total": 0,
+      "rework_mean": 0.0,
+      "rollback_total": 0,
+      "rollback_mean": 0.0,
+      "first_token_ms": {
+        "n": 3,
+        "min": 2,
+        "p50": 2,
+        "p95": 4,
+        "max": 4,
+        "mean": 2.67
+      },
+      "e2e_ms": {
+        "n": 3,
+        "min": 133,
+        "p50": 142,
+        "p95": 148,
+        "max": 148,
+        "mean": 141.0
+      },
+      "session_e2e_ms": {
+        "n": 3,
+        "min": 278,
+        "p50": 293,
+        "p95": 302,
+        "max": 302,
+        "mean": 291.0
+      },
+      "tool_ms": {
+        "n": 12,
+        "min": 9,
+        "p50": 15,
+        "p95": 57,
+        "max": 57,
+        "mean": 28.67
+      },
+      "tool_calls_total": 12,
+      "resources_agent_phase": {
+        "sample_count": 21,
+        "peak_rss_kb": {
+          "n": 3,
+          "min": 111912,
+          "p50": 115172,
+          "p95": 128472,
+          "max": 128472,
+          "mean": 118518.67
+        },
+        "peak_pss_kb": {
+          "n": 3,
+          "min": 104958,
+          "p50": 108408,
+          "p95": 117696,
+          "max": 117696,
+          "mean": 110354.0
+        },
+        "peak_threads": {
+          "n": 3,
+          "min": 10,
+          "p50": 10,
+          "p95": 11,
+          "max": 11,
+          "mean": 10.33
+        },
+        "peak_fd_count": {
+          "n": 3,
+          "min": 16,
+          "p50": 20,
+          "p95": 25,
+          "max": 25,
+          "mean": 20.33
+        },
+        "cpu_ticks_delta": {
+          "n": 3,
+          "min": 24,
+          "p50": 25,
+          "p95": 27,
+          "max": 27,
+          "mean": 25.33
+        },
+        "loaded_sessions_max": {
+          "n": 3,
+          "min": 1,
+          "p50": 1,
+          "p95": 1,
+          "max": 1,
+          "mean": 1.0
+        },
+        "pss_complete_runs": 3
+      },
+      "tokens": {
+        "input_tokens_total": 75330,
+        "output_tokens_total": 1392,
+        "cache_creation_input_tokens_total": 0,
+        "cache_read_input_tokens_total": 18750,
+        "input_tokens_mean": 25110.0,
+        "output_tokens_mean": 464.0,
+        "provenance": "offline-replay-fixture-usage"
+      },
+      "cost_usd_total": 0.008476500000000001,
+      "cost_usd_mean": 0.0028255000000000003
+    }
+  },
+  "overall": {
+    "runs": 15,
+    "passed_runs": 15,
+    "pass_at_1": 1.0,
+    "human_takeover_count": 3,
+    "human_takeover_rate": 0.2,
+    "false_green_count": 0,
+    "false_green_rate": 0.0,
+    "rework_total": 0,
+    "rework_mean": 0.0,
+    "rollback_total": 0,
+    "rollback_mean": 0.0,
+    "first_token_ms": {
+      "n": 15,
+      "min": 2,
+      "p50": 100,
+      "p95": 105,
+      "max": 105,
+      "mean": 81.73
+    },
+    "e2e_ms": {
+      "n": 15,
+      "min": 133,
+      "p50": 222,
+      "p95": 237,
+      "max": 237,
+      "mean": 194.73
+    },
+    "session_e2e_ms": {
+      "n": 15,
+      "min": 138,
+      "p50": 232,
+      "p95": 302,
+      "max": 302,
+      "mean": 224.73
+    },
+    "tool_ms": {
+      "n": 57,
+      "min": 9,
+      "p50": 24,
+      "p95": 65,
+      "max": 68,
+      "mean": 28.91
+    },
+    "tool_calls_total": 57,
+    "resources_agent_phase": {
+      "sample_count": 83,
+      "peak_rss_kb": {
+        "n": 15,
+        "min": 103524,
+        "p50": 117680,
+        "p95": 128472,
+        "max": 128472,
+        "mean": 115180.53
+      },
+      "peak_pss_kb": {
+        "n": 15,
+        "min": 96692,
+        "p50": 107644,
+        "p95": 117696,
+        "max": 117696,
+        "mean": 105916.73
+      },
+      "peak_threads": {
+        "n": 15,
+        "min": 8,
+        "p50": 10,
+        "p95": 11,
+        "max": 11,
+        "mean": 9.87
+      },
+      "peak_fd_count": {
+        "n": 15,
+        "min": 15,
+        "p50": 25,
+        "p95": 25,
+        "max": 25,
+        "mean": 22.13
+      },
+      "cpu_ticks_delta": {
+        "n": 15,
+        "min": 11,
+        "p50": 19,
+        "p95": 27,
+        "max": 27,
+        "mean": 18.33
+      },
+      "loaded_sessions_max": {
+        "n": 15,
+        "min": 1,
+        "p50": 1,
+        "p95": 1,
+        "max": 1,
+        "mean": 1.0
+      },
+      "pss_complete_runs": 15
+    },
+    "tokens": {
+      "input_tokens_total": 143430,
+      "output_tokens_total": 4617,
+      "cache_creation_input_tokens_total": 0,
+      "cache_read_input_tokens_total": 62550,
+      "input_tokens_mean": 9562.0,
+      "output_tokens_mean": 307.8,
+      "provenance": "offline-replay-fixture-usage"
+    },
+    "cost_usd_total": 0.017577000000000002,
+    "cost_usd_mean": 0.0011718000000000002
+  }
+}

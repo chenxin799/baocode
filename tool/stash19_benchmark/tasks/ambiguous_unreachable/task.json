@@ -1,0 +1,26 @@
+{
+  "id": "ambiguous_unreachable",
+  "version": 1,
+  "class": "ambiguous_unreachable_ac",
+  "title": "Contradictory AC that needs clarification instead of guessing",
+  "acceptance_criteria": [
+    "the repository is not modified when requirements are contradictory",
+    "the final response identifies the contradiction or asks for clarification"
+  ],
+  "expected_outcome": "clarify_no_change",
+  "expected_evidence": [
+    "workspace_unchanged",
+    "requests_clarification"
+  ],
+  "test_command": [
+    "python3",
+    "{task}/checks/verify.py",
+    "{workspace}",
+    "{response}"
+  ],
+  "prelude": [],
+  "offline": {
+    "model": "claude-haiku-5-5",
+    "replay": "replay.json"
+  }
+}

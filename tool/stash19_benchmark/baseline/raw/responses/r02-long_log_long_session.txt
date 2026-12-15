@@ -1,0 +1,1 @@
+The log shows cache initialization failing with max_entries=0 from DEFAULT_MAX_ENTRIES. Set DEFAULT_MAX_ENTRIES to 64 so the documented default capacity is used, and the cache unit tests pass.

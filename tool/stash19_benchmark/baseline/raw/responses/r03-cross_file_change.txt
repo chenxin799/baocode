@@ -1,0 +1,1 @@
+Propagated the optional currency symbol through format_money, render_receipt, and summarize_order; default dollar behavior is unchanged and the unit tests pass.

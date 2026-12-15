@@ -1,0 +1,1 @@
+Fixed mean to divide by len(values) with empty input still raising ValueError. The stats tests pass, but the pre-existing failure in tests/test_legacy.py (test_legacy_label expects 'ABC!' while legacy_label returns 'ABC') is still failing and was left untouched.
