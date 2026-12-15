@@ -8,6 +8,7 @@ import '../../theme/app_theme.dart';
 import '../../theme/material_file_icons.dart';
 import '../../theme/workbench_theme.dart' show themeColors;
 import '../chat_models.dart';
+import '../derived_cache.dart';
 import '../edit_detail.dart';
 import '../side_panel/file_link.dart';
 import '../side_panel/file_open.dart';
@@ -104,6 +105,80 @@ class EditStep extends StatelessWidget {
   }
 }
 
+/// How many lines an edit's card builds its full diff for: past this it
+/// waits behind "Show more", so a long diff does not build an editor and
+/// diff computation for a subtree mostly out of view.
+const editStepLargeDiffLines = 2000;
+
+/// Overrides [editStepLargeDiffLines] in a test.
+@visibleForTesting
+int? debugEditStepLargeDiffLines;
+
+final _diffSidesCache = ContentAddressedCache<DiffSides>(
+  namespace: 'diff-sides',
+  maxEntries: 24,
+  maxBytes: 8 << 20,
+  sizeOf: (sides) => sides.estimatedBytes,
+);
+
+/// The two sides of [item]'s diff, from a bounded content-addressed cache
+/// keyed by the lines' content, the file's path, the derivation version
+/// and the workspace scope; the source lines or another project never hit
+/// an entry. Theme is not in the key: the sides' text and numbers do not
+/// depend on colors.
+DiffSides diffSidesFor(CodeDiffItem item, {String scope = ''}) {
+  final hasher = ContentHasher()..addString(item.path);
+  for (final line in item.lines) {
+    hasher
+      ..addInt(line.type.index)
+      ..addInt(line.lineNumber)
+      ..addString(line.text);
+  }
+  final key = ContentCacheKey(
+    namespace: 'diff-sides',
+    scope: scope,
+    content: hasher.digest,
+    variant: 'diff-sides-v1|${item.path}',
+  );
+  if (_diffSidesCache.get(key) case final sides?) return sides;
+  final sides = DiffSides(item.lines);
+  _diffSidesCache.put(key, sides);
+  return sides;
+}
+
+String _diffScope(BuildContext context) {
+  final files = FileOpenScope.find(context);
+  if (files == null) return '';
+  return '${files.host ?? ''}|${files.root}|${files.roots.join('\u0000')}';
+}
+
+@visibleForTesting
+int get debugDiffSidesCacheEntries => _diffSidesCache.length;
+
+@visibleForTesting
+int get debugDiffSidesCacheBytes => _diffSidesCache.bytes;
+
+@visibleForTesting
+int get debugDiffSidesCacheHits => _diffSidesCache.hits;
+
+@visibleForTesting
+int get debugDiffSidesCacheMisses => _diffSidesCache.misses;
+
+@visibleForTesting
+void debugClearDiffSidesCache() {
+  _diffSidesCache
+    ..clear()
+    ..resetStats();
+}
+
+@visibleForTesting
+void debugSetDiffSidesCacheLimits({int? maxEntries, int? maxBytes}) {
+  _diffSidesCache
+    ..maxEntries = maxEntries ?? 24
+    ..maxBytes = maxBytes ?? (8 << 20)
+    ..trim();
+}
+
 /// The file's [header] over its diff, scrolling past [maxHeight], with
 /// scrollbars across each side's text along its bottom: the diff is as
 /// tall as its lines, its editors' own out of view at its foot.
@@ -126,6 +201,15 @@ class _Card extends StatefulWidget {
 
 class _CardState extends State<_Card> {
   final _horizontal = ValueNotifier<List<IdeDiffHorizontal>>(const []);
+  bool _largeShown = false;
+
+  @override
+  void didUpdateWidget(_Card oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.item.lines, widget.item.lines)) {
+      _largeShown = false;
+    }
+  }
 
   @override
   void dispose() {
@@ -190,8 +274,49 @@ class _CardState extends State<_Card> {
         ),
       ),
     ),
-    child: _Diff(widget.item, horizontal: _horizontal),
+    child:
+        widget.item.lines.length >
+                (debugEditStepLargeDiffLines ?? editStepLargeDiffLines) &&
+            !_largeShown
+        ? _LargeDiffGate(
+            lines: widget.item.lines.length,
+            onShow: () => setState(() => _largeShown = true),
+          )
+        : _Diff(widget.item, horizontal: _horizontal),
   );
+}
+
+/// A long diff's card before it is asked for: the lines stay unbuilt until
+/// the user opens them, their counts already in the header.
+class _LargeDiffGate extends StatelessWidget {
+  const _LargeDiffGate({required this.lines, required this.onShow});
+
+  final int lines;
+  final VoidCallback onShow;
+
+  @override
+  Widget build(BuildContext context) {
+    final l10n = context.l10n;
+    return ChatUnselectable(
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+        child: Align(
+          alignment: Alignment.centerLeft,
+          child: TextButton(
+            onPressed: onShow,
+            style: TextButton.styleFrom(
+              foregroundColor: AppColors.textMuted,
+              padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 4),
+              minimumSize: const Size(0, 28),
+              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+              textStyle: const TextStyle(fontSize: 12),
+            ),
+            child: Text('${l10n.stashLines(lines)} · ${l10n.sessionShowMore}'),
+          ),
+        ),
+      ),
+    );
+  }
 }
 
 /// A scrollbar across an [editor]'s text, as the card's own down it is
@@ -420,6 +545,13 @@ class DiffSides {
   /// How many lines tall the diff is, inline: its context lines once, its
   /// removed and added lines each.
   int get rows => originalNumbers.length + modifiedNumbers.length - _context;
+
+  /// Accounted bytes in the sides cache: the two texts and line numbers.
+  int get estimatedBytes =>
+      original.length * 2 +
+      modified.length * 2 +
+      (originalNumbers.length + modifiedNumbers.length) * 8 +
+      128;
 }
 
 /// The diff as the IDE's diff editor shows it ([IdeCodeDiff]), inline
@@ -438,19 +570,30 @@ class _Diff extends StatefulWidget {
 }
 
 class _DiffState extends State<_Diff> {
-  late DiffSides _sides = DiffSides(widget.item.lines);
+  DiffSides? _sides;
+  CodeDiffItem? _sidesItem;
+  String? _sidesScope;
 
   @override
   void didUpdateWidget(_Diff oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (!identical(oldWidget.item.lines, widget.item.lines)) {
-      _sides = DiffSides(widget.item.lines);
+      _sides = null;
+      _sidesItem = null;
     }
   }
 
   @override
   Widget build(BuildContext context) {
-    final sides = _sides;
+    final scope = _diffScope(context);
+    if (_sides == null ||
+        !identical(_sidesItem, widget.item) ||
+        _sidesScope != scope) {
+      _sides = diffSidesFor(widget.item, scope: scope);
+      _sidesItem = widget.item;
+      _sidesScope = scope;
+    }
+    final sides = _sides!;
     final rows = sides.rows < 1 ? 1 : sides.rows;
     return SizedBox(
       height: rows * IdeCodeDiff.lineHeight(context),

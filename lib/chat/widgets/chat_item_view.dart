@@ -204,10 +204,11 @@ String chatItemCopyText(
   ChatItem item, {
   bool expanded = false,
   AppLocalizations? l10n,
+  String scope = '',
 }) => switch (item) {
   CodeDiffItem() when EditDetail.current.value == EditDetail.card => '',
-  CodeDiffItem() => chatItemPlainText(item, l10n: l10n),
-  _ => chatItemPlainText(item, expanded: expanded, l10n: l10n),
+  CodeDiffItem() => chatItemPlainText(item, l10n: l10n, scope: scope),
+  _ => chatItemPlainText(item, expanded: expanded, l10n: l10n, scope: scope),
 };
 
 /// The text of [item] as the history shows it, for copying items that are
@@ -219,6 +220,7 @@ String chatItemPlainText(
   ChatItem item, {
   bool expanded = false,
   AppLocalizations? l10n,
+  String scope = '',
 }) {
   final strings = l10n ?? englishLocalizations;
   String inline(String text) {
@@ -300,7 +302,7 @@ String chatItemPlainText(
         ),
         if (expanded) ...[
           '\$ $command',
-          if (terminalOutput(output).text case final printed
+          if (terminalOutput(output, scope: scope).text case final printed
               when printed.isNotEmpty)
             printed,
         ],

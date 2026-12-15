@@ -68,7 +68,8 @@ class CommandStep extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     // Rendered once opened: most steps stay closed.
-    final printed = expanded ? terminalOutput(output) : null;
+    final scope = terminalOutputScope(context);
+    final printed = expanded ? terminalOutput(output, scope: scope) : null;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -108,7 +109,13 @@ class CommandStep extends StatelessWidget {
                 ),
                 if (printed != null && printed.text.isNotEmpty) ...[
                   const SizedBox(height: 8),
-                  if (printed.styled)
+                  if (printed.isLong)
+                    TerminalOutputView(
+                      printed,
+                      style: stepMono,
+                      followEnd: _running,
+                    )
+                  else if (printed.styled)
                     Text.rich(printed.span, style: stepMono)
                   else
                     Text(printed.text, style: stepMono),
@@ -139,6 +146,7 @@ class _CommandMenu extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final scope = terminalOutputScope(context);
     return SidebarMenu(
       placement: (side: FloatingSide.bottom, align: FloatingAlign.end),
       items: () => [
@@ -147,7 +155,7 @@ class _CommandMenu extends StatelessWidget {
           icon: Icons.content_copy_rounded,
           onSelected: () => _copy(command),
         ),
-        if (terminalOutput(output).text case final printed
+        if (terminalOutput(output, scope: scope).text case final printed
             when printed.isNotEmpty)
           SidebarMenuItem(
             context.l10n.commandCopyOutput,

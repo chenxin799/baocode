@@ -19,6 +19,7 @@ import '../side_panel/file_link.dart';
 import '../side_panel/file_link_menu.dart';
 import '../composer/composer_embeds.dart' show FileImageChip;
 import '../side_panel/file_open.dart';
+import '../derived_cache.dart';
 import 'code_citation.dart';
 import 'content_image.dart';
 import 'hover_scrollbar.dart';
@@ -233,11 +234,13 @@ class _MarkdownViewState extends State<MarkdownView> {
   }
 
   Widget _build(BuildContext context, double? snapRatio) {
+    final scope = _workspaceScope(context);
     final from = (
       widget.style,
       themeColors,
       WorkbenchThemeScope.restyles,
       snapRatio,
+      scope,
     );
     if (from != _segmentsFrom) _segments = const [];
     _segmentsFrom = from;
@@ -249,7 +252,7 @@ class _MarkdownViewState extends State<MarkdownView> {
       for (final (i, text) in texts.indexed)
         i < old.length && old[i].text == text
             ? old[i]
-            : _Segment(text, _parse(text, keep: old.isEmpty)),
+            : _Segment(text, _parse(text, keep: old.isEmpty, scope: scope)),
     ];
     _gallery.clear();
     final options = MarkdownOptions();
@@ -289,47 +292,70 @@ class _MarkdownViewState extends State<MarkdownView> {
     );
   }
 
-  /// Segments parsed lately, by their text, the latest last: a message
-  /// scrolled out of the history and back (the minimap scrubbed through
-  /// it, back and forth) is not parsed again. Its nodes are only read.
-  static final Map<String, List<md.Node>> _parsed = {};
+  /// Segments parsed lately, addressed by their content digest, workspace
+  /// scope and parser version: a message scrolled out of the history and
+  /// back (the minimap scrubbed through it, back and forth) is not parsed
+  /// again; a project's text never hits another's entry. Its nodes are only
+  /// read.
+  static final ContentAddressedCache<_ParsedNodes> _parseCache =
+      ContentAddressedCache(
+        namespace: 'markdown-parse',
+        maxEntries: 0,
+        maxBytes: 0,
+        sizeOf: (entry) => entry.bytes,
+      );
 
-  /// How many parsed texts, and how many characters of them, are kept:
+  static const _parserVersion = 'markdown-parse-v1';
+  static final _parseDigest = ContentDigestMemo();
+  static String _parseDigestScope = '';
+
+  /// How many parsed texts, and how many bytes of them, are kept:
   /// headless keeps far fewer (no window scrolls back through them),
   /// the desktop as before.
   static int get _parsedKept => AppPlatform.isHeadless ? 32 : 480;
   static int get _parsedMaxChars =>
       AppPlatform.isHeadless ? 128 * 1024 : 2 * 1024 * 1024;
-  static int _parsedChars = 0;
+
+  static void _configureParseCache() {
+    final entries = _parsedKept;
+    final bytes = _parsedMaxChars;
+    if (_parseCache.maxEntries != entries || _parseCache.maxBytes != bytes) {
+      _parseCache.configure(maxEntries: entries, maxBytes: bytes);
+    }
+  }
 
   /// [text] parsed, as lately if it was; kept for later if [keep] (not as a
   /// reply streams in: each would be kept a moment, the others pushed out).
-  static List<md.Node> _parse(String text, {required bool keep}) {
-    if (_parsed.remove(text) case final nodes?) {
-      _parsed[text] = nodes;
-      _trimParsed();
-      return nodes;
+  static List<md.Node> _parse(
+    String text, {
+    required bool keep,
+    String scope = '',
+  }) {
+    _configureParseCache();
+    if (_parseDigestScope != scope) {
+      _parseDigest.clear();
+      _parseDigestScope = scope;
     }
+    final key = ContentCacheKey(
+      namespace: 'markdown-parse',
+      scope: scope,
+      content: _parseDigest.of(text),
+      variant: _parserVersion,
+    );
+    if (_parseCache.get(key) case final entry?) return entry.nodes;
     final nodes = MarkdownView._document.parse(text);
     if (endsInOpenFence(text)) _markWriting(nodes);
-    if (keep && text.length <= _parsedMaxChars ~/ 4) {
-      _parsed[text] = nodes;
-      _parsedChars += text.length;
-      _trimParsed();
+    final bytes = _utf8Length(text);
+    if (keep && bytes <= _parsedMaxChars ~/ 4) {
+      _parseCache.put(key, _ParsedNodes(nodes, bytes));
     }
     return nodes;
   }
 
-  /// Drops the oldest kept texts until the count and the characters are
-  /// within [_parsedKept] and [_parsedMaxChars]: a text dropped here is
-  /// simply parsed again when it next shows.
-  static void _trimParsed() {
-    while (_parsed.isNotEmpty &&
-        (_parsed.length > _parsedKept || _parsedChars > _parsedMaxChars)) {
-      final oldest = _parsed.keys.first;
-      _parsed.remove(oldest);
-      _parsedChars -= oldest.length;
-    }
+  static String _workspaceScope(BuildContext context) {
+    final files = FileOpenScope.find(context);
+    if (files == null) return '';
+    return '${files.host ?? ''}|${files.root}|${files.roots.join('\u0000')}';
   }
 
   Widget _buildBlocks(BuildContext context, _Segment segment) {
@@ -409,6 +435,36 @@ class _MarkdownViewState extends State<MarkdownView> {
   }
 }
 
+class _ParsedNodes {
+  const _ParsedNodes(this.nodes, this.bytes);
+
+  final List<md.Node> nodes;
+  final int bytes;
+}
+
+/// The UTF-8 size of [text], which the parse cache budgets by.
+int _utf8Length(String text) {
+  var bytes = 0;
+  for (var i = 0; i < text.length; i++) {
+    final unit = text.codeUnitAt(i);
+    if (unit < 0x80) {
+      bytes += 1;
+    } else if (unit < 0x800) {
+      bytes += 2;
+    } else if (unit >= 0xD800 &&
+        unit <= 0xDBFF &&
+        i + 1 < text.length &&
+        text.codeUnitAt(i + 1) >= 0xDC00 &&
+        text.codeUnitAt(i + 1) <= 0xDFFF) {
+      bytes += 4;
+      i++;
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+}
+
 /// The parse cache's limits and holdings: what a test asserts the
 /// headless tightening against, parses through, and clears between
 /// tests sharing the static cache.
@@ -419,19 +475,31 @@ int get debugParsedKept => _MarkdownViewState._parsedKept;
 int get debugParsedMaxChars => _MarkdownViewState._parsedMaxChars;
 
 @visibleForTesting
-int get debugParsedCount => _MarkdownViewState._parsed.length;
+int get debugParsedCount => _MarkdownViewState._parseCache.length;
 
 @visibleForTesting
-int get debugParsedChars => _MarkdownViewState._parsedChars;
+int get debugParsedChars => _MarkdownViewState._parseCache.bytes;
 
 @visibleForTesting
-List<md.Node> debugParseMarkdown(String text) =>
-    _MarkdownViewState._parse(text, keep: true);
+int get debugParsedHits => _MarkdownViewState._parseCache.hits;
+
+@visibleForTesting
+int get debugParsedMisses => _MarkdownViewState._parseCache.misses;
+
+@visibleForTesting
+int get debugParsedEvictions => _MarkdownViewState._parseCache.evictions;
+
+@visibleForTesting
+List<md.Node> debugParseMarkdown(String text, {String scope = ''}) =>
+    _MarkdownViewState._parse(text, keep: true, scope: scope);
 
 @visibleForTesting
 void debugClearParsedMarkdown() {
-  _MarkdownViewState._parsed.clear();
-  _MarkdownViewState._parsedChars = 0;
+  _MarkdownViewState._parseCache
+    ..clear()
+    ..resetStats();
+  _MarkdownViewState._parseDigest.clear();
+  _MarkdownViewState._parseDigestScope = '';
 }
 
 /// [data] cut into segments to parse each on its own, the same blocks as

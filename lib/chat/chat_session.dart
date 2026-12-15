@@ -227,10 +227,53 @@ class ChatSession extends ChangeNotifier implements ChatFeed {
         _keptSeq = _transcript.lastSeq;
         _keptPaths.clear();
       }
-      _cache.clear();
+      // A streamed text delta changes no projection cached here: the
+      // conversation's file lists, tasks and edits are derived from
+      // structural items (and different events bump them below). Clearing
+      // all of them on every token made each streamed word scan the whole
+      // transcript.
+      _invalidateDerivedFor(event);
       _timeQuiet();
       _reviewEvent(event);
       notifyListeners();
+    }
+  }
+
+  /// Invalidates the derived projections whose inputs [event] changed.
+  /// Streamed text and status changes keep every cached projection; a new
+  /// or removed item rewinds or prepends history, or a file/task change,
+  /// invalidates the ones derived from it.
+  void _invalidateDerivedFor(KernelEvent event) {
+    switch (event) {
+      case FileEdited():
+        _invalidateDerived(const {#fileChanges, #turnEdits, #filesSeen});
+      case ChangesReverted():
+        _invalidateDerived(const {#fileChanges, #turnEdits});
+      case TasksReported():
+        _invalidateDerived(const {#tasks, #terminalTasks});
+      case ItemUpserted() ||
+          ItemCompleted() ||
+          ItemRemoved() ||
+          HistoryPrepended() ||
+          Rewound():
+        _invalidateAllDerived();
+      case KernelInfoChanged():
+        _invalidateAllDerived();
+      case TurnStarted() ||
+          ActivityReported() ||
+          TurnEnded() ||
+          TextDelta() ||
+          QueueReordered() ||
+          InteractionRequested() ||
+          InteractionResolved() ||
+          PlanWritten() ||
+          OutputReported() ||
+          UsageReported() ||
+          GoalReported() ||
+          SwarmReported() ||
+          StatsReported() ||
+          SessionRenamed():
+        break;
     }
   }
 
@@ -452,6 +495,7 @@ class ChatSession extends ChangeNotifier implements ChatFeed {
       changes: [for (final edit in _transcript.edits) edit.change],
       queuedInPlace: _queuedInPlace,
     );
+    _invalidateAllDerived();
     _connect(descriptor);
     notifyListeners();
   }
@@ -769,23 +813,19 @@ class ChatSession extends ChangeNotifier implements ChatFeed {
   /// last round's, until a message is sent after it.
   PlanItem? get awaitingPlan {
     if (_kernel is! StartsPlans) return null;
-    // Looked up once a change: asked on each, as the turn streams.
-    final key = (_transcript, _transcript.version, _transcript.length);
-    if (_awaitingPlan case (final at, final plan) when at == key) return plan;
-    PlanItem? found;
-    for (var i = _transcript.length - 1; i >= 0; i--) {
-      final item = _transcript.itemAt(i);
-      if (item is UserMessageItem) break;
-      if (item is PlanItem) {
-        if (item.status == PlanStatus.awaiting) found = item;
-        break;
+    return _cached(#awaitingPlan, () {
+      PlanItem? found;
+      for (var i = _transcript.length - 1; i >= 0; i--) {
+        final item = _transcript.itemAt(i);
+        if (item is UserMessageItem) break;
+        if (item is PlanItem) {
+          if (item.status == PlanStatus.awaiting) found = item;
+          break;
+        }
       }
-    }
-    _awaitingPlan = (key, found);
-    return found;
+      return (plan: found);
+    }).plan;
   }
-
-  ((Transcript, int, int), PlanItem?)? _awaitingPlan;
 
   /// Whether the plan awaiting can be started now: not while the turn
   /// that put it is still under way.
@@ -922,7 +962,7 @@ class ChatSession extends ChangeNotifier implements ChatFeed {
       cleared |= _clearedTasks.add(task.id);
     }
     if (!cleared) return;
-    _cache.remove(#terminalTasks);
+    _invalidateDerived(const {#terminalTasks});
     notifyListeners();
   }
 
@@ -1155,7 +1195,7 @@ class ChatSession extends ChangeNotifier implements ChatFeed {
     _keptSeq = _transcript.lastSeq;
     _keptPaths.clear();
     if (_activeReview case final review?) unawaited(review.keepAll());
-    _cache.clear();
+    _invalidateAllDerived();
     notifyListeners();
   }
 
@@ -1175,7 +1215,7 @@ class ChatSession extends ChangeNotifier implements ChatFeed {
     for (final change in changes) {
       _keptPaths[change.path] = _transcript.lastSeq;
     }
-    _cache.clear();
+    _invalidateAllDerived();
     notifyListeners();
   }
 
@@ -1212,8 +1252,41 @@ class ChatSession extends ChangeNotifier implements ChatFeed {
   /// and undoes them part by part with it); null without one.
   ChangeReview? get changeReview => _activeReview;
 
-  final Map<Symbol, Object> _cache = {};
-  int _cacheVersion = -1;
+  /// Derived projections of the transcript, each with the source revision
+  /// and workspace it was computed for. A projection stays valid while its
+  /// inputs do not change (see [_invalidateDerivedFor]); its key includes
+  /// the workspace and its revision, so switching workspace or an input
+  /// never returns an older projection.
+  final Map<Symbol, _DerivedCacheEntry> _cache = {};
+  final Map<Symbol, int> _derivedRevisions = {};
+  int _derivedHits = 0;
+  int _derivedComputes = 0;
+
+  @visibleForTesting
+  int get debugDerivedHits => _derivedHits;
+
+  @visibleForTesting
+  int get debugDerivedComputes => _derivedComputes;
+
+  @visibleForTesting
+  void debugResetDerivedStats() {
+    _derivedHits = 0;
+    _derivedComputes = 0;
+  }
+
+  void _invalidateDerived(Iterable<Symbol> keys) {
+    for (final key in keys) {
+      _derivedRevisions[key] = (_derivedRevisions[key] ?? 0) + 1;
+      _cache.remove(key);
+    }
+  }
+
+  void _invalidateAllDerived() {
+    for (final key in _cache.keys) {
+      _derivedRevisions[key] = (_derivedRevisions[key] ?? 0) + 1;
+    }
+    _cache.clear();
+  }
 
   /// The number of the last image in the conversation (0 before any): a
   /// new one is numbered on from it, as Claude Code numbers what is pasted.
@@ -1237,11 +1310,19 @@ class ChatSession extends ChangeNotifier implements ChatFeed {
   });
 
   T _cached<T extends Object>(Symbol key, T Function() compute) {
-    if (_cacheVersion != _transcript.version) {
-      _cache.clear();
-      _cacheVersion = _transcript.version;
+    final revision = _derivedRevisions[key] ?? 0;
+    final workspace = kernelContext.cwd;
+    final entry = _cache[key];
+    if (entry != null &&
+        entry.revision == revision &&
+        entry.workspace == workspace) {
+      _derivedHits++;
+      return entry.value as T;
     }
-    return _cache.putIfAbsent(key, compute) as T;
+    _derivedComputes++;
+    final value = compute();
+    _cache[key] = _DerivedCacheEntry(value, revision, workspace);
+    return value;
   }
 
   // --- Commands ---------------------------------------------------------------
@@ -1563,6 +1644,7 @@ class ChatSession extends ChangeNotifier implements ChatFeed {
   @override
   void dispose() {
     _disposed = true;
+    _cache.clear();
     draft.removeListener(_draftChanged);
     AutoKeepChangesSetting.changes?.removeListener(_autoKeepChanged);
     _quietTimer?.cancel();
@@ -1573,6 +1655,14 @@ class ChatSession extends ChangeNotifier implements ChatFeed {
     _kernel.dispose();
     super.dispose();
   }
+}
+
+class _DerivedCacheEntry {
+  const _DerivedCacheEntry(this.value, this.revision, this.workspace);
+
+  final Object value;
+  final int revision;
+  final String? workspace;
 }
 
 /// What [session]'s agent tells of its edits as it makes them, for the

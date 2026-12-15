@@ -1,9 +1,11 @@
 import 'dart:convert';
 import 'dart:math' as math;
 
-import 'package:flutter/painting.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 
 import '../../ide/terminal/terminal_colors.dart';
+import '../../l10n/l10n.dart';
 
 import 'package:bao_xterm/addons/addon_unicode_graphemes/unicode_grapheme_provider.dart';
 import 'package:bao_xterm/common/buffer/cell_data.dart';
@@ -14,6 +16,9 @@ import 'package:bao_xterm/headless/terminal.dart' as xterm;
 
 import '../../theme/app_theme.dart';
 import '../../theme/workbench_theme.dart' show WorkbenchColors, themeColors;
+import '../derived_cache.dart';
+import '../selection/chat_selection.dart';
+import '../side_panel/file_open.dart';
 
 /// What a command printed, as a terminal shows it: in color, and with what
 /// it wrote over (a `\r` progress line, a line erased and printed again) as
@@ -22,10 +27,12 @@ import '../../theme/workbench_theme.dart' show WorkbenchColors, themeColors;
 /// Output that asks nothing of a terminal (no escape, `\r` or backspace)
 /// comes back as it is, trimmed at the end. The rest goes through a headless
 /// terminal wide and long enough to hold it, read back from its buffer.
-/// Results are cached by output, which never changes for an item: a new
-/// output comes as a new string. They have the theme's colors in them: a
-/// new color theme renders them again.
-TerminalOutput terminalOutput(String output) {
+/// Results are kept in a bounded, content-addressed cache: the key is the
+/// output's content digest, the workspace scope and the theme, never the
+/// output string itself; entries and accounted bytes are both limited, with
+/// the least recently used dropped first. A new theme or another project
+/// never hits another's entry.
+TerminalOutput terminalOutput(String output, {String scope = ''}) {
   if (!output.contains('\x1b') &&
       !output.contains('\r') &&
       !output.contains('\b')) {
@@ -35,24 +42,102 @@ TerminalOutput terminalOutput(String output) {
   final terminal = terminalColorTheme.value;
   if (!identical(colors, _cacheColors) ||
       !identical(terminal, _cacheTerminal)) {
-    _cache.clear();
+    _terminalCache.clear();
+    _terminalDigest.clear();
     _cacheColors = colors;
     _cacheTerminal = terminal;
+    _themeSignature = _themeKey(colors, terminal);
   }
-  final result = _cache.remove(output) ?? _render(output);
-  _cache[output] = result;
-  if (_cache.length > _cacheSize) _cache.remove(_cache.keys.first);
+  final signature = _themeSignature ??= _themeKey(colors, terminal);
+  if (_terminalDigestScope != scope) {
+    _terminalDigest.clear();
+    _terminalDigestScope = scope;
+  }
+  final key = ContentCacheKey(
+    namespace: 'terminal-output',
+    scope: scope,
+    content: _terminalDigest.of(output),
+    variant: signature,
+  );
+  if (_terminalCache.get(key) case final cached?) return cached;
+  final result = _render(output);
+  _terminalCache.put(key, result);
   return result;
 }
 
-/// The last outputs rendered, least recently used first: enough for the
-/// open steps of a conversation and the growing output of a running one.
-final _cache = <String, TerminalOutput>{};
-const _cacheSize = 64;
+/// A workspace scope for terminal output: its project root and folders on
+/// its host. Two projects with the same output never share an entry.
+String terminalOutputScope(BuildContext context) {
+  final files = FileOpenScope.find(context);
+  if (files == null) return '';
+  return '${files.host ?? ''}|${files.root}|${files.roots.join('\u0000')}';
+}
 
-/// The themes [_cache] was rendered in.
+final _terminalCache = ContentAddressedCache<TerminalOutput>(
+  namespace: 'terminal-output',
+  maxEntries: 48,
+  maxBytes: 4 << 20,
+  sizeOf: _terminalOutputBytes,
+);
+
+const _defaultTerminalCacheEntries = 48;
+const _defaultTerminalCacheBytes = 4 << 20;
+
+final _terminalDigest = ContentDigestMemo();
+String? _terminalDigestScope;
+
 WorkbenchColors? _cacheColors;
 TerminalColorTheme? _cacheTerminal;
+String? _themeSignature;
+
+String _themeKey(WorkbenchColors colors, TerminalColorTheme terminal) =>
+    '${colors.theme.id}|${colors.theme.settingsId}|${colors.type.index}|'
+    '${identityHashCode(colors)}|${identityHashCode(terminal)}';
+
+int _terminalOutputBytes(TerminalOutput output) {
+  // UTF-16 text, the runs that make it up, and the spans built from them.
+  var bytes = output.text.length * 2 + 48;
+  for (final run in output.runs) {
+    bytes += run.text.length * 2 + 48;
+  }
+  if (output._spanBuilt) bytes += output.runs.length * 24;
+  return bytes;
+}
+
+@visibleForTesting
+int get debugTerminalOutputCacheEntries => _terminalCache.length;
+
+@visibleForTesting
+int get debugTerminalOutputCacheBytes => _terminalCache.bytes;
+
+@visibleForTesting
+int get debugTerminalOutputCacheHits => _terminalCache.hits;
+
+@visibleForTesting
+int get debugTerminalOutputCacheMisses => _terminalCache.misses;
+
+@visibleForTesting
+int get debugTerminalOutputCacheEvictions => _terminalCache.evictions;
+
+@visibleForTesting
+void debugClearTerminalOutputCache() {
+  _terminalCache
+    ..clear()
+    ..resetStats();
+  _cacheColors = null;
+  _cacheTerminal = null;
+  _themeSignature = null;
+  _terminalDigest.clear();
+  _terminalDigestScope = null;
+}
+
+@visibleForTesting
+void debugSetTerminalOutputCacheLimits({int? maxEntries, int? maxBytes}) {
+  _terminalCache
+    ..maxEntries = maxEntries ?? _defaultTerminalCacheEntries
+    ..maxBytes = maxBytes ?? _defaultTerminalCacheBytes
+    ..trim();
+}
 
 /// The widest a line gets before it wraps (and is joined back).
 const _maxColumns = 500;
@@ -308,11 +393,336 @@ class TerminalOutput {
   final bool styled;
 
   /// [runs] as spans, over the step's style.
-  late final TextSpan span = TextSpan(
-    children: [
-      for (final run in runs) TextSpan(text: run.text, style: run.style),
-    ],
-  );
+  late final TextSpan span = _buildSpan();
+
+  bool _spanBuilt = false;
+
+  TextSpan _buildSpan() {
+    _spanBuilt = true;
+    return TextSpan(
+      children: [
+        for (final run in runs) TextSpan(text: run.text, style: run.style),
+      ],
+    );
+  }
+
+  /// How many lines [text] has (at least one for non-empty text).
+  int get lineCount => _lineCount ??= _countLines(0, text.length);
+  int? _lineCount;
+
+  int _countLines(int start, int end) {
+    if (end <= start) return 0;
+    var lines = 1;
+    for (var i = start; i < end; i++) {
+      if (text.codeUnitAt(i) == 0x0A) lines++;
+    }
+    return lines;
+  }
+
+  /// Whether the output is long enough that showing it as one paragraph
+  /// would build an invisible subtree: it is shown a page at a time.
+  bool get isLong =>
+      lineCount > terminalOutputLazyLines ||
+      text.length > terminalOutputLazyChars;
+
+  /// Pages of [text] (with their spans built only when shown): at most
+  /// [linesPerPage] lines and about [maxChars] characters each, cut only
+  /// between lines so that copying pages joins back to [text] unchanged.
+  List<TerminalOutputPage> pages({
+    int linesPerPage = terminalOutputPageLines,
+    int maxChars = terminalOutputPageChars,
+  }) {
+    final key = (linesPerPage, maxChars);
+    if (_pagesCache[key] case final cached?) return cached;
+    final pages = <TerminalOutputPage>[];
+    var pageStart = 0;
+    var linesInPage = 0;
+    for (var i = 0; i < text.length; i++) {
+      if (text.codeUnitAt(i) != 0x0A) continue;
+      linesInPage++;
+      final chars = i + 1 - pageStart;
+      if ((linesInPage >= linesPerPage || chars >= maxChars) &&
+          i + 1 < text.length) {
+        pages.add(TerminalOutputPage._(this, pageStart, i));
+        pageStart = i + 1;
+        linesInPage = 0;
+      }
+    }
+    if (pageStart < text.length) {
+      pages.add(TerminalOutputPage._(this, pageStart, text.length));
+    }
+    _pagesCache[key] = pages;
+    return pages;
+  }
+
+  final Map<(int, int), List<TerminalOutputPage>> _pagesCache = {};
+
+  TextSpan _spanBetween(int start, int end) {
+    final children = <InlineSpan>[];
+    var offset = 0;
+    for (final run in runs) {
+      final runEnd = offset + run.text.length;
+      if (runEnd > start && offset < end) {
+        final from = math.max(start, offset) - offset;
+        final to = math.min(end, runEnd) - offset;
+        if (to > from) {
+          children.add(
+            TextSpan(text: run.text.substring(from, to), style: run.style),
+          );
+        }
+      }
+      offset = runEnd;
+      if (offset >= end) break;
+    }
+    return TextSpan(children: children);
+  }
+}
+
+/// How many lines a [TerminalOutput] has before it is shown a page at a
+/// time (and how many characters, for long lines).
+const terminalOutputLazyLines = 500;
+const terminalOutputLazyChars = 200000;
+
+/// A page of a long [TerminalOutput]: a line range no paragraph builds
+/// unless shown.
+const terminalOutputPageLines = 200;
+const terminalOutputPageChars = 64 * 1024;
+
+/// One page of a long [TerminalOutput], its text and span made on first
+/// use.
+class TerminalOutputPage {
+  TerminalOutputPage._(this._output, this.startChar, this.endChar);
+
+  final TerminalOutput _output;
+  final int startChar;
+  final int endChar;
+
+  String? _text;
+  TextSpan? _span;
+
+  /// The page's text, without the line break before the next page.
+  String get text => _text ??= _output.text.substring(startChar, endChar);
+
+  /// The page's runs as spans; built once shown.
+  TextSpan get span => _span ??= _output._spanBetween(startChar, endChar);
+
+  int get lineCount => _output._countLines(startChar, endChar);
+
+  Widget build(TextStyle style) =>
+      _output.styled ? Text.rich(span, style: style) : Text(text, style: style);
+}
+
+/// A long terminal output shown a page at a time: only the pages asked for
+/// are built, the rest behind a "Show more" row that copies their text as
+/// part of a selection. Scrolling stays the step's own.
+///
+/// With [followEnd] (a command still running) it starts at the last page,
+/// the end it follows, and pages earlier ones in as asked: the newest
+/// lines are what shows, as they were before.
+class TerminalOutputView extends StatefulWidget {
+  const TerminalOutputView(
+    this.output, {
+    super.key,
+    required this.style,
+    this.followEnd = false,
+  });
+
+  final TerminalOutput output;
+  final TextStyle style;
+  final bool followEnd;
+
+  @override
+  State<TerminalOutputView> createState() => _TerminalOutputViewState();
+}
+
+class _TerminalOutputViewState extends State<TerminalOutputView> {
+  late List<TerminalOutputPage> _pages = widget.output.pages();
+  late int _firstPage = widget.followEnd ? math.max(0, _pages.length - 1) : 0;
+  late int _lastPage = widget.followEnd
+      ? _pages.length
+      : math.min(1, _pages.length);
+
+  @override
+  void didUpdateWidget(TerminalOutputView oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.output, widget.output) ||
+        oldWidget.followEnd != widget.followEnd) {
+      _pages = widget.output.pages();
+      _firstPage = widget.followEnd ? math.max(0, _pages.length - 1) : 0;
+      _lastPage = widget.followEnd ? _pages.length : math.min(1, _pages.length);
+    }
+  }
+
+  int _lines(int from, int to) =>
+      _pages.skip(from).take(to - from).fold(0, (sum, p) => sum + p.lineCount);
+
+  @override
+  Widget build(BuildContext context) {
+    final total = _pages.fold<int>(0, (lines, page) => lines + page.lineCount);
+    final earlier = _firstPage > 0 ? _lines(0, _firstPage) : 0;
+    final shownLines = _lines(_firstPage, _lastPage);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        if (_firstPage > 0)
+          _LogShowMore(
+            fullText: widget.output.text,
+            fromChar: 0,
+            toChar: _pages[_firstPage].startChar - 1,
+            label: '${context.l10n.sessionShowMore} ($earlier)',
+            onShow: () => setState(() {
+              _firstPage = math.max(0, _firstPage - 1);
+            }),
+          ),
+        for (var i = _firstPage; i < _lastPage; i++)
+          _pages[i].build(widget.style),
+        if (_lastPage < _pages.length)
+          _LogShowMore(
+            fullText: widget.output.text,
+            fromChar: _pages[_lastPage].startChar,
+            label: '${context.l10n.sessionShowMore} (${total - shownLines})',
+            onShow: () => setState(() {
+              _lastPage = math.min(_pages.length, _lastPage + 1);
+            }),
+          ),
+      ],
+    );
+  }
+}
+
+/// The "Show more" row while pages of a long output are hidden: its label
+/// is a button, and as a selection leaf it copies every hidden line, so
+/// selecting the whole step copies the whole output as before.
+class _LogShowMore extends StatelessWidget {
+  const _LogShowMore({
+    required this.fullText,
+    required this.fromChar,
+    this.toChar,
+    required this.label,
+    required this.onShow,
+  });
+
+  final String fullText;
+  final int fromChar;
+  final int? toChar;
+  final String label;
+  final VoidCallback onShow;
+
+  @override
+  Widget build(BuildContext context) {
+    return _LogTailLeafBox(
+      fullText: fullText,
+      fromChar: fromChar,
+      toChar: toChar,
+      child: Align(
+        alignment: Alignment.centerLeft,
+        child: TextButton(
+          onPressed: onShow,
+          style: TextButton.styleFrom(
+            foregroundColor: AppColors.textMuted,
+            padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 4),
+            minimumSize: const Size(0, 28),
+            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+            textStyle: const TextStyle(fontSize: 12),
+          ),
+          child: Text(label),
+        ),
+      ),
+    );
+  }
+}
+
+class _LogTailLeafBox extends SingleChildRenderObjectWidget {
+  const _LogTailLeafBox({
+    required this.fullText,
+    required this.fromChar,
+    this.toChar,
+    required super.child,
+  });
+
+  final String fullText;
+  final int fromChar;
+  final int? toChar;
+
+  @override
+  RenderObject createRenderObject(BuildContext context) =>
+      _RenderLogTail(fullText, fromChar, toChar);
+
+  @override
+  void updateRenderObject(BuildContext context, _RenderLogTail renderObject) {
+    renderObject
+      ..fullText = fullText
+      ..fromChar = fromChar
+      ..toChar = toChar;
+  }
+}
+
+class _RenderLogTail extends RenderProxyBox implements ChatTextLeafSource {
+  _RenderLogTail(this._fullText, this._fromChar, this._toChar);
+
+  String _fullText;
+  int _fromChar;
+  int? _toChar;
+  String? _tail;
+
+  set fullText(String value) {
+    if (value == _fullText) return;
+    _fullText = value;
+    _tail = null;
+  }
+
+  set fromChar(int value) {
+    if (value == _fromChar) return;
+    _fromChar = value;
+    _tail = null;
+  }
+
+  set toChar(int? value) {
+    if (value == _toChar) return;
+    _toChar = value;
+    _tail = null;
+  }
+
+  String get tail => _tail ??= _fullText.substring(_fromChar, _toChar);
+
+  @override
+  ChatTextLeaf get chatTextLeaf => _LogTailLeaf(this);
+}
+
+class _LogTailLeaf implements ChatTextLeaf {
+  _LogTailLeaf(this._render);
+
+  final _RenderLogTail _render;
+
+  @override
+  RenderBox get box => _render;
+
+  /// One placeholder character: in or out as a whole.
+  @override
+  String get text => '\uFFFC';
+
+  @override
+  String copyOf(int start, int end) => start < end ? _render.tail : '';
+
+  @override
+  String Function()? get richCopy => null;
+
+  @override
+  String richCopyOf(int start, int end) => copyOf(start, end);
+
+  @override
+  List<String Function()?> richPlaceholders() => const [];
+
+  @override
+  int positionAt(Offset local) => local.dx < _render.size.width / 2 ? 0 : 1;
+
+  @override
+  List<Rect> rectsFor(int start, int end) =>
+      start < end ? [Offset.zero & _render.size] : const [];
+
+  @override
+  TextRange wordAt(int offset) => const TextRange(start: 0, end: 1);
 }
 
 /// A run of output in one style. A null color is the step's own: its text's,

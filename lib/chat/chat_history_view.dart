@@ -54,6 +54,7 @@ import 'widgets/content_image.dart' show ChatImage, ChatImages;
 import 'widgets/fold_line.dart';
 import 'widgets/hover_builder.dart';
 import 'widgets/message_time.dart';
+import 'widgets/terminal_output.dart';
 import 'widgets/turn_footer.dart';
 import 'widgets/user_message_bubble.dart';
 
@@ -731,7 +732,12 @@ class _ChatHistoryViewState extends State<ChatHistoryView>
       if (row.steps case final fold?)
         StepsFoldLine.text(_summaryOf(fold).tally, l10n: l10n),
       if (row.item)
-        chatItemCopyText(item, expanded: _isExpanded(index), l10n: l10n),
+        chatItemCopyText(
+          item,
+          expanded: _isExpanded(index),
+          l10n: l10n,
+          scope: terminalOutputScope(context),
+        ),
     ].where((text) => text.isNotEmpty).join('\n');
   }
 
