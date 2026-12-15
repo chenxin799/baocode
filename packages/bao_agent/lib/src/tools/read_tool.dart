@@ -230,12 +230,14 @@ class ReadTool extends Tool {
       total = lines.length;
     }
     final modified = file.lastModifiedSync();
+    final observedAt = DateTime.now().toUtc();
     FileRecord record({String? shownBy}) => FileRecord(
       content: text,
       modified: modified,
       offset: offset,
       limit: limit,
       shownBy: shownBy,
+      observedAt: observedAt,
     );
     context.run.readFiles[path] = record();
     // Shown: a read the same again, the file as it was, is not repeated.
@@ -518,6 +520,7 @@ class ReadTool extends Tool {
       content: '',
       modified: file.lastModifiedSync(),
       shownBy: context.toolUseId,
+      observedAt: DateTime.now().toUtc(),
     );
     return ToolOutput(
       [
@@ -814,6 +817,7 @@ class ReadTool extends Tool {
       content: text,
       modified: file.lastModifiedSync(),
       shownBy: context.toolUseId,
+      observedAt: DateTime.now().toUtc(),
     );
     final language =
         asString(asMap(asMap(notebook['metadata'])['language_info'])['name']) ??

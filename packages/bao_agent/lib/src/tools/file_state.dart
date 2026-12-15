@@ -1,4 +1,7 @@
+import 'dart:convert';
 import 'dart:io';
+
+import 'package:crypto/crypto.dart';
 
 import '../encoding/encoding_detector.dart';
 import '../encoding/text_encodings.dart';
@@ -13,6 +16,7 @@ class FileRecord {
     this.offset,
     this.limit,
     this.shownBy,
+    this.observedAt,
   });
 
   final String content;
@@ -28,6 +32,13 @@ class FileRecord {
   /// is still in the conversation: a read the same again is not repeated.
   final String? shownBy;
 
+  /// When this record was last produced by a Read call (evidence metadata).
+  final DateTime? observedAt;
+
+  /// SHA-256 of the content shown, used to trace evidence observations to
+  /// the exact bytes the tool saw without persisting the content.
+  String get contentDigest => sha256.convert(utf8.encode(content)).toString();
+
   /// This record, no longer in the conversation the model sees.
   FileRecord get unshown => shownBy == null
       ? this
@@ -36,6 +47,7 @@ class FileRecord {
           modified: modified,
           offset: offset,
           limit: limit,
+          observedAt: observedAt,
         );
 }
 

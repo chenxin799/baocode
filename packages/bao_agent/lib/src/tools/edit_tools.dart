@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:path/path.dart' as p;
 
+import '../engine/delivery_ledger.dart';
 import '../permissions/decision.dart';
 import '../util/ids.dart';
 import '../util/json.dart';
@@ -10,9 +11,32 @@ import 'diff.dart';
 import 'file_state.dart';
 import 'tool.dart';
 
+/// The optional pre-edit evidence pack and exemption shared by the
+/// mutating editing tools when a task has an explicit delivery AC.
+const Map<String, Object?> _deliveryInputProperties = {
+  'evidence': {
+    'type': 'object',
+    'description':
+        'Pre-edit evidence pack, required for the first Edit/Write of a task '
+        'with an explicit delivery AC unless exempted: {userFacts, '
+        'toolObservations (each backed by a Read call), modelAssumptions, '
+        'unknowns, codeLocations, baseline, impact, plan}. Send it in this '
+        'same call; no separate round trip is needed.',
+  },
+  'exemption': {
+    'type': 'object',
+    'description':
+        'Bounded auditable waiver for a trivial edit or a mechanical edit '
+        'the user explicitly authorized: {kind: "trivial" | '
+        '"userAuthorizedMechanical", reason, authorization}. Empty or '
+        'generic waivers are refused and the number per task is limited.',
+  },
+};
+
 /// What the editing tools share: the path made absolute, the permission
 /// to change it, the check that it was read and has not changed since,
-/// and the write with its checkpoint and record.
+/// the pre-edit delivery gate, and the write with its checkpoint and
+/// record.
 mixin _Editing on Tool {
   String pathKey = 'file_path';
 
@@ -34,6 +58,28 @@ mixin _Editing on Tool {
     context.cwd,
     context.run.permissionMode,
   );
+
+  /// Runs the pre-edit delivery gate for this call (inactive when the task
+  /// has no explicit delivery AC).
+  Future<({ToolOutput? error, DeliveryMutation? mutation})> checkDelivery(
+    Map<String, Object?> input,
+    ToolContext context,
+    String path,
+  ) async {
+    final gate = await DeliveryLedger.beforeMutation(
+      session: context.session,
+      run: context.run,
+      toolUseId: context.toolUseId,
+      toolName: name,
+      path: path,
+      input: input,
+      cwd: context.cwd,
+    );
+    if (gate.error != null) {
+      return (error: ToolOutput.error(gate.error!), mutation: null);
+    }
+    return (error: null, mutation: gate.mutation);
+  }
 
   /// Writes [content] to [path] (as [like] was, or as UTF-8 with `\n`),
   /// kept first for a rewind, and remembered as read.
@@ -69,7 +115,8 @@ class WriteTool extends Tool with _Editing {
 - A file that is already there must have been read with Read first in this conversation, or the write is refused.
 - To change part of a file, use Edit: it sends only the change. Write is for new files, or for rewriting one whole.
 - Make a new file only when the task needs one. Documentation (README, *.md) only when the user asks for it.
-- No emoji in files unless the user wants them.''';
+- No emoji in files unless the user wants them.
+- When the task has an explicit delivery AC (a session goal), include the structured `evidence` pack in the first Write call, or a bounded `exemption` for a trivial or user-authorized mechanical edit.''';
 
   @override
   Map<String, Object?> get inputSchema => const {
@@ -83,6 +130,7 @@ class WriteTool extends Tool with _Editing {
         'type': 'string',
         'description': 'All that the file is to hold',
       },
+      ..._deliveryInputProperties,
     },
     'required': ['file_path', 'content'],
     'additionalProperties': false,
@@ -111,7 +159,14 @@ class WriteTool extends Tool with _Editing {
     final file = File(path);
     final existed = file.existsSync();
     final before = existed ? readText(file) : null;
+    final gate = await checkDelivery(input, context, path);
+    if (gate.error != null) return gate.error!;
     await writeFile(path, content, context, like: before);
+    await gate.mutation?.recordChange(
+      path: path,
+      beforeContent: before?.text,
+      afterContent: content,
+    );
     if (before == null) {
       return ToolOutput(
         'Made the file $path.',
@@ -382,7 +437,8 @@ class EditTool extends Tool with _Editing {
 - old_string must match the file exactly, its indentation included. A line from Read comes after its number and a tab: what follows the tab is the file's text, and none of the number goes in old_string or new_string.
 - old_string must be found once in the file, or the edit fails: take in more of the lines around it until it is, or set replace_all to change every place it is found (to rename something throughout the file, say).
 - Change the files that are there rather than making new ones, unless the task needs one.
-- No emoji in files unless the user wants them.''';
+- No emoji in files unless the user wants them.
+- When the task has an explicit delivery AC (a session goal), include the structured `evidence` pack in the first Edit call, or a bounded `exemption` for a trivial or user-authorized mechanical edit.''';
 
   @override
   Map<String, Object?> get inputSchema => const {
@@ -406,6 +462,7 @@ class EditTool extends Tool with _Editing {
         'default': false,
         'description': 'Change every place old_string is found, not just one',
       },
+      ..._deliveryInputProperties,
     },
     'required': ['file_path', 'old_string', 'new_string'],
     'additionalProperties': false,
@@ -458,7 +515,14 @@ class EditTool extends Tool with _Editing {
       if (error != null) return ToolOutput.error(error);
       updated = result!;
     }
+    final gate = await checkDelivery(input, context, path);
+    if (gate.error != null) return gate.error!;
     await writeFile(path, updated, context, like: before);
+    await gate.mutation?.recordChange(
+      path: path,
+      beforeContent: before?.text,
+      afterContent: updated,
+    );
     final hunks = diffLines(original, updated);
     return ToolOutput(
       'Changed $path. The part around the change, as Read numbers it:\n'
@@ -521,6 +585,7 @@ class NotebookEditTool extends Tool with _Editing {
         'description':
             'replace (the default) its source, insert a new cell, or delete it',
       },
+      ..._deliveryInputProperties,
     },
     'required': ['notebook_path', 'new_source'],
     'additionalProperties': false,
@@ -626,7 +691,14 @@ class NotebookEditTool extends Tool with _Editing {
     }
     notebook['cells'] = cells;
     final updated = '${const JsonEncoder.withIndent(' ').convert(notebook)}\n';
+    final gate = await checkDelivery(input, context, path);
+    if (gate.error != null) return gate.error!;
     await writeFile(path, updated, context, like: before);
+    await gate.mutation?.recordChange(
+      path: path,
+      beforeContent: before.text,
+      afterContent: updated,
+    );
     final said = switch (mode) {
       'delete' => 'Deleted cell $cellId',
       'insert' => 'Inserted cell $newId',
