@@ -29,6 +29,7 @@ import 'compaction.dart';
 import 'context.dart';
 import 'delivery_ledger.dart';
 import 'goal_contract.dart';
+import 'goal_state_store.dart';
 import 'goal_verifier.dart';
 import 'repair_budget.dart';
 import 'reply_fingerprint.dart';
@@ -1944,6 +1945,7 @@ class AgentEngine {
   int _goalStartIndex = 0;
   List<TestFailureRecord> _goalBaselineFailures = const [];
   WorktreeFileSnapshot? _goalWorktreeBaseline;
+  bool _goalSnapshotUnavailable = false;
   RepairBudget _repairBudget = RepairBudget();
   Future<void> _goalCheckTail = Future<void>.value();
   VerifierRunReport? _lastVerifierRun;
@@ -2078,6 +2080,7 @@ class AgentEngine {
       beforeIndex: _goalStartIndex,
     );
     _goalWorktreeBaseline = snapshotWorktreeFiles(session.cwd);
+    _goalSnapshotUnavailable = false;
     _repairBudget = RepairBudget();
     _lastVerifierRun = null;
     _lastVerifierIndependent = false;
@@ -2094,12 +2097,23 @@ class AgentEngine {
           evaluate: _checkGoal,
         ),
       );
-    _goalRecord({
+    final record = _goalRecord({
       'condition': condition,
       'met': false,
       'sentinel': true,
       if (session.goalBudget case final budget?) 'budget': budget.toJson(),
     });
+    final recordUuid = asText(record['uuid']);
+    if (recordUuid != null) {
+      GoalStateStore.save(
+        session: session,
+        condition: condition,
+        goalRecordUuid: recordUuid,
+        startIndex: _goalStartIndex,
+        baseline: _goalWorktreeBaseline!,
+        baselineFailures: _goalBaselineFailures,
+      );
+    }
   }
 
   int get _tokensSoFar => session.modelUsage.values.fold(
@@ -2112,8 +2126,8 @@ class AgentEngine {
         (usage['cacheCreationInputTokens'] ?? 0).toInt(),
   );
 
-  void _goalRecord(Map<String, Object?> record) {
-    session.store.append({
+  Map<String, Object?> _goalRecord(Map<String, Object?> record) {
+    return session.store.append({
       'type': 'attachment',
       'attachment': {'type': 'goal_status', ...record},
     });
@@ -2170,6 +2184,8 @@ class AgentEngine {
     _goalStartIndex = 0;
     _goalBaselineFailures = const [];
     _goalWorktreeBaseline = null;
+    _goalSnapshotUnavailable = false;
+    GoalStateStore.clear(session);
     _repairBudget = RepairBudget();
     _lastVerifierRun = null;
     _lastVerifierIndependent = false;
@@ -2278,13 +2294,17 @@ class AgentEngine {
       cwd: session.cwd,
     );
     final currentWorktreeSnapshot = snapshotWorktreeFiles(session.cwd);
-    final worktreeChanged = _goalWorktreeBaseline == null
-        ? const <String>[]
-        : changedWorktreePaths(
-            session.cwd,
-            _goalWorktreeBaseline!,
-            currentWorktreeSnapshot,
-          );
+    final baseline = _goalWorktreeBaseline;
+    final snapshotUnavailable = _goalSnapshotUnavailable || baseline == null;
+    final baselineTruncated = baseline == null || baseline.truncated;
+    var worktreeChanged = const <String>[];
+    if (!snapshotUnavailable && !baselineTruncated) {
+      worktreeChanged = changedWorktreePaths(
+        session.cwd,
+        baseline,
+        currentWorktreeSnapshot,
+      );
+    }
     final assessment = assessCompletion(
       snapshot: snapshot,
       entries: session.store.chain,
@@ -2296,11 +2316,12 @@ class AgentEngine {
       worktreeChangedPaths: worktreeChanged,
       worktreeSnapshotTruncated:
           currentWorktreeSnapshot.truncated ||
-          (_goalWorktreeBaseline?.truncated ?? false),
+          (!snapshotUnavailable && baselineTruncated),
       worktreeSnapshotVerified:
-          _goalWorktreeBaseline != null &&
+          !snapshotUnavailable &&
           !currentWorktreeSnapshot.truncated &&
-          !_goalWorktreeBaseline!.truncated,
+          !baselineTruncated,
+      worktreeSnapshotUnavailable: snapshotUnavailable,
     );
     final requiresIndependent = assessment.requiresIndependentVerifier;
     final envSubagent =
@@ -2556,6 +2577,7 @@ class AgentEngine {
   void _restoreGoal() {
     String? active;
     GoalBudget? activeBudget;
+    String? activeRecordUuid;
     for (final entry in session.store.chain) {
       if (entry['type'] != 'attachment') continue;
       final record = asMap(entry['attachment']);
@@ -2564,11 +2586,13 @@ class AgentEngine {
       if (condition == null) continue;
       if (record['sentinel'] == true) {
         active = record['met'] == true ? null : condition;
+        activeRecordUuid = active == null ? null : asText(entry['uuid']);
         activeBudget = record['budget'] is Map
             ? GoalBudget.fromJson(asMap(record['budget']))
             : null;
       } else if (record['met'] == true || record['failed'] == true) {
         active = null;
+        activeRecordUuid = null;
         activeBudget = null;
       }
     }
@@ -2583,12 +2607,31 @@ class AgentEngine {
     session.goalBudgetExhausted = null;
     session.resetGoalCircuitBreaker();
     _acceptanceSnapshot = AcceptanceSnapshot.fromCondition(active);
-    _goalStartIndex = session.store.chain.length;
-    _goalBaselineFailures = extractBaselineFailures(
-      session.store.chain,
-      beforeIndex: _goalStartIndex,
-    );
-    _goalWorktreeBaseline = snapshotWorktreeFiles(session.cwd);
+    final restoredState = activeRecordUuid == null
+        ? null
+        : GoalStateStore.load(
+            session: session,
+            condition: active,
+            goalRecordUuid: activeRecordUuid,
+            chain: session.store.chain,
+          );
+    if (restoredState == null) {
+      // A pre-manifest record, missing/corrupt sidecar or version/shape
+      // mismatch must never reset the baseline to the current worktree:
+      // keep the goal active but fail completion closed.
+      _goalStartIndex = session.store.chain.length;
+      _goalBaselineFailures = const [];
+      _goalWorktreeBaseline = null;
+      _goalSnapshotUnavailable = true;
+    } else {
+      _goalStartIndex = restoredState.startIndex;
+      _goalBaselineFailures = extractBaselineFailures(
+        session.store.chain,
+        beforeIndex: restoredState.startIndex,
+      );
+      _goalWorktreeBaseline = restoredState.baseline;
+      _goalSnapshotUnavailable = false;
+    }
     _repairBudget = RepairBudget();
     _lastVerifierRun = null;
     _lastVerifierIndependent = false;

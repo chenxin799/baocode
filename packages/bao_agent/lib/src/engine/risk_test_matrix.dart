@@ -587,22 +587,68 @@ bool bashHasOpaqueWrite(String command) {
 /// by the goal lifecycle to detect real workspace changes (including Bash
 /// writes) independently of command-text heuristics.
 class WorktreeFileSnapshot {
-  const WorktreeFileSnapshot(this.files, {this.truncated = false});
+  const WorktreeFileSnapshot(
+    this.files, {
+    this.truncated = false,
+    this.issues = const [],
+  });
 
   final Map<String, String> files;
   final bool truncated;
+
+  /// Coverage problems seen while scanning (missing root, failed listing,
+  /// unreadable or vanished files). Any issue makes the snapshot incomplete.
+  final List<String> issues;
+
+  bool get complete => !truncated && issues.isEmpty;
 }
+
+/// Test-only seam to simulate filesystem failures that cannot be triggered
+/// reliably on every account (for example as root, where mode 000 is still
+/// readable). Production callers never pass it.
+typedef WorktreeSnapshotFault = void Function(String operation, String path);
 
 WorktreeFileSnapshot snapshotWorktreeFiles(
   String cwd, {
   int maxFiles = 20000,
   int maxTotalBytes = 256 * 1024 * 1024,
+  WorktreeSnapshotFault? injectFault,
 }) {
   final root = Directory(p.normalize(p.absolute(cwd)));
   final files = <String, String>{};
-  if (!root.existsSync()) return const WorktreeFileSnapshot({});
+  FileSystemEntityType rootType;
+  try {
+    injectFault?.call('root', root.path);
+    rootType = FileSystemEntity.typeSync(root.path);
+  } on FileSystemException {
+    return WorktreeFileSnapshot(
+      const {},
+      truncated: true,
+      issues: const ['root_stat_failed'],
+    );
+  }
+  if (rootType == FileSystemEntityType.notFound) {
+    return WorktreeFileSnapshot(
+      const {},
+      truncated: true,
+      issues: const ['root_missing'],
+    );
+  }
+  if (rootType != FileSystemEntityType.directory) {
+    return WorktreeFileSnapshot(
+      const {},
+      truncated: true,
+      issues: const ['root_not_directory'],
+    );
+  }
   var truncated = false;
   var hashedBytes = 0;
+  final issues = <String>[];
+  void addIssue(String issue) {
+    truncated = true;
+    if (issues.length < 32) issues.add(issue);
+  }
+
   const skippedDirs = {
     '.git',
     '.dart_tool',
@@ -625,9 +671,14 @@ WorktreeFileSnapshot snapshotWorktreeFiles(
     }
     List<FileSystemEntity> entries;
     try {
+      injectFault?.call('list', dir.path);
       entries = dir.listSync(followLinks: false)
         ..sort((a, b) => a.path.compareTo(b.path));
     } on FileSystemException {
+      final rel = p
+          .relative(dir.path, from: root.path)
+          .replaceAll(r'\', '/');
+      addIssue('list_failed:$rel');
       return;
     }
     for (final entity in entries) {
@@ -646,6 +697,7 @@ WorktreeFileSnapshot snapshotWorktreeFiles(
           .relative(entity.path, from: root.path)
           .replaceAll(r'\', '/');
       try {
+        injectFault?.call('stat', entity.path);
         final stat = entity.statSync();
         final size = stat.size;
         final mode = stat.mode & 0xFFF;
@@ -655,19 +707,23 @@ WorktreeFileSnapshot snapshotWorktreeFiles(
               'stat:$size:$mode:${stat.modified.microsecondsSinceEpoch}';
           truncated = true;
         } else {
+          injectFault?.call('read', entity.path);
           final bytes = entity.readAsBytesSync();
           hashedBytes += bytes.length;
           digest = '${bytes.length}:$mode:${crypto.sha256.convert(bytes)}';
         }
         files[rel] = digest;
       } on FileSystemException {
-        // A vanished/unreadable file is not part of the snapshot.
+        // A vanished or unreadable file leaves the snapshot incomplete; it
+        // must never look like an unchanged workspace.
+        final stillThere = entity.existsSync();
+        addIssue('${stillThere ? 'stat_or_read_failed' : 'file_vanished'}:$rel');
       }
     }
   }
 
   walk(root);
-  return WorktreeFileSnapshot(files, truncated: truncated);
+  return WorktreeFileSnapshot(files, truncated: truncated, issues: issues);
 }
 
 /// The absolute paths that were created, changed or removed between two

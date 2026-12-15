@@ -781,6 +781,7 @@ DeliveryIntegrityResult evaluateDeliveryIntegrity({
   List<String> worktreeChangedPaths = const [],
   bool worktreeSnapshotTruncated = false,
   bool worktreeSnapshotVerified = false,
+  bool worktreeSnapshotUnavailable = false,
 }) {
   final merged = [...delivered];
   final bashMutations = extractBashWorkspaceMutations(
@@ -804,8 +805,19 @@ DeliveryIntegrityResult evaluateDeliveryIntegrity({
     violations.add(
       const IntegrityViolation(
         'workspace_snapshot_truncated',
-        'The worktree baseline snapshot was truncated (file count/size '
-            'budget); actual workspace changes cannot be fully proven.',
+        'The worktree baseline snapshot was truncated or incomplete (file '
+            'count/size budget, unreadable path or filesystem error); actual '
+            'workspace changes cannot be fully proven.',
+      ),
+    );
+  }
+  if (worktreeSnapshotUnavailable) {
+    violations.add(
+      const IntegrityViolation(
+        'workspace_snapshot_unavailable',
+        'The worktree baseline snapshot bound to this goal is missing, '
+            'corrupt or incompatible; the current worktree cannot be trusted '
+            'as the original baseline.',
       ),
     );
   }
@@ -873,6 +885,7 @@ CompletionAssessment assessCompletion({
   List<String> worktreeChangedPaths = const [],
   bool worktreeSnapshotTruncated = false,
   bool worktreeSnapshotVerified = false,
+  bool worktreeSnapshotUnavailable = false,
 }) {
   final changes = extractFileChanges(entries, fromIndex: sinceIndex, cwd: cwd);
   final integrity = evaluateDeliveryIntegrity(
@@ -884,6 +897,7 @@ CompletionAssessment assessCompletion({
     worktreeChangedPaths: worktreeChangedPaths,
     worktreeSnapshotTruncated: worktreeSnapshotTruncated,
     worktreeSnapshotVerified: worktreeSnapshotVerified,
+    worktreeSnapshotUnavailable: worktreeSnapshotUnavailable,
   );
   final delivered = integrity.delivered;
   final bashMutations = integrity.bashMutations;

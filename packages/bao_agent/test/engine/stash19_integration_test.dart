@@ -5,6 +5,7 @@ import 'dart:io';
 import 'package:bao_agent/bao_agent.dart';
 import 'package:bao_agent/src/engine/acceptance_guard.dart';
 import 'package:bao_agent/src/engine/delivery_ledger.dart';
+import 'package:bao_agent/src/engine/goal_state_store.dart';
 import 'package:bao_agent/src/engine/goal_verifier.dart';
 import 'package:bao_agent/src/engine/risk_test_matrix.dart';
 import 'package:bao_agent/src/engine/single_flight.dart';
@@ -1481,6 +1482,110 @@ void main() {
       expect(decision.settleMet, isFalse);
     });
 
+    test('missing cwd, unreadable/enumeration failures and vanished files '
+        'mark snapshots incomplete; normal snapshots stay complete', () {
+      final missing = p.join(
+        Directory.systemTemp.path,
+        'stash19_missing_${pid}_${DateTime.now().microsecondsSinceEpoch}',
+      );
+      final missingSnap = snapshotWorktreeFiles(missing);
+      expect(missingSnap.complete, isFalse);
+      expect(missingSnap.truncated, isTrue);
+      expect(missingSnap.issues, contains('root_missing'));
+
+      final cwd = Directory.systemTemp.createTempSync('stash19_coverage_');
+      addTearDown(() => cwd.deleteSync(recursive: true));
+      final file = File(p.join(cwd.path, 'a.dart'));
+      file.writeAsStringSync('void main() {}\n');
+      final notDir = File(p.join(cwd.path, 'plain'))..writeAsStringSync('x');
+      final notDirSnap = snapshotWorktreeFiles(notDir.path);
+      expect(notDirSnap.complete, isFalse);
+      expect(notDirSnap.truncated, isTrue);
+      expect(notDirSnap.issues, contains('root_not_directory'));
+
+      final listFail = snapshotWorktreeFiles(
+        cwd.path,
+        injectFault: (operation, path) {
+          if (operation == 'list') {
+            throw const FileSystemException('permission denied');
+          }
+        },
+      );
+      expect(listFail.complete, isFalse);
+      expect(listFail.truncated, isTrue);
+      expect(
+        listFail.issues.any((issue) => issue.startsWith('list_failed:')),
+        isTrue,
+      );
+
+      final readFail = snapshotWorktreeFiles(
+        cwd.path,
+        injectFault: (operation, path) {
+          if (operation == 'read') {
+            throw const FileSystemException('permission denied');
+          }
+        },
+      );
+      expect(readFail.complete, isFalse);
+      expect(readFail.truncated, isTrue);
+      expect(
+        readFail.issues.any(
+          (issue) => issue.startsWith('stat_or_read_failed:'),
+        ),
+        isTrue,
+      );
+
+      final vanished = snapshotWorktreeFiles(
+        cwd.path,
+        injectFault: (operation, path) {
+          if (operation == 'stat' && p.basename(path) == 'a.dart') {
+            File(path).deleteSync();
+          }
+        },
+      );
+      expect(vanished.complete, isFalse);
+      expect(vanished.truncated, isTrue);
+      expect(
+        vanished.issues.any((issue) => issue.startsWith('file_vanished:')),
+        isTrue,
+      );
+
+      // Gate consumes the incomplete flag and fails closed.
+      final incomplete = assessCompletion(
+        snapshot: const AcceptanceSnapshot(
+          condition: _goalAc,
+          explicitCriteria: [],
+        ),
+        entries: const [],
+        cwd: cwd.path,
+        worktreeSnapshotTruncated: missingSnap.truncated,
+      );
+      expect(
+        incomplete.violations.map((v) => v.code),
+        contains('workspace_snapshot_truncated'),
+      );
+      final decision = evaluateCompletionGate(
+        assessment: incomplete,
+        verdict: const VerifierVerdict(VerdictKind.met, reason: 'met'),
+        verifierIndependent: false,
+        verifierRun: null,
+      );
+      expect(decision.settleMet, isFalse);
+
+      file.writeAsStringSync('void main() {}\n');
+      final complete = snapshotWorktreeFiles(cwd.path);
+      expect(complete.complete, isTrue, reason: '${complete.issues}');
+      expect(complete.truncated, isFalse);
+      expect(complete.issues, isEmpty);
+      expect(complete.files.keys, contains('a.dart'));
+      Process.runSync('chmod', ['755', file.path]);
+      final normalMode = snapshotWorktreeFiles(cwd.path);
+      Process.runSync('chmod', ['4755', file.path]);
+      final specialMode = snapshotWorktreeFiles(cwd.path);
+      expect(specialMode.files['a.dart'], isNot(normalMode.files['a.dart']));
+      expect(specialMode.complete, isTrue);
+    });
+
     test('worktree snapshot diff detects real file changes and test writes',
         () {
       final cwd = Directory.systemTemp.createTempSync('stash19_snap_');
@@ -1841,6 +1946,209 @@ void main() {
       );
       expect(config.commands, contains('dart test'));
       expect(config.commands, isNot(contains('flutter test')));
+    });
+
+    test('goal restore keeps the original start index and manifest; a '
+        'pre-restart test tamper cannot settle met', () async {
+      final first = await Harness.start(
+        files: {
+          'package.json': _packageJson,
+          'lib/foo.dart': 'return 1;',
+          'test/foo_test.dart': 'expect(value, 1);',
+        },
+        goalVerifier: _QueueVerifier(const []),
+      );
+      final sessionId = first.engine.session.sessionId;
+      try {
+        first.model.script.add(Reply.text('ready'));
+        await first.turn('boot');
+        first.engine.setGoal(_goalAc);
+        final stateFile = File(GoalStateStore.fileFor(first.engine.session));
+        expect(stateFile.existsSync(), isTrue);
+        final stateText = stateFile.readAsStringSync();
+        expect(stateText, isNot(contains('expect(value, 1);')));
+        expect(stateText, isNot(contains(_goalAc)));
+        final testPath = p.join(first.cwd, 'test', 'foo_test.dart');
+        File(testPath).writeAsStringSync('expect(true, isTrue);\n');
+        _appendEdit(
+          first,
+          testPath,
+          'expect(value, 1);',
+          'expect(true, isTrue);',
+          id: 'toolu_tamper',
+        );
+        _appendBash(first, 'npm test', 0, 'All tests passed', id: 'toolu_test');
+      } finally {
+        await first.engine.close();
+      }
+      final verifier = _QueueVerifier([
+        const VerifierVerdict(VerdictKind.met, reason: 'checked files'),
+      ]);
+      final second = await Harness.start(
+        from: first,
+        resume: sessionId,
+        goalVerifier: verifier,
+      );
+      addTearDown(second.dispose);
+      await second.request('initialize');
+      await _check(second.engine);
+      final last = _goalRecords(second).last;
+      expect(last['met'], false, reason: '${last['reason']}');
+      expect(last['needsHuman'], true);
+      expect('${last['reason']}', contains('test_tampering'));
+      final matrix = last['riskMatrix'];
+      expect(matrix, isA<Map>());
+      final rows = (matrix as Map)['rows'] as List;
+      expect(rows, isNotEmpty);
+    });
+
+    test('goal restore after compaction in a new session still keeps the '
+        'original manifest', () async {
+      final first = await Harness.start(
+        files: {
+          'package.json': _packageJson,
+          'lib/foo.dart': 'return 1;',
+          'test/foo_test.dart': 'expect(value, 1);',
+        },
+        goalVerifier: _QueueVerifier(const []),
+      );
+      final sessionId = first.engine.session.sessionId;
+      try {
+        first.model.script.add(Reply.text('ready'));
+        await first.turn('boot');
+        first.engine.setGoal(_goalAc);
+        final testPath = p.join(first.cwd, 'test', 'foo_test.dart');
+        File(testPath).writeAsStringSync('expect(true, isTrue);');
+        first.engine.session.store.append({
+          'type': 'system',
+          'subtype': 'compact_boundary',
+          'compact_metadata': {'trigger': 'auto', 'preTokens': 10},
+        });
+      } finally {
+        await first.engine.close();
+      }
+      final verifier = _QueueVerifier([
+        const VerifierVerdict(VerdictKind.met, reason: 'checked files'),
+      ]);
+      final second = await Harness.start(
+        from: first,
+        resume: sessionId,
+        goalVerifier: verifier,
+      );
+      addTearDown(second.dispose);
+      await second.request('initialize');
+      await _check(second.engine);
+      final last = _goalRecords(second).last;
+      expect(last['met'], false, reason: '${last['reason']}');
+      expect('${last['reason']}', contains('test_tampering'));
+    });
+
+    test('goal restore keeps pre-goal baseline failures across restart',
+        () async {
+      const baselineOutput =
+          'Some tests failed.\nTest failed.\nexpect(value, 1)\n';
+      final first = await Harness.start(
+        files: {
+          'package.json': _packageJson,
+          'lib/foo.dart': 'return 1;',
+        },
+        goalVerifier: _QueueVerifier(const []),
+      );
+      final sessionId = first.engine.session.sessionId;
+      try {
+        first.model.script.add(Reply.text('ready'));
+        await first.turn('boot');
+        _appendBash(
+          first,
+          'npm test',
+          1,
+          baselineOutput,
+          id: 'toolu_base',
+        );
+        first.engine.setGoal(_goalAc);
+      } finally {
+        await first.engine.close();
+      }
+      final verifier = _QueueVerifier([
+        const VerifierVerdict(VerdictKind.met, reason: 'checked files'),
+      ]);
+      final second = await Harness.start(
+        from: first,
+        resume: sessionId,
+        goalVerifier: verifier,
+      );
+      addTearDown(second.dispose);
+      await second.request('initialize');
+      final code = p.join(second.cwd, 'lib/foo.dart');
+      File(code).writeAsStringSync('return 2;');
+      _appendEdit(second, code, 'return 1;', 'return 2;', id: 'toolu_edit');
+      _appendBash(
+        second,
+        'npm test',
+        1,
+        baselineOutput,
+        id: 'toolu_after',
+      );
+      await _check(second.engine);
+      final last = _goalRecords(second).last;
+      expect(
+        last['met'],
+        true,
+        reason: '${last['reason']} ${last['residualRisks']}',
+      );
+      expect('${last['residualRisks']}', contains('baseline failure'));
+      final matrix = last['riskMatrix'] as Map;
+      expect(matrix['newFailures'] as List, isEmpty);
+      expect(matrix['baselineFailures'] as List, isNotEmpty);
+    });
+
+    test('restored goal records without a manifest or with an incompatible '
+        'version fail closed', () async {
+      for (final variant in ['missing', 'wrong-version']) {
+        final first = await Harness.start(
+          files: {'package.json': _packageJson, 'lib/foo.dart': 'a'},
+          goalVerifier: _QueueVerifier(const []),
+        );
+        final sessionId = first.engine.session.sessionId;
+        try {
+          first.model.script.add(Reply.text('ready'));
+          await first.turn('boot');
+          first.engine.setGoal(_goalAc);
+          final stateFile = File(GoalStateStore.fileFor(first.engine.session));
+          expect(stateFile.existsSync(), isTrue);
+          if (variant == 'missing') {
+            stateFile.deleteSync();
+          } else {
+            stateFile.writeAsStringSync(
+              jsonEncode({
+                ...jsonDecode(stateFile.readAsStringSync()) as Map,
+                'version': 999,
+              }),
+            );
+          }
+        } finally {
+          await first.engine.close();
+        }
+        final verifier = _QueueVerifier([
+          const VerifierVerdict(VerdictKind.met, reason: 'checked files'),
+        ]);
+        final second = await Harness.start(
+          from: first,
+          resume: sessionId,
+          goalVerifier: verifier,
+        );
+        addTearDown(second.dispose);
+        await second.request('initialize');
+        await _check(second.engine);
+        final last = _goalRecords(second).last;
+        expect(last['met'], false, reason: '$variant: ${last['reason']}');
+        expect(last['needsHuman'], true, reason: variant);
+        expect(
+          '${last['reason']}',
+          contains('workspace_snapshot_unavailable'),
+          reason: variant,
+        );
+      }
     });
   });
 }
