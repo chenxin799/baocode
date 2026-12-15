@@ -1662,6 +1662,23 @@ class AgentLoop {
       return _execute(tool, input, sharedContext);
     });
     final participants = outcome.participants;
+    // Every tool_use_id that received this Read observation is a valid
+    // origin for evidence metadata, not only the one that ran it.
+    if (tool.name == 'Read' && !outcome.value.isError) {
+      final rawPath = input['file_path'];
+      if (rawPath is String) {
+        final abs = session.permissions.absolute(rawPath, context.cwd);
+        final record = run.readFiles[abs];
+        if (record != null && record.shownBy != null) {
+          var updated = record;
+          for (final id in participants) {
+            updated = updated.alsoShownBy(id);
+          }
+          if (outcome.shared) updated = updated.alsoShownBy(context.toolUseId);
+          run.readFiles[abs] = updated;
+        }
+      }
+    }
     if (!outcome.shared && participants.length <= 1) return outcome.value;
     final origin = outcome.originToolUseId;
     final others = [

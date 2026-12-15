@@ -31,6 +31,15 @@ const Map<String, Object?> _deliveryInputProperties = {
         '"userAuthorizedMechanical", reason, authorization}. Empty or '
         'generic waivers are refused and the number per task is limited.',
   },
+  'testChangeJustification': {
+    'type': 'string',
+    'description':
+        'Required when this edit rewrites an existing test assertion (e.g. '
+        'the old expectation encoded the bug): a concrete rationale for the '
+        'old and new expected behavior. It is recorded with the edit, shown '
+        'to the independent verifier, and cannot replace the rewritten '
+        'assertion count. Deleting test cases is never allowed.',
+  },
 };
 
 /// What the editing tools share: the path made absolute, the permission

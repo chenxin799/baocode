@@ -126,7 +126,12 @@ final _diffSidesCache = ContentAddressedCache<DiffSides>(
 /// and the workspace scope; the source lines or another project never hit
 /// an entry. Theme is not in the key: the sides' text and numbers do not
 /// depend on colors.
-DiffSides diffSidesFor(CodeDiffItem item, {String scope = ''}) {
+DiffSides diffSidesFor(
+  CodeDiffItem item, {
+  String scope = '__default__',
+}) {
+  // No workspace scope: bypass the global cross-project cache.
+  if (scope.isEmpty) return DiffSides(item.lines);
   final hasher = ContentHasher()..addString(item.path);
   for (final line in item.lines) {
     hasher

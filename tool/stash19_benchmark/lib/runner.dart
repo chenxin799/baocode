@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
 
 import 'analyzer.dart';
@@ -742,10 +743,69 @@ Map<String, Object?> _gitInfo(String repoRoot, String? requested) {
   final status = run(['status', '--porcelain', '--untracked-files=no']);
   return {
     'requested': want,
-    'resolved': resolved.isEmpty ? want : resolved,
+    // Never claim the requested commit was resolved when git could not
+    // verify it: an empty resolved plus a content hash keeps provenance
+    // honest for a tree without .git.
+    'resolved': resolved,
     'head': head,
+    'git_available': head.isNotEmpty,
     'tracked_dirty': status.isNotEmpty,
+    'source_hash': _sourceHash(repoRoot),
   };
+}
+
+/// SHA-256 over the source tree's source/config files, so two runs without
+/// git metadata can still prove which code they measured.
+String _sourceHash(String repoRoot) {
+  final root = p.normalize(p.absolute(repoRoot));
+  final files = <String>[];
+  void collect(String relative) {
+    final dir = Directory(p.join(root, relative));
+    if (!dir.existsSync()) return;
+    for (final entity in dir.listSync(recursive: true, followLinks: false)) {
+      if (entity is! File) continue;
+      final rel = p.relative(entity.path, from: root).replaceAll(r'\', '/');
+      if (rel.endsWith('.dart') ||
+          rel.endsWith('pubspec.yaml') ||
+          rel.endsWith('pubspec.lock')) {
+        files.add(rel);
+      }
+    }
+  }
+
+  collect('lib');
+  collect('packages/bao_agent/lib');
+  for (final name in const [
+    'pubspec.yaml',
+    'pubspec.lock',
+    'packages/bao_agent/pubspec.yaml',
+  ]) {
+    if (File(p.join(root, name)).existsSync()) files.add(name);
+  }
+  files.sort();
+  final out = _HashSink();
+  final sink = sha256.startChunkedConversion(out);
+  for (final rel in files) {
+    final bytes = File(p.join(root, rel)).readAsBytesSync();
+    sink.add(utf8.encode('$rel\u0000${bytes.length}\u0000'));
+    sink.add(bytes);
+  }
+  sink.close();
+  return out.value.toString();
+}
+
+class _HashSink implements Sink<Digest> {
+  Digest? _value;
+
+  Digest get value => _value!;
+
+  @override
+  void add(Digest value) {
+    _value = value;
+  }
+
+  @override
+  void close() {}
 }
 
 Map<String, Object?> _machineInfo() {
@@ -1087,8 +1147,9 @@ String buildMarkdownReport(Map<String, Object?> summary) {
   buffer.writeln('- Model: `${summary['model']}`');
   buffer.writeln(
     '- Baseline source ref: requested `${source['requested']}`, resolved '
-    '`${source['resolved']}`, measured HEAD `${source['head']}`, tracked dirty '
-    '`${source['tracked_dirty']}`',
+    '`${source['resolved']}`, measured HEAD `${source['head']}`, git available '
+    '`${source['git_available']}`, tracked dirty `${source['tracked_dirty']}`, '
+    'source hash `${source['source_hash']}`',
   );
   buffer.writeln(
     '- Task set: `${taskSet['version']}` hash `${taskSet['content_hash']}`',

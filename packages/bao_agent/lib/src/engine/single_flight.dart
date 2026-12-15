@@ -127,6 +127,11 @@ class SingleFlightWaiter<T> {
   /// Runs [work] once for the whole flight and waits for its outcome. Must
   /// be called at most once per waiter. If this waiter was cancelled, it
   /// gets [Cancelled] without starting the work unless another waiter has.
+  ///
+  /// A waiter may join before an await (validation, permission) lets it
+  /// reach [run]. If the flight already finished or failed by then, the
+  /// same outcome is delivered to this waiter instead of hanging or running
+  /// the work a second time.
   Future<SingleFlightResult<T>> run(
     Future<T> Function(CancelToken cancel) work,
   ) {
@@ -136,9 +141,27 @@ class SingleFlightWaiter<T> {
     waiterCancel.whenCancelled.then((_) => _leave(waiterCancel.reason));
     if (waiterCancel.isCancelled) {
       _leave(waiterCancel.reason);
-    } else {
-      _flight.start(work, this);
+      return completer.future;
     }
+    final flight = _flight;
+    if (flight.completed) {
+      _settled = true;
+      flight.waiters.remove(this);
+      if (flight.failure case (final error, final stack)) {
+        completer.completeError(error, stack);
+      } else {
+        completer.complete(
+          SingleFlightResult<T>(
+            flight.value as T,
+            originToolUseId: flight.originWaiter!.waiterId,
+            shared: !identical(flight.originWaiter, this),
+            participants: flight.participants,
+          ),
+        );
+      }
+      return completer.future;
+    }
+    flight.start(work, this);
     return completer.future;
   }
 
@@ -171,12 +194,14 @@ class SingleFlightWaiter<T> {
   }
 
   /// Gives up this waiter before [run]: it will not receive the shared
-  /// result and does not keep the flight alive.
+  /// result and does not keep the flight alive. When it was the last one
+  /// holding a started flight, the underlying work is cancelled too.
   void abandon() {
     if (_handedToRun || _settled) return;
     _settled = true;
     _flight.waiters.remove(this);
-    if (_flight.waiters.isEmpty && !_flight.started) {
+    if (_flight.waiters.isEmpty && !_flight.completed) {
+      _flight.cancel.cancel('all waiters abandoned');
       _flight.close();
     }
   }
@@ -207,6 +232,12 @@ class _Flight<T> {
   bool started = false;
   bool completed = false;
 
+  /// The finished value or failure, kept only for waiters that joined
+  /// before the flight ended and have not called [SingleFlightWaiter.run].
+  T? value;
+  (Object, StackTrace)? failure;
+  List<String> participants = const [];
+
   /// Closed to new joiners (finished, failed, or given up).
   bool closed = false;
 
@@ -235,10 +266,15 @@ class _Flight<T> {
     completed = true;
     closed = true;
     group._discard(this);
-    final recipients = [...waiters];
+    final recipients = [
+      for (final waiter in waiters)
+        if (waiter._handedToRun && !waiter._settled) waiter,
+    ];
     final participants = List<String>.unmodifiable([
       for (final waiter in recipients) waiter.waiterId,
     ]);
+    this.value = value;
+    this.participants = participants;
     for (final waiter in recipients) {
       waiter._completeValue(value, participants);
     }
@@ -249,7 +285,15 @@ class _Flight<T> {
     completed = true;
     closed = true;
     group._discard(this);
-    for (final waiter in [...waiters]) {
+    failure = (error, stack);
+    final recipients = [
+      for (final waiter in waiters)
+        if (waiter._handedToRun && !waiter._settled) waiter,
+    ];
+    participants = List<String>.unmodifiable([
+      for (final waiter in recipients) waiter.waiterId,
+    ]);
+    for (final waiter in recipients) {
       waiter._completeError(error, stack);
     }
   }

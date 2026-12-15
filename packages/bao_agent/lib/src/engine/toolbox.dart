@@ -1,6 +1,7 @@
 import '../config/extensions.dart';
 import '../tools/agent_tool.dart';
 import '../tools/bash_tool.dart';
+import '../tools/delivery_tools.dart';
 import '../tools/goal_tool.dart';
 import '../tools/edit_tools.dart';
 import '../tools/mcp_tools.dart';
@@ -42,6 +43,8 @@ class Toolbox {
     NotebookEditTool(),
     const ReadTool(),
     const ReadMcpResourceTool(),
+    const RecordDecisionTool(),
+    const RecordRiskTool(),
     const ReportFindingsTool(),
     const ScheduleWakeupTool(),
     const SendMessageTool(),
@@ -93,6 +96,8 @@ class Toolbox {
     'EnterPlanMode',
     'ExitPlanMode',
     'ScheduleWakeup',
+    'record_decision',
+    'record_risk',
     'update_goal',
   };
 

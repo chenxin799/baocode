@@ -32,12 +32,20 @@ import '../side_panel/file_open.dart';
 /// output string itself; entries and accounted bytes are both limited, with
 /// the least recently used dropped first. A new theme or another project
 /// never hits another's entry.
-TerminalOutput terminalOutput(String output, {String scope = ''}) {
+const _defaultTerminalScope = '__default__';
+
+TerminalOutput terminalOutput(
+  String output, {
+  String scope = _defaultTerminalScope,
+}) {
   if (!output.contains('\x1b') &&
       !output.contains('\r') &&
       !output.contains('\b')) {
     return TerminalOutput._plain(output.trimRight());
   }
+  // No workspace/project scope: do not put rendered output into the global
+  // cross-project cache; render directly.
+  if (scope.isEmpty) return _render(output);
   final colors = themeColors;
   final terminal = terminalColorTheme.value;
   if (!identical(colors, _cacheColors) ||
@@ -545,12 +553,25 @@ class _TerminalOutputViewState extends State<TerminalOutputView> {
   @override
   void didUpdateWidget(TerminalOutputView oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (!identical(oldWidget.output, widget.output) ||
-        oldWidget.followEnd != widget.followEnd) {
-      _pages = widget.output.pages();
-      _firstPage = widget.followEnd ? math.max(0, _pages.length - 1) : 0;
-      _lastPage = widget.followEnd ? _pages.length : math.min(1, _pages.length);
+    final pages = widget.output.pages();
+    final sameContent = oldWidget.output.text == widget.output.text;
+    _pages = pages;
+    if (!sameContent) {
+      _firstPage = widget.followEnd ? math.max(0, pages.length - 1) : 0;
+      _lastPage = widget.followEnd ? pages.length : math.min(1, pages.length);
+      return;
     }
+    if (widget.followEnd && !oldWidget.followEnd) {
+      _firstPage = math.max(0, pages.length - 1);
+      _lastPage = pages.length;
+      return;
+    }
+    // Same output, e.g. a running command finishing (followEnd true -> false):
+    // keep the visible page window instead of jumping back to page 0, so
+    // finishing a followed log stays at its tail.
+    final maxFirst = pages.isEmpty ? 0 : pages.length - 1;
+    _firstPage = _firstPage.clamp(0, maxFirst);
+    _lastPage = _lastPage.clamp(_firstPage, pages.length);
   }
 
   int _lines(int from, int to) =>

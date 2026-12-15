@@ -121,6 +121,7 @@ class FileChangeRecord {
     required this.entryIndex,
     required this.toolUseId,
     required this.isTest,
+    this.justification = '',
   });
 
   final String path;
@@ -131,6 +132,10 @@ class FileChangeRecord {
   final String toolUseId;
   final bool isTest;
 
+  /// Why a test assertion was rewritten (recorded in the Edit/Write call
+  /// itself and audited by the completion gate and verifier).
+  final String justification;
+
   ChangeKind get kind => changeKindOf(path);
 
   Map<String, Object?> toJson() => {
@@ -140,6 +145,7 @@ class FileChangeRecord {
     'toolUseId': toolUseId,
     'removedLines': _linesOf(removedText),
     'addedLines': _linesOf(addedText),
+    if (justification.isNotEmpty) 'justification': justification,
   };
 }
 
@@ -307,14 +313,190 @@ List<FileChangeRecord> extractFileChanges(
         entryIndex: call.resultEntryIndex,
         toolUseId: call.id,
         isTest: changeKindOf(path) == ChangeKind.test,
+        justification:
+            asString(call.input['testChangeJustification'])?.trim() ?? '',
       ),
     );
   }
   return changes;
 }
 
+/// A file a successful Bash command appears to have written or modified in
+/// the workspace, so workspace changes made through Bash are not invisible
+/// to delivery/risk/independence checks.
+class BashWorkspaceMutation {
+  const BashWorkspaceMutation({
+    required this.path,
+    required this.command,
+    required this.toolUseId,
+    required this.entryIndex,
+  });
+
+  final String path;
+  final String command;
+  final String toolUseId;
+  final int entryIndex;
+}
+
+List<String> _shellTokens(String segment) {
+  final tokens = <String>[];
+  for (final match in RegExp(
+    r'"([^"]*)"|\x27([^\x27]*)\x27|(\S+)',
+  ).allMatches(segment)) {
+    tokens.add(match.group(1) ?? match.group(2) ?? match.group(3) ?? '');
+  }
+  return [for (final token in tokens) if (token.isNotEmpty) token];
+}
+
+bool _pathLikeToken(String token) {
+  if (token.isEmpty ||
+      token.startsWith('-') ||
+      token.contains('://') ||
+      token.contains('=')) {
+    return false;
+  }
+  if (token == '/dev/null' || token.startsWith('/dev/')) return false;
+  return token.contains('/') || token.contains('.') || token.contains(r'\');
+}
+
+/// The workspace paths a Bash [command] likely writes, from its syntax
+/// (redirections, sed -i, tee, mv/cp/rm/touch/truncate, script writes).
+List<String> bashWriteTargets(String command) {
+  final targets = <String>{};
+  void add(String raw) {
+    var path = raw.trim();
+    if (path.length >= 2 &&
+        ((path.startsWith('"') && path.endsWith('"')) ||
+            (path.startsWith("'") && path.endsWith("'")))) {
+      path = path.substring(1, path.length - 1);
+    }
+    if (path.isEmpty ||
+        path.startsWith('&') ||
+        path.startsWith('-') ||
+        path == '/dev/null' ||
+        path.startsWith('/dev/')) {
+      return;
+    }
+    if (_pathLikeToken(path)) targets.add(path);
+  }
+
+  for (final match in RegExp(
+    r'(?:^|[^0-9>])>>?\s*([^\s;&|]+)',
+  ).allMatches(command)) {
+    add(match.group(1)!);
+  }
+  final segments = command.split(RegExp(r'\s*(?:&&|;|\|\|)\s*'));
+  for (final segment in segments) {
+    final tokens = _shellTokens(segment);
+    if (tokens.isEmpty) continue;
+    final head = tokens.first.split('/').last;
+    final args = tokens.skip(1).toList();
+    switch (head) {
+      case 'sed':
+        final inPlace = args.any(
+          (arg) => arg == '-i' || arg.startsWith('-i') || arg == '--in-place',
+        );
+        if (!inPlace) break;
+        final positional = [
+          for (final arg in args)
+            if (!arg.startsWith('-')) arg,
+        ];
+        if (positional.length >= 2) {
+          for (final path in positional.skip(1)) {
+            add(path);
+          }
+        }
+        break;
+      case 'tee':
+        for (final arg in args) {
+          if (!arg.startsWith('-')) add(arg);
+        }
+        break;
+      case 'mv':
+      case 'cp':
+        final positional = [
+          for (final arg in args)
+            if (!arg.startsWith('-')) arg,
+        ];
+        if (positional.length >= 2) add(positional.last);
+        break;
+      case 'rm':
+      case 'touch':
+      case 'truncate':
+      case 'chmod':
+      case 'chown':
+        for (final arg in args) {
+          if (!arg.startsWith('-')) add(arg);
+        }
+        break;
+      case 'python':
+      case 'python3':
+      case 'node':
+      case 'perl':
+      case 'ruby':
+      case 'dart':
+      case 'sh':
+      case 'bash':
+        final inline = args.any((arg) => arg == '-c' || arg == '-e');
+        if (!inline) break;
+        final script = args.join(' ');
+        if (RegExp(
+          r'write_text|write_bytes|writeFile|File\([^)]*\)\.writeAsString|'
+          r'open\([^)]*[\x27\x22][wa]|fs\.write|\.write\(|sed -i|'
+          r'apply_patch|patch -p',
+        ).hasMatch(script)) {
+          for (final token in _shellTokens(script)) {
+            if (_pathLikeToken(token)) add(token);
+          }
+        }
+        break;
+    }
+  }
+  return targets.toList();
+}
+
+/// Successful Bash calls that appear to modify files under [cwd].
+List<BashWorkspaceMutation> extractBashWorkspaceMutations(
+  List<Map<String, Object?>> entries, {
+  int fromIndex = 0,
+  int? beforeIndex,
+  String cwd = '',
+}) {
+  final out = <BashWorkspaceMutation>[];
+  final root = p.normalize(p.absolute(cwd.isEmpty ? '.' : cwd));
+  final seen = <String>{};
+  for (final call in recordedToolCalls(entries)) {
+    if (call.name != 'Bash' || call.isError) continue;
+    if (call.resultEntryIndex < fromIndex) continue;
+    if (beforeIndex != null && call.resultEntryIndex >= beforeIndex) continue;
+    final command = call.command.trim();
+    if (command.isEmpty) continue;
+    for (final raw in bashWriteTargets(command)) {
+      final resolved = p.normalize(
+        p.isAbsolute(raw) ? raw : p.join(root, raw),
+      );
+      if (cwd.isNotEmpty &&
+          !p.equals(resolved, root) &&
+          !p.isWithin(root, resolved)) {
+        continue;
+      }
+      if (!seen.add(resolved)) continue;
+      out.add(
+        BashWorkspaceMutation(
+          path: resolved,
+          command: command,
+          toolUseId: call.id,
+          entryIndex: call.resultEntryIndex,
+        ),
+      );
+    }
+  }
+  return out;
+}
+
 /// The files delivered by [entries] between [fromIndex] and [beforeIndex],
-/// one per path, newest edit index last.
+/// one per path, newest edit index last. Successful Bash commands that
+/// write workspace files are counted too.
 List<DeliveredFile> extractDeliveredFiles(
   List<Map<String, Object?>> entries, {
   int fromIndex = 0,
@@ -331,7 +513,7 @@ List<DeliveredFile> extractDeliveredFiles(
   for (final change in changes) {
     byPath.putIfAbsent(change.path, () => []).add(change);
   }
-  return [
+  final delivered = [
     for (final MapEntry(:key, :value) in byPath.entries)
       DeliveredFile(
         path: key,
@@ -343,7 +525,25 @@ List<DeliveredFile> extractDeliveredFiles(
             .map((c) => c.entryIndex)
             .reduce((a, b) => a > b ? a : b),
       ),
-  ]..sort((a, b) => a.path.compareTo(b.path));
+  ];
+  final known = {for (final file in delivered) file.path};
+  for (final mutation in extractBashWorkspaceMutations(
+    entries,
+    fromIndex: fromIndex,
+    beforeIndex: beforeIndex,
+    cwd: cwd,
+  )) {
+    if (!known.add(mutation.path)) continue;
+    delivered.add(
+      DeliveredFile(
+        path: mutation.path,
+        kind: changeKindOf(mutation.path),
+        edits: 1,
+        lastEditIndex: mutation.entryIndex,
+      ),
+    );
+  }
+  return delivered..sort((a, b) => a.path.compareTo(b.path));
 }
 
 final _ansi = RegExp(r'\x1B\[[0-9;]*[A-Za-z]');
@@ -388,22 +588,15 @@ List<String> failureLines(String output) {
 }
 
 /// A stable fingerprint of how a failed run failed, so a known baseline
-/// failure can be told apart from a new one.
+/// failure can be told apart from a new one. It hashes the whole normalized
+/// output (test names, failure details and generic lines alike), so a new
+/// failure sharing only a generic summary line is not mistaken for baseline.
 String failureSignature(String output) {
-  final lines = failureLines(output);
-  final selected = lines.isNotEmpty
-      ? lines
-      : stripAnsi(output)
-            .split(RegExp(r'\r?\n'))
-            .map((line) => line.trim().replaceAll(RegExp(r'\s+'), ' '))
-            .where((line) => line.isNotEmpty)
-            .toList()
-            .reversed
-            .take(12)
-            .toList()
-            .reversed
-            .toList();
-  final normalized = selected.map((line) => line.trim()).toList()..sort();
+  final normalized = stripAnsi(output)
+      .split(RegExp(r'\r?\n'))
+      .map((line) => line.trim().replaceAll(RegExp(r'\s+'), ' '))
+      .where((line) => line.isNotEmpty)
+      .toList();
   return crypto.sha256.convert(utf8.encode(normalized.join('\n'))).toString();
 }
 
@@ -446,9 +639,13 @@ class TestEvidence {
 
   /// The status a real recorded result implies, from its exit code and
   /// output. A failing assertion is [TestStatus.failed]; a missing tool or
-  /// unreadable environment is [TestStatus.blockedEnv].
+  /// unreadable environment is [TestStatus.blockedEnv]. An exit code of 0
+  /// with failure lines in the output (a masked shell exit) is still failed.
   static TestStatus statusFor({int? exitCode, String output = ''}) {
-    if (exitCode == 0) return TestStatus.passed;
+    if (exitCode == 0) {
+      if (failureLines(output).isNotEmpty) return TestStatus.failed;
+      return TestStatus.passed;
+    }
     if (exitCode == 127 || looksLikeBlockedEnvironment(output)) {
       return TestStatus.blockedEnv;
     }
@@ -591,8 +788,13 @@ class ProjectTestConfig {
   Map<String, Object?> toJson() => {'commands': commands, 'sources': sources};
 
   /// Detects the project's test command(s) from its config files under
-  /// [cwd]. No command is run here.
-  static ProjectTestConfig detect(String cwd) {
+  /// [cwd]. No command is run here. When [deliveredPaths] is given, the
+  /// nearest package configuration for each delivered file (monorepo aware)
+  /// determines which commands must run.
+  static ProjectTestConfig detect(
+    String cwd, {
+    List<String> deliveredPaths = const [],
+  }) {
     final commands = <String>[];
     final sources = <String>[];
     void add(String command, String source) {
@@ -600,44 +802,96 @@ class ProjectTestConfig {
       if (!sources.contains(source)) sources.add(source);
     }
 
-    bool exists(String name) => File(p.join(cwd, name)).existsSync();
-
-    if (exists('pubspec.yaml')) {
-      final text = _read(p.join(cwd, 'pubspec.yaml'));
-      final flutter = RegExp(
-        r'^\s*flutter\s*:|\bsdk:\s*flutter\b',
-        multiLine: true,
-      ).hasMatch(text);
-      add(flutter ? 'flutter test' : 'dart test', 'pubspec.yaml');
-    }
-    if (exists('package.json')) {
-      final text = _read(p.join(cwd, 'package.json'));
-      try {
-        final json = asMap(jsonDecode(text));
-        final scripts = asMap(json['scripts']);
-        if (asString(scripts['test'])?.trim().isNotEmpty ?? false) {
-          add('npm test', 'package.json');
+    void scanDir(String dir, String sourcePrefix) {
+      bool exists(String name) => File(p.join(dir, name)).existsSync();
+      String source(String name) =>
+          sourcePrefix.isEmpty ? name : '$sourcePrefix/$name';
+      if (exists('pubspec.yaml')) {
+        final text = _read(p.join(dir, 'pubspec.yaml'));
+        final flutter = RegExp(
+          r'^\s*flutter\s*:|\bsdk:\s*flutter\b',
+          multiLine: true,
+        ).hasMatch(text);
+        add(flutter ? 'flutter test' : 'dart test', source('pubspec.yaml'));
+      }
+      if (exists('package.json')) {
+        final text = _read(p.join(dir, 'package.json'));
+        try {
+          final json = asMap(jsonDecode(text));
+          final scripts = asMap(json['scripts']);
+          if (asString(scripts['test'])?.trim().isNotEmpty ?? false) {
+            add('npm test', source('package.json'));
+          }
+        } on FormatException {
+          // An unreadable package.json names no command.
         }
-      } on FormatException {
-        // An unreadable package.json names no command.
+      }
+      for (final name in const ['pytest.ini', 'tox.ini', 'setup.cfg']) {
+        if (exists(name)) add('pytest', source(name));
+      }
+      if (exists('pyproject.toml')) {
+        final text = _read(p.join(dir, 'pyproject.toml'));
+        if (text.contains('pytest') || text.contains('[tool.pytest')) {
+          add('pytest', source('pyproject.toml'));
+        }
+      }
+      if (exists('Cargo.toml')) add('cargo test', source('Cargo.toml'));
+      if (exists('go.mod')) add('go test ./...', source('go.mod'));
+      if (exists('Makefile')) {
+        final text = _read(p.join(dir, 'Makefile'));
+        if (RegExp(r'^test\s*:', multiLine: true).hasMatch(text)) {
+          add('make test', source('Makefile'));
+        }
       }
     }
-    for (final name in const ['pytest.ini', 'tox.ini', 'setup.cfg']) {
-      if (exists(name)) add('pytest', name);
-    }
-    if (exists('pyproject.toml')) {
-      final text = _read(p.join(cwd, 'pyproject.toml'));
-      if (text.contains('pytest') || text.contains('[tool.pytest')) {
-        add('pytest', 'pyproject.toml');
+
+    bool hasConfig(String dir) {
+      for (final name in const [
+        'pubspec.yaml',
+        'package.json',
+        'pytest.ini',
+        'tox.ini',
+        'setup.cfg',
+        'pyproject.toml',
+        'Cargo.toml',
+        'go.mod',
+        'Makefile',
+      ]) {
+        if (File(p.join(dir, name)).existsSync()) return true;
       }
+      return false;
     }
-    if (exists('Cargo.toml')) add('cargo test', 'Cargo.toml');
-    if (exists('go.mod')) add('go test ./...', 'go.mod');
-    if (exists('Makefile')) {
-      final text = _read(p.join(cwd, 'Makefile'));
-      if (RegExp(r'^test\s*:', multiLine: true).hasMatch(text)) {
-        add('make test', 'Makefile');
+
+    final root = p.normalize(p.absolute(cwd));
+    final scanned = <String>{};
+    if (deliveredPaths.isNotEmpty) {
+      for (final path in deliveredPaths) {
+        final abs = p.normalize(
+          p.isAbsolute(path) ? path : p.join(root, path),
+        );
+        if (!p.isWithin(root, abs) && !p.equals(root, abs)) continue;
+        var dir = p.dirname(abs);
+        String? found;
+        while (true) {
+          if (hasConfig(dir)) {
+            found = dir;
+            break;
+          }
+          if (p.equals(dir, root)) break;
+          final parent = p.dirname(dir);
+          if (parent == dir) break;
+          dir = parent;
+        }
+        final target = found ?? root;
+        if (!scanned.add(target)) continue;
+        final rel = p.relative(target, from: root);
+        scanDir(target, rel == '.' ? '' : rel.replaceAll(r'\', '/'));
       }
+      if (!scanned.contains(root) && scanned.isEmpty) {
+        scanDir(root, '');
+      }
+    } else {
+      scanDir(root, '');
     }
     return ProjectTestConfig(commands: commands, sources: sources);
   }
@@ -651,19 +905,41 @@ class ProjectTestConfig {
   }
 }
 
-/// Whether [evidenceCommand] ran [configured] (as a command of its own in a
-/// `&&`/`;` chain, or with arguments added), normalized for whitespace.
+/// Whether [evidenceCommand] ran [configured] as the command whose exit
+/// code the recorded result carries: as a segment of a `&&`/`;` chain that
+/// is the last segment, or with arguments added, normalized for whitespace.
+///
+/// Commands that mask or transform the test's exit code (`||`, pipes,
+/// negation, command substitution, newlines, or trailing commands after
+/// the test) never match: their success does not prove the test passed.
 bool commandMatches(String evidenceCommand, String configured) {
   String norm(String value) => value.trim().replaceAll(RegExp(r'\s+'), ' ');
   final expected = norm(configured);
   if (expected.isEmpty) return false;
-  final actual = norm(evidenceCommand);
+  final raw = evidenceCommand.replaceAll('\r', '').trim();
+  if (raw.isEmpty) return false;
+  final actual = norm(raw);
   if (actual == expected) return true;
-  for (final part in actual.split(RegExp(r'\s*(?:&&|;|\|\|)\s*'))) {
-    final segment = norm(part);
-    if (segment == expected || segment.startsWith('$expected ')) return true;
+  if (raw.contains('\n') ||
+      raw.contains('|') ||
+      raw.contains('&') && !raw.contains('&&') ||
+      RegExp(r'(?<!&)&(?!&)').hasMatch(raw) ||
+      raw.contains('`') ||
+      raw.contains(r'$(') ||
+      raw.startsWith('!') ||
+      RegExp(r'^\s*(?:time\s+|env\s+)?!').hasMatch(raw)) {
+    return false;
   }
-  return false;
+  final parts = [
+    for (final part in actual.split(RegExp(r'\s*(?:&&|;)\s*')))
+      if (part.isNotEmpty) norm(part),
+  ];
+  if (parts.isEmpty) return false;
+  // The configured command must be the last command whose exit status is
+  // the result's AND must match exactly: extra filters/files are a partial
+  // test run, not proof the whole configured suite passed.
+  final last = parts.last;
+  return last == expected;
 }
 
 /// One risk row of the matrix.
@@ -773,18 +1049,30 @@ class RiskTestMatrix {
     final baselineSignatures = {
       for (final failure in baselineKnown) failure.signature,
     };
+    final baselineCommandKeys = {
+      for (final failure in baselineKnown)
+        '${failure.signature}\u0000${failure.command.trim().replaceAll(RegExp(r'\s+'), ' ')}',
+    };
 
     final baselineFailures = <TestFailureRecord>[];
     final newFailures = <TestFailureRecord>[];
     for (final run in fresh) {
       if (run.status != TestStatus.failed) continue;
       final signature = failureSignature(run.output);
+      final commandKey = run.rawCommand.trim().replaceAll(
+        RegExp(r'\s+'),
+        ' ',
+      );
       final record = TestFailureRecord(
         command: run.rawCommand,
         signature: signature,
         summary: failureSummary(run.output),
         resultRef: run.resultRef,
-        baseline: baselineSignatures.contains(signature),
+        // A baseline failure only covers the same failure from the same
+        // command: another command's failure with a similar output is new.
+        baseline:
+            baselineSignatures.contains(signature) &&
+            baselineCommandKeys.contains('$signature\u0000$commandKey'),
       );
       if (record.baseline) {
         baselineFailures.add(record);

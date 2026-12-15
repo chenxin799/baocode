@@ -128,9 +128,20 @@ void main() {
       expect(matrix.rows.single.detail, contains('no fresh recorded run'));
     });
 
-    test('chain command matching keeps dangerous commands gated elsewhere', () {
-      expect(commandMatches('cd sub && npm test -- foo', 'npm test'), isTrue);
+    test('command matching requires the full configured command and refuses '
+        'masked or partial subsets', () {
+      expect(commandMatches('cd sub && npm test', 'npm test'), isTrue);
       expect(commandMatches('npm test', 'npm test'), isTrue);
+      expect(
+        commandMatches('cd sub && npm test -- foo', 'npm test'),
+        isFalse,
+      );
+      expect(
+        commandMatches('dart test test/only_test.dart', 'dart test'),
+        isFalse,
+      );
+      expect(commandMatches('npm test || true', 'npm test'), isFalse);
+      expect(commandMatches('npm test | tee log', 'npm test'), isFalse);
       expect(commandMatches('npm test', 'pytest'), isFalse);
       expect(commandMatches('npm run build', 'npm test'), isFalse);
     });

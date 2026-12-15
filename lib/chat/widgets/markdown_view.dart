@@ -329,25 +329,29 @@ class _MarkdownViewState extends State<MarkdownView> {
   static List<md.Node> _parse(
     String text, {
     required bool keep,
-    String scope = '',
+    String scope = '__default__',
   }) {
     _configureParseCache();
-    if (_parseDigestScope != scope) {
-      _parseDigest.clear();
-      _parseDigestScope = scope;
+    final cacheable = scope.isNotEmpty;
+    ContentCacheKey? key;
+    if (cacheable) {
+      if (_parseDigestScope != scope) {
+        _parseDigest.clear();
+        _parseDigestScope = scope;
+      }
+      key = ContentCacheKey(
+        namespace: 'markdown-parse',
+        scope: scope,
+        content: _parseDigest.of(text),
+        variant: _parserVersion,
+      );
+      if (_parseCache.get(key) case final entry?) return entry.nodes;
     }
-    final key = ContentCacheKey(
-      namespace: 'markdown-parse',
-      scope: scope,
-      content: _parseDigest.of(text),
-      variant: _parserVersion,
-    );
-    if (_parseCache.get(key) case final entry?) return entry.nodes;
     final nodes = MarkdownView._document.parse(text);
     if (endsInOpenFence(text)) _markWriting(nodes);
     final bytes = _utf8Length(text);
-    if (keep && bytes <= _parsedMaxChars ~/ 4) {
-      _parseCache.put(key, _ParsedNodes(nodes, bytes));
+    if (cacheable && keep && bytes <= _parsedMaxChars ~/ 4) {
+      _parseCache.put(key!, _ParsedNodes(nodes, bytes));
     }
     return nodes;
   }
@@ -490,8 +494,10 @@ int get debugParsedMisses => _MarkdownViewState._parseCache.misses;
 int get debugParsedEvictions => _MarkdownViewState._parseCache.evictions;
 
 @visibleForTesting
-List<md.Node> debugParseMarkdown(String text, {String scope = ''}) =>
-    _MarkdownViewState._parse(text, keep: true, scope: scope);
+List<md.Node> debugParseMarkdown(
+  String text, {
+  String scope = '__default__',
+}) => _MarkdownViewState._parse(text, keep: true, scope: scope);
 
 @visibleForTesting
 void debugClearParsedMarkdown() {

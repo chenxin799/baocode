@@ -1,75 +1,81 @@
 import 'dart:collection';
+import 'dart:convert';
 
+import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 
-/// A content digest: the content's UTF-16 length and two independent 32-bit
-/// lanes mixed from every code unit. Equal content gives the same digest;
-/// the source text itself is not kept in a cache key.
+/// A content digest: the content's UTF-16 length and its SHA-256 digest.
+/// A cryptographic digest keeps accidental or adversarial collisions from
+/// returning another content's cached value; the source text itself is not
+/// kept in a cache key.
 @immutable
 class ContentDigest {
-  const ContentDigest(this.length, this.lane1, this.lane2);
+  const ContentDigest(this.length, this.hex);
 
   final int length;
-  final int lane1;
-  final int lane2;
+  final String hex;
 
   @override
   bool operator ==(Object other) =>
-      other is ContentDigest &&
-      other.length == length &&
-      other.lane1 == lane1 &&
-      other.lane2 == lane2;
+      other is ContentDigest && other.length == length && other.hex == hex;
 
   @override
-  int get hashCode => Object.hash(length, lane1, lane2);
+  int get hashCode => Object.hash(length, hex);
 
   @override
-  String toString() =>
-      '$length:${lane1.toRadixString(16).padLeft(8, '0')}'
-      '${lane2.toRadixString(16).padLeft(8, '0')}';
+  String toString() => '$length:$hex';
 }
 
-/// Builds a [ContentDigest] over several values without joining them into
-/// one string first.
+class _DigestSink implements Sink<Digest> {
+  Digest? _value;
+
+  Digest get value => _value!;
+
+  @override
+  void add(Digest value) {
+    _value = value;
+  }
+
+  @override
+  void close() {}
+}
+
+/// Builds a [ContentDigest] over several values as a streaming SHA-256
+/// without joining them into one string first.
 class ContentHasher {
   ContentHasher();
 
-  static const _mask = 0xFFFFFFFF;
-  static const _offset1 = 0x811C9DC5;
-  static const _offset2 = 0x9E3779B9;
-
+  final _DigestSink _out = _DigestSink();
+  late final ByteConversionSink _input = sha256.startChunkedConversion(_out);
   int _length = 0;
-  int _lane1 = _offset1;
-  int _lane2 = _offset2;
+  ContentDigest? _digest;
 
   void addInt(int value) {
+    if (_digest != null) throw StateError('ContentHasher already finished');
     // Four bytes, little endian, so values of any Dart int width hash alike.
-    final bytes = [
+    _input.add([
       value & 0xFF,
       (value >> 8) & 0xFF,
       (value >> 16) & 0xFF,
       (value >> 24) & 0xFF,
-    ];
-    for (final byte in bytes) {
-      _lane1 = ((_lane1 ^ byte) * 0x01000193) & _mask;
-      _lane2 = (((_lane2 + byte) & _mask) * 0x85EBCA6B) & _mask;
-      _lane2 = (_lane2 ^ (_lane2 >> 13)) & _mask;
-      _length += 1;
-    }
+    ]);
+    _length += 4;
   }
 
   void addString(String value) {
-    for (var i = 0; i < value.length; i++) {
-      final unit = value.codeUnitAt(i);
-      _lane1 = ((_lane1 ^ (unit & 0xFF)) * 0x01000193) & _mask;
-      _lane1 = ((_lane1 ^ ((unit >> 8) & 0xFF)) * 0x01000193) & _mask;
-      _lane2 = (((_lane2 + unit) & _mask) * 0x85EBCA6B) & _mask;
-      _lane2 = (_lane2 ^ (_lane2 >> 15)) & _mask;
-    }
+    if (_digest != null) throw StateError('ContentHasher already finished');
+    _input.add(utf8.encode(value));
     _length += value.length;
   }
 
-  ContentDigest get digest => ContentDigest(_length, _lane1, _lane2);
+  ContentDigest get digest {
+    final cached = _digest;
+    if (cached != null) return cached;
+    _input.close();
+    final result = ContentDigest(_length, _out.value.toString());
+    _digest = result;
+    return result;
+  }
 }
 
 /// The digest of [text]'s content.

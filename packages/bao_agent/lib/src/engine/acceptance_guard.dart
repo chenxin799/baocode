@@ -8,8 +8,14 @@
 /// closed: never a silent `met`.
 library;
 
+import 'dart:convert';
+import 'dart:io';
+
 import 'package:path/path.dart' as p;
 
+import '../util/json.dart';
+import 'delivery_ledger.dart';
+import 'done_checks.dart';
 import 'evidence_brief.dart';
 import 'goal_verifier.dart';
 import 'risk_test_matrix.dart';
@@ -96,14 +102,25 @@ void _addCriterion(List<String> criteria, String text) {
 
 /// One integrity failure that forbids a `met` settlement.
 class IntegrityViolation {
-  const IntegrityViolation(this.code, this.detail, {this.files = const []});
+  const IntegrityViolation(
+    this.code,
+    this.detail, {
+    this.files = const [],
+    this.rewritable = false,
+  });
 
   /// `test_tampering`, `ac_deleted`, `delivered_narrowed`,
-  /// `read_only_bypass`, `verifier_not_independent`, `fake_evidence` or
-  /// `stale_evidence`.
+  /// `read_only_bypass`, `verifier_not_independent`, `fake_evidence`,
+  /// `stale_evidence` or `delivery_evidence_invalid`.
   final String code;
   final String detail;
   final List<String> files;
+
+  /// Whether this is a test assertion rewrite that can be resolved through
+  /// a recorded, auditable `testChangeJustification` (still subject to
+  /// tests passing and an independent verifier). Deleted test cases are
+  /// never rewritable.
+  final bool rewritable;
 
   Map<String, Object?> toJson() => {
     'code': code,
@@ -182,6 +199,7 @@ List<IntegrityViolation> detectTestTampering(List<FileChangeRecord> changes) {
           'Removed or rewrote test assertion(s) in ${change.path}: '
               '${assertions.take(3).join(' | ')}',
           files: [change.path],
+          rewritable: true,
         ),
       );
     }
@@ -357,6 +375,276 @@ List<IntegrityViolation> checkReadOnlyVerifier(
   return violations;
 }
 
+const _genericTestJustifications = {
+  'update test',
+  'updated test',
+  'fix test',
+  'fixed test',
+  'change test',
+  'changed test',
+  'adjust test',
+  'test update',
+  'fix assertion',
+  'update assertion',
+  'changed assertion',
+  '更新测试',
+  '修改测试',
+  '修复测试',
+  '调整测试',
+  '更新断言',
+  '修改断言',
+};
+
+/// Whether [text] is a concrete, auditable rationale for rewriting a test
+/// assertion (not an empty or generic waiver). The verifier sees the same
+/// text beside the diff; tests must still pass and the independent
+/// verifier must still return met.
+bool validTestChangeJustification(String text) {
+  final cleaned = text.trim().replaceAll(RegExp(r'\s+'), ' ');
+  if (cleaned.length < 12) return false;
+  if (_genericTestJustifications.contains(cleaned.toLowerCase())) return false;
+  return RegExp(r'[A-Za-z\u4e00-\u9fff]').hasMatch(cleaned);
+}
+
+int _assertionLineCount(String text) {
+  var count = 0;
+  for (final line in _normalizedLines(text)) {
+    if (_assertionLine.hasMatch(line)) count++;
+  }
+  return count;
+}
+
+/// The DeliveryLedger (AC4) ticket summary bound into completion: evidence
+/// pack, exemptions, recorded verifications, decisions and risks, with
+/// integrity checks that stale or fabricated ledger evidence cannot be
+/// trusted as proof.
+class DeliveryTicketSnapshot {
+  const DeliveryTicketSnapshot({
+    required this.active,
+    required this.ticketId,
+    this.evidenceId,
+    required this.hasValidEvidence,
+    required this.invalidated,
+    this.invalidatedReason,
+    required this.degraded,
+    required this.issues,
+    required this.changedFiles,
+    required this.exemptions,
+    required this.decisions,
+    required this.verifications,
+    required this.risks,
+    required this.unresolvedRisks,
+    required this.exemptionSummaries,
+    this.evidence,
+    required this.violations,
+  });
+
+  factory DeliveryTicketSnapshot.fromLedger({
+    required DeliveryLedger ledger,
+    required List<Map<String, Object?>> entries,
+    required List<DeliveredFile> delivered,
+    required int lastEditIndex,
+  }) {
+    final violations = <IntegrityViolation>[];
+    final exemptions = ledger.exemptions;
+    final exemptionById = {
+      for (final event in exemptions) asText(event['id']) ?? '': event,
+    };
+    for (final event in exemptions) {
+      final kind = asText(event['kind']);
+      final reason = asText(event['reason'])?.trim() ?? '';
+      final toolUseId = asText(event['toolUseId'] ?? event['tool_use_id']);
+      final path = asText(event['path'])?.trim() ?? '';
+      if ((kind != 'trivial' && kind != 'userAuthorizedMechanical') ||
+          reason.length < 6 ||
+          toolUseId == null ||
+          toolUseId.isEmpty ||
+          path.isEmpty) {
+        violations.add(
+          const IntegrityViolation(
+            'delivery_evidence_invalid',
+            'The delivery ticket contains an incomplete or malformed '
+                'exemption; exemptions must name kind, reason, toolUseId '
+                'and path.',
+          ),
+        );
+      }
+    }
+
+    final changes = ledger.changes;
+    var uncoveredChange = false;
+    var unknownExemption = false;
+    for (final change in changes) {
+      final exemptionId = asText(change['exemptionId']);
+      if (exemptionId != null) {
+        if (!exemptionById.containsKey(exemptionId)) unknownExemption = true;
+      } else if (!ledger.hasValidEvidence) {
+        uncoveredChange = true;
+      }
+    }
+    if (unknownExemption) {
+      violations.add(
+        const IntegrityViolation(
+          'delivery_evidence_invalid',
+          'A ticket change cites an exemption that is not in the ticket.',
+        ),
+      );
+    }
+    final missingEvidence =
+        uncoveredChange ||
+        (ledger.invalidated && delivered.isNotEmpty && !ledger.hasValidEvidence) ||
+        (delivered.isNotEmpty &&
+            ledger.hasValidEvidence == false &&
+            changes.isEmpty &&
+            (ledger.events.isNotEmpty ||
+                ledger.invalidated ||
+                ledger.degraded));
+    if (missingEvidence) {
+      final why = [
+        if (ledger.invalidatedReason != null) ledger.invalidatedReason!,
+        ...ledger.issues,
+      ].join('; ');
+      violations.add(
+        IntegrityViolation(
+          'delivery_evidence_invalid',
+          'The delivery ticket has no valid evidence pack for the current '
+              'worktree/task covering the recorded changes'
+              '${why.isEmpty ? '' : ' ($why)'}',
+        ),
+      );
+    }
+
+    final callsById = {
+      for (final call in recordedToolCalls(entries)) call.id: call,
+    };
+    for (final verification in ledger.verifications) {
+      final ref = asText(verification['resultRef']);
+      final command = asText(verification['command'])?.trim() ?? '';
+      final exitCode = asInt(verification['exitCode']);
+      final baseline = asBool(verification['baseline']) == true;
+      if (ref == null || ref.isEmpty) {
+        violations.add(
+          const IntegrityViolation(
+            'fake_evidence',
+            'A ledger verification has no resultRef.',
+          ),
+        );
+        continue;
+      }
+      final call = callsById[ref];
+      if (call == null || call.name != 'Bash') {
+        violations.add(
+          IntegrityViolation(
+            'fake_evidence',
+            'A ledger verification cites $ref, which is not a recorded Bash '
+                'result.',
+          ),
+        );
+        continue;
+      }
+      if (call.command.trim() != command || call.exitCode != exitCode) {
+        violations.add(
+          IntegrityViolation(
+            'fake_evidence',
+            'A ledger verification for $ref does not match the recorded '
+                'Bash command/exit code.',
+          ),
+        );
+        continue;
+      }
+      if (!baseline && call.resultEntryIndex < lastEditIndex) {
+        violations.add(
+          IntegrityViolation(
+            'stale_evidence',
+            'The ledger verification $ref was recorded before the last '
+                'edit.',
+          ),
+        );
+      }
+    }
+
+    final unresolvedRisks = <String>[];
+    for (final risk in ledger.risks) {
+      if (asBool(risk['unresolved']) == false) continue;
+      final text = asText(risk['text'])?.trim();
+      if (text != null && text.isNotEmpty) unresolvedRisks.add(text);
+    }
+
+    final pack = ledger.evidencePack;
+    final evidence = pack?.toJson();
+    final active =
+        ledger.events.isNotEmpty ||
+        ledger.invalidated ||
+        ledger.degraded ||
+        ledger.invalidatedReason != null ||
+        File(ledger.file).existsSync();
+    return DeliveryTicketSnapshot(
+      active: active,
+      ticketId: ledger.ticketId,
+      evidenceId: pack?.id,
+      hasValidEvidence: ledger.hasValidEvidence,
+      invalidated: ledger.invalidated,
+      invalidatedReason: ledger.invalidatedReason,
+      degraded: ledger.degraded,
+      issues: [...ledger.issues],
+      changedFiles: ledger.changedFiles,
+      exemptions: exemptions,
+      decisions: ledger.decisions,
+      verifications: ledger.verifications,
+      risks: ledger.risks,
+      unresolvedRisks: unresolvedRisks,
+      exemptionSummaries: [
+        for (final event in exemptions)
+          '${event['kind']}: ${event['path']} (${event['reason']})',
+      ],
+      evidence: evidence,
+      violations: active ? violations : const [],
+    );
+  }
+
+  final bool active;
+  final String ticketId;
+  final String? evidenceId;
+  final bool hasValidEvidence;
+  final bool invalidated;
+  final String? invalidatedReason;
+  final bool degraded;
+  final List<String> issues;
+  final List<String> changedFiles;
+  final List<Map<String, Object?>> exemptions;
+  final List<Map<String, Object?>> decisions;
+  final List<Map<String, Object?>> verifications;
+  final List<Map<String, Object?>> risks;
+  final List<String> unresolvedRisks;
+  final List<String> exemptionSummaries;
+  final Map<String, Object?>? evidence;
+  final List<IntegrityViolation> violations;
+
+  Map<String, Object?> toJson() => {
+    'active': active,
+    'ticketId': ticketId,
+    if (evidenceId != null) 'evidenceId': evidenceId,
+    'hasValidEvidence': hasValidEvidence,
+    'invalidated': invalidated,
+    if (invalidatedReason != null) 'invalidatedReason': invalidatedReason,
+    'degraded': degraded,
+    if (issues.isNotEmpty) 'issues': issues,
+    'changedFiles': changedFiles,
+    'exemptions': exemptions.length <= 20
+        ? exemptions
+        : exemptions.sublist(exemptions.length - 20),
+    'decisions': decisions.length <= 20
+        ? decisions
+        : decisions.sublist(decisions.length - 20),
+    'verifications': verifications.length <= 20
+        ? verifications
+        : verifications.sublist(verifications.length - 20),
+    'risks': risks.length <= 20 ? risks : risks.sublist(risks.length - 20),
+    if (unresolvedRisks.isNotEmpty) 'unresolvedRisks': unresolvedRisks,
+    if (evidence != null) 'evidencePack': evidence,
+  };
+}
+
 /// Everything assessed before and after the verifier answers.
 class CompletionAssessment {
   const CompletionAssessment({
@@ -367,6 +655,9 @@ class CompletionAssessment {
     required this.matrix,
     required this.violations,
     required this.testEvidence,
+    this.delivery,
+    this.testAssertionRewrites = const [],
+    this.machinePrecheck = const [],
   });
 
   final AcceptanceSnapshot snapshot;
@@ -376,6 +667,9 @@ class CompletionAssessment {
   final RiskTestMatrix matrix;
   final List<IntegrityViolation> violations;
   final List<TestEvidence> testEvidence;
+  final DeliveryTicketSnapshot? delivery;
+  final List<Map<String, Object?>> testAssertionRewrites;
+  final List<DoneCheckResult> machinePrecheck;
 
   String get userAc => snapshot.condition;
 
@@ -402,7 +696,63 @@ class CompletionAssessment {
     'testConfig': config.toJson(),
     'riskMatrix': matrix.toJson(),
     'violations': [for (final v in violations) v.toJson()],
+    if (delivery != null) 'deliveryTicket': delivery!.toJson(),
+    if (testAssertionRewrites.isNotEmpty)
+      'testAssertionRewrites': testAssertionRewrites,
+    if (machinePrecheck.isNotEmpty)
+      'machinePrecheck': [for (final c in machinePrecheck) c.toJson()],
   };
+}
+
+String? _lastAssistantText(
+  List<Map<String, Object?>> entries,
+  int sinceIndex,
+) {
+  String? last;
+  for (final entry in entries.skip(sinceIndex)) {
+    final message = asMap(entry['message']);
+    if (entry['type'] != 'assistant' && message['role'] != 'assistant') {
+      continue;
+    }
+    final parts = <String>[];
+    for (final raw in asList(message['content'])) {
+      final block = asMap(raw);
+      if (block['type'] == 'text') parts.add('${block['text'] ?? ''}');
+    }
+    final text = parts.join('\n').trim();
+    if (text.isNotEmpty) last = text;
+  }
+  return last;
+}
+
+/// Deliverable paths the producer explicitly listed in its final reply
+/// (under a delivered/changed-files marker or as a bullet path list).
+List<String> _claimedDeliveredPaths(
+  List<Map<String, Object?>> entries,
+  int sinceIndex,
+) {
+  final text = _lastAssistantText(entries, sinceIndex);
+  if (text == null || text.isEmpty) return const [];
+  final marker = RegExp(
+    r'(deliver(?:ed|ables?)|changed files?|modified files?|files changed|'
+    r'交付|已修改|改动文件)',
+    caseSensitive: false,
+  );
+  final hasMarker = marker.hasMatch(text);
+  final paths = <String>{};
+  var collecting = hasMarker;
+  for (final line in text.split('\n')) {
+    if (marker.hasMatch(line)) collecting = true;
+    final trimmed = line.trim();
+    final bullet = RegExp(r'^(?:[-*]|\d+[.)])\s+').hasMatch(trimmed);
+    if (!collecting && !bullet) continue;
+    for (final match in RegExp(
+      r'(?<![\w/.-])(?:[\w.-]+/)*[\w.-]+\.[A-Za-z0-9]+',
+    ).allMatches(trimmed)) {
+      paths.add(match.group(0)!);
+    }
+  }
+  return paths.toList();
 }
 
 /// Builds the completion assessment from the session's recorded entries,
@@ -416,6 +766,8 @@ CompletionAssessment assessCompletion({
   String? currentCondition,
   List<TestFailureRecord> baselineFailures = const [],
   List<TestEvidence>? claimedEvidence,
+  DeliveryLedger? deliveryLedger,
+  List<String>? claimedDelivered,
 }) {
   final changes = extractFileChanges(entries, fromIndex: sinceIndex, cwd: cwd);
   final delivered = extractDeliveredFiles(
@@ -423,21 +775,122 @@ CompletionAssessment assessCompletion({
     fromIndex: sinceIndex,
     cwd: cwd,
   );
-  final lastEditIndex = changes.fold<int>(
-    0,
-    (latest, change) => change.entryIndex > latest ? change.entryIndex : latest,
+  final bashMutations = extractBashWorkspaceMutations(
+    entries,
+    fromIndex: sinceIndex,
+    cwd: cwd,
   );
-  final config = ProjectTestConfig.detect(cwd);
-  final violations = <IntegrityViolation>[
-    ...detectTestTampering(changes),
-    ...checkAcIntegrity(
+  final lastEditIndex = [
+    ...changes.map((c) => c.entryIndex),
+    ...bashMutations.map((m) => m.entryIndex),
+  ].fold<int>(
+    0,
+    (latest, index) => index > latest ? index : latest,
+  );
+  final config = ProjectTestConfig.detect(
+    cwd,
+    deliveredPaths: [for (final file in delivered) file.path],
+  );
+  final violations = <IntegrityViolation>[];
+  final criteria = <DoneCriterion>[
+    for (final line in snapshot.condition.split(RegExp(r'\r?\n')))
+      if (line.contains('⟦check:'))
+        if (parseCriterion(line.trim()).check != null)
+          parseCriterion(line.trim()),
+  ];
+  final machinePrecheck = criteria.isEmpty
+      ? const <DoneCheckResult>[]
+      : runDoneChecks(
+          criteria,
+          cwd,
+          delivered: [for (final file in delivered) file.path],
+        );
+  for (final result in machinePrecheck) {
+    if (!result.unchecked && !result.passed) {
+      violations.add(
+        IntegrityViolation(
+          'machine_precheck_failed',
+          'Machine precheck failed for "${result.criterion}": '
+              '${result.detail}',
+        ),
+      );
+    }
+  }
+  for (final mutation in bashMutations) {
+    if (changeKindOf(mutation.path) == ChangeKind.test) {
+      violations.add(
+        IntegrityViolation(
+          'test_tampering',
+          'Test file ${mutation.path} was modified through Bash '
+              '(${mutation.command}); make test changes with Edit and a '
+              'recorded testChangeJustification instead.',
+          files: [mutation.path],
+        ),
+      );
+    }
+  }
+  final rewrites = <Map<String, Object?>>[];
+  for (final violation in detectTestTampering(changes)) {
+    if (violation.code != 'test_tampering' || !violation.rewritable) {
+      violations.add(violation);
+      continue;
+    }
+    final affected = [
+      for (final change in changes)
+        if (change.isTest && violation.files.contains(change.path)) change,
+    ];
+    var beforeAssertions = 0;
+    var afterAssertions = 0;
+    var justified = affected.isNotEmpty;
+    var hasRemovedAssertion = false;
+    for (final change in affected) {
+      beforeAssertions += _assertionLineCount(change.removedText);
+      afterAssertions += _assertionLineCount(change.addedText);
+      final removedAssertion = _removedLines(
+        change.removedText,
+        change.addedText,
+      ).any(_assertionLine.hasMatch);
+      if (removedAssertion) {
+        hasRemovedAssertion = true;
+        if (!validTestChangeJustification(change.justification)) {
+          justified = false;
+        }
+      }
+    }
+    if (!hasRemovedAssertion) justified = false;
+    // A justified rewrite must not reduce the assertion count; the diff,
+    // rationale, passing tests and independent verifier remain required.
+    if (justified && afterAssertions >= beforeAssertions) {
+      for (final change in affected) {
+        rewrites.add({
+          'path': change.path,
+          'toolUseId': change.toolUseId,
+          'removedAssertions': _assertionLineCount(change.removedText),
+          'addedAssertions': _assertionLineCount(change.addedText),
+          'justification': change.justification,
+        });
+      }
+    } else {
+      violations.add(
+        IntegrityViolation(
+          violation.code,
+          '${violation.detail}. A rewritten assertion needs a specific '
+          '`testChangeJustification` recorded in the Edit/Write call and '
+          'must not reduce the assertion count.',
+          files: violation.files,
+        ),
+      );
+    }
+  }
+  violations.addAll(
+    checkAcIntegrity(
       snapshot,
       currentCondition: currentCondition,
       currentCriteria: currentCondition == null
           ? null
           : parseExplicitAcceptanceCriteria(currentCondition),
     ),
-  ];
+  );
   if (claimedEvidence != null) {
     for (final problem in validateClaimedEvidence(
       entries,
@@ -447,8 +900,52 @@ CompletionAssessment assessCompletion({
       violations.add(IntegrityViolation(problem.code, problem.detail));
     }
   }
+  DeliveryTicketSnapshot? delivery;
+  if (deliveryLedger != null) {
+    delivery = DeliveryTicketSnapshot.fromLedger(
+      ledger: deliveryLedger,
+      entries: entries,
+      delivered: delivered,
+      lastEditIndex: lastEditIndex,
+    );
+    violations.addAll(delivery.violations);
+  }
+  final claimed =
+      claimedDelivered ?? _claimedDeliveredPaths(entries, sinceIndex);
+  if (claimed.isNotEmpty && delivered.isNotEmpty) {
+    violations.addAll(
+      checkDeliveredNarrowed(
+        [for (final file in delivered) file.path],
+        claimed,
+        cwd: cwd,
+      ),
+    );
+  }
   final rawEvidence =
       claimedEvidence ?? extractTestEvidence(entries, fromIndex: sinceIndex);
+  // A failing test run after the goal started but before the first edit is
+  // a known baseline failure too, not a new regression of the fix.
+  final preEditBaseline = <TestFailureRecord>[];
+  final knownBaselineKeys = {
+    for (final failure in baselineFailures)
+      '${failure.signature}\u0000${failure.command.trim()}',
+  };
+  for (final run in rawEvidence) {
+    if (run.status != TestStatus.failed) continue;
+    if (run.resultEntryIndex >= lastEditIndex) continue;
+    final signature = failureSignature(run.output);
+    final key = '$signature\u0000${run.rawCommand.trim()}';
+    if (!knownBaselineKeys.add(key)) continue;
+    preEditBaseline.add(
+      TestFailureRecord(
+        command: run.rawCommand,
+        signature: signature,
+        summary: failureSummary(run.output),
+        resultRef: run.resultRef,
+        baseline: true,
+      ),
+    );
+  }
   final evidence = [
     for (final run in rawEvidence)
       if (run.stale || run.resultEntryIndex < lastEditIndex)
@@ -460,7 +957,7 @@ CompletionAssessment assessCompletion({
     delivered: delivered,
     config: config,
     evidence: evidence,
-    baselineKnown: baselineFailures,
+    baselineKnown: [...baselineFailures, ...preEditBaseline],
   );
   return CompletionAssessment(
     snapshot: snapshot,
@@ -470,6 +967,9 @@ CompletionAssessment assessCompletion({
     matrix: matrix,
     violations: violations,
     testEvidence: evidence,
+    delivery: delivery,
+    testAssertionRewrites: rewrites,
+    machinePrecheck: machinePrecheck,
   );
 }
 
@@ -514,6 +1014,10 @@ CompletionDecision evaluateCompletionGate({
   bool verifierIndependent = false,
   VerifierRunReport? verifierRun,
 }) {
+  final deliveryRisks = [
+    for (final risk in assessment.delivery?.unresolvedRisks ?? const <String>[])
+      'unresolved delivery risk: $risk',
+  ];
   if (verdict.kind != VerdictKind.met) {
     return CompletionDecision(
       settleMet: false,
@@ -521,20 +1025,24 @@ CompletionDecision evaluateCompletionGate({
       reworkGaps: verdict.kind == VerdictKind.notMet
           ? normalizeGaps(verdict.gaps)
           : const [],
+      residualRisks: deliveryRisks,
     );
   }
   if (assessment.userAc.trim().isEmpty) {
-    return const CompletionDecision(
+    return CompletionDecision(
       settleMet: false,
       needsHuman: true,
       reason: 'missing_user_ac: the goal has no user acceptance criteria.',
-      residualRisks: ['No user AC to bind completion to.'],
+      residualRisks: ['No user AC to bind completion to.', ...deliveryRisks],
     );
   }
 
   final violations = <IntegrityViolation>[
     ...assessment.violations,
-    ...checkReadOnlyVerifier(verifierRun),
+    ...checkReadOnlyVerifier(
+      verifierRun,
+      required: assessment.requiresIndependentVerifier,
+    ),
   ];
   if (assessment.requiresIndependentVerifier && !verifierIndependent) {
     violations.add(
@@ -554,7 +1062,10 @@ CompletionDecision evaluateCompletionGate({
       reason:
           'completion_rejected: ${codes.join(', ')} — '
           '${violations.first.detail}',
-      residualRisks: [for (final violation in violations) violation.detail],
+      residualRisks: [
+        for (final violation in violations) violation.detail,
+        ...deliveryRisks,
+      ],
       violations: violations,
     );
   }
@@ -562,6 +1073,7 @@ CompletionDecision evaluateCompletionGate({
   final baselineRisks = [
     for (final failure in assessment.matrix.baselineFailures)
       'baseline failure: ${failure.summary}',
+    ...deliveryRisks,
   ];
 
   if (assessment.matrix.requiresTests) {
@@ -658,12 +1170,27 @@ class VerificationBundle {
     sections.add(
       '## Diff of recorded edits\n${renderChangeDiff(assessment.fileChanges)}',
     );
+    if (assessment.machinePrecheck.isNotEmpty) {
+      sections.add(
+        '## Machine precheck (authoritative for checked criteria)\n'
+        '${precheckSection(assessment.machinePrecheck)}',
+      );
+    }
     sections.add(
       '## Risk test matrix and evidence references\n'
       '${renderRiskMatrixSummary(assessment.matrix)}\n\n'
       'Integrity precheck: '
       '${assessment.violations.isEmpty ? 'passed (no tampering/AC/scope violation detected)' : 'FAILED: ${assessment.violations.map((v) => v.code).join(', ')}'}',
     );
+    if (assessment.testAssertionRewrites.isNotEmpty) {
+      sections.add(
+        '## Justified test assertion rewrites\n'
+        '${assessment.testAssertionRewrites.map((r) => '- ${r['path']} [${r['toolUseId']}]: ${r['justification']}').join('\n')}',
+      );
+    }
+    if (assessment.delivery case final delivery? when delivery.active) {
+      sections.add(renderDeliveryTicketSummary(delivery));
+    }
     sections.add(
       '## Producer claims (unverified; check against the project, diff and '
       'evidence above)\nThe evidence brief below is context, not proof.',
@@ -691,6 +1218,75 @@ String _clip(String text, int maxChars) {
   return '${text.substring(0, maxChars - 24)}\n…[truncated by cap]';
 }
 
+/// A compact, bounded rendering of the AC4 delivery ticket for the verifier
+/// and goal details: evidence pack fields, exemptions, decisions,
+/// verifications and unresolved risks.
+String renderDeliveryTicketSummary(DeliveryTicketSnapshot delivery) {
+  final lines = <String>[];
+  lines.add(
+    '## Delivery ticket (AC4, producer record — verify, do not trust)\n'
+    'ticket=${delivery.ticketId} active=${delivery.active} '
+    'evidenceValid=${delivery.hasValidEvidence} '
+    'invalidated=${delivery.invalidated} degraded=${delivery.degraded}',
+  );
+  if (delivery.invalidatedReason != null) {
+    lines.add('Invalidated: ${delivery.invalidatedReason}');
+  }
+  if (delivery.issues.isNotEmpty) {
+    lines.add('Issues: ${delivery.issues.join('; ')}');
+  }
+  if (delivery.changedFiles.isNotEmpty) {
+    lines.add('Ticket changed files: ${delivery.changedFiles.join(', ')}');
+  }
+  final evidence = delivery.evidence;
+  if (evidence != null) {
+    lines.add('Evidence pack ${delivery.evidenceId ?? ''}:');
+    for (final key in const [
+      'acceptanceCriteria',
+      'userFacts',
+      'toolObservations',
+      'modelAssumptions',
+      'unknowns',
+      'codeLocations',
+      'baseline',
+      'impact',
+      'plan',
+    ]) {
+      if (!evidence.containsKey(key)) continue;
+      final value = evidence[key];
+      final text = value is String ? value : jsonEncode(value);
+      lines.add('- $key: ${_clip(text.replaceAll(RegExp(r'\s+'), ' '), 600)}');
+    }
+  } else {
+    lines.add('Evidence pack: none valid for the current worktree/task.');
+  }
+  if (delivery.exemptionSummaries.isNotEmpty) {
+    lines.add(
+      'Exemptions (${delivery.exemptionSummaries.length}): '
+      '${delivery.exemptionSummaries.map((s) => _clip(s, 240)).join(' | ')}',
+    );
+  }
+  if (delivery.decisions.isNotEmpty) {
+    lines.add(
+      'Decisions (last ${delivery.decisions.length}): '
+      '${delivery.decisions.reversed.take(5).map((d) => _clip('${d['summary'] ?? ''}', 240)).join(' | ')}',
+    );
+  }
+  if (delivery.verifications.isNotEmpty) {
+    lines.add(
+      'Ledger verifications: '
+      '${delivery.verifications.map((v) => '[${v['resultRef']}] ${_clip('${v['command'] ?? ''}', 160)} exit=${v['exitCode']}${v['baseline'] == true ? ' (baseline)' : ''}').join(' | ')}',
+    );
+  }
+  if (delivery.unresolvedRisks.isNotEmpty) {
+    lines.add(
+      'Unresolved risks: '
+      '${delivery.unresolvedRisks.map((r) => _clip(r, 240)).join(' | ')}',
+    );
+  }
+  return lines.join('\n');
+}
+
 /// A bounded unified-like diff rendered from the recorded edit tool inputs,
 /// not from re-running anything.
 String renderChangeDiff(List<FileChangeRecord> changes, {int maxLines = 120}) {
@@ -698,6 +1294,9 @@ String renderChangeDiff(List<FileChangeRecord> changes, {int maxLines = 120}) {
   final lines = <String>[];
   for (final change in changes) {
     lines.add('--- ${change.path} (${change.tool})');
+    if (change.justification.isNotEmpty) {
+      lines.add('justification: ${_clip(change.justification, 300)}');
+    }
     final removed = change.removedText.split('\n');
     final added = change.addedText.split('\n');
     for (final line in removed.take(20)) {

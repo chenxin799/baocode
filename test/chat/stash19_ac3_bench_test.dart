@@ -116,6 +116,24 @@ void main() {
       '${second.elapsedMicroseconds} richTexts=$richTexts '
       'rss_delta_kb=${(rss1 - rss0) ~/ 1024} rss_kb=${rss1 ~/ 1024}',
     );
+    final expand = Stopwatch()..start();
+    var taps = 0;
+    while (taps < 80) {
+      final button = find.byType(TextButton);
+      if (button.evaluate().isEmpty) break;
+      final widget = tester.widget<TextButton>(button.first);
+      final onPressed = widget.onPressed;
+      if (onPressed == null) break;
+      onPressed();
+      await tester.pump();
+      taps++;
+    }
+    expand.stop();
+    print(
+      'BENCH command_10k_expand_us=${expand.elapsedMicroseconds} taps=$taps '
+      'richTexts_after=${find.byType(RichText).evaluate().length} '
+      'rss_after_kb=${ProcessInfo.currentRss ~/ 1024}',
+    );
   });
 
   testWidgets('EditStep 10k diff lines', (tester) async {
@@ -158,6 +176,24 @@ void main() {
       'BENCH diff_10k_first_us=$firstUs second_us='
       '${second.elapsedMicroseconds} diffs=$diffs '
       'rss_delta_kb=${(rss1 - rss0) ~/ 1024} rss_kb=${rss1 ~/ 1024}',
+    );
+    final expand = Stopwatch()..start();
+    var taps = 0;
+    while (taps < 5) {
+      final button = find.byType(TextButton);
+      if (button.evaluate().isEmpty) break;
+      final widget = tester.widget<TextButton>(button.first);
+      final onPressed = widget.onPressed;
+      if (onPressed == null) break;
+      onPressed();
+      await tester.pump();
+      taps++;
+    }
+    expand.stop();
+    print(
+      'BENCH diff_10k_expand_us=${expand.elapsedMicroseconds} taps=$taps '
+      'diffs_after=${find.byType(IdeCodeDiff).evaluate().length} '
+      'rss_after_kb=${ProcessInfo.currentRss ~/ 1024}',
     );
   });
 

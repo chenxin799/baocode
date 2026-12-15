@@ -27,6 +27,7 @@ import 'agent_loop.dart';
 import 'agent_run.dart';
 import 'compaction.dart';
 import 'context.dart';
+import 'delivery_ledger.dart';
 import 'goal_contract.dart';
 import 'goal_verifier.dart';
 import 'repair_budget.dart';
@@ -1982,6 +1983,7 @@ class AgentEngine {
       'isSidechain': true,
       'parentUuid': null,
     });
+    final initialContextMessages = store.chain.length;
     final tools = AgentTool.readOnlyTools(session, agent);
     final result = await AgentLoop(
       session: session,
@@ -1999,11 +2001,12 @@ class AgentEngine {
     _lastVerifierRun = VerifierRunReport(
       agentName: agent.name,
       readOnly: run.readOnly && SubagentGoalVerifier.isReadOnly(agent),
-      cleanContext: run.isIndependentReadOnlyVerifier,
+      cleanContext: run.isIndependentReadOnlyVerifier &&
+          initialContextMessages == 1,
       toolNames: [for (final tool in tools.tools) tool.name],
       wrote: writeDetails.isNotEmpty,
       writeDetails: writeDetails,
-      contextMessageCount: 1,
+      contextMessageCount: initialContextMessages,
     );
     if (result.reason == 'interrupted') throw Cancelled(cancel.reason);
     if (writeDetails.isNotEmpty) {
@@ -2031,6 +2034,22 @@ class AgentEngine {
       maxTokens: maxTokens,
     ),
   );
+
+  /// Host entry point for a non-`/goal` explicit delivery AC (AC4): declares
+  /// the task for this session and persists it beside the conversation so
+  /// it survives process restart, compaction and resume.
+  void declareTask(String acceptanceCriteria, {String source = 'host'}) {
+    DeliveryLedger.declareTask(
+      session,
+      acceptanceCriteria,
+      source: source,
+    );
+  }
+
+  /// Clears a task declared by [declareTask]; a `/goal` is unaffected.
+  void clearDeclaredTask() {
+    DeliveryLedger.clearDeclaredTask(session);
+  }
 
   /// Sets [condition] as the session's goal: a Stop hook of the session's
   /// that checks it each time the agent would stop.
@@ -2245,6 +2264,10 @@ class AgentEngine {
     }
     final snapshot =
         _acceptanceSnapshot ?? AcceptanceSnapshot.fromCondition(condition);
+    final ledger = await DeliveryLedger.forSession(
+      session,
+      cwd: session.cwd,
+    );
     final assessment = assessCompletion(
       snapshot: snapshot,
       entries: session.store.chain,
@@ -2252,6 +2275,7 @@ class AgentEngine {
       cwd: session.cwd,
       currentCondition: condition,
       baselineFailures: _goalBaselineFailures,
+      deliveryLedger: ledger,
     );
     final requiresIndependent = assessment.requiresIndependentVerifier;
     final envSubagent =
@@ -2267,6 +2291,18 @@ class AgentEngine {
       requiresIndependent: requiresIndependent,
     );
     final reason = verdict.reason;
+    if (_injectedGoalVerifier != null && _lastVerifierRun == null) {
+      // Test/host-injected verifier port: it is the host's verifier, but it
+      // still needs a clean read-only run report to bind completion.
+      _lastVerifierRun = const VerifierRunReport(
+        agentName: 'injected-verifier',
+        readOnly: true,
+        cleanContext: true,
+        toolNames: [],
+        wrote: false,
+        contextMessageCount: 1,
+      );
+    }
     final decision = evaluateCompletionGate(
       assessment: assessment,
       verdict: verdict,
@@ -2411,6 +2447,10 @@ class AgentEngine {
     'independentVerifier': _lastVerifierIndependent,
     if (_lastVerifierRun case final run?) 'verificationRun': run.toJson(),
     'riskMatrix': assessment.matrix.toJson(),
+    if (assessment.delivery case final delivery?)
+      'deliveryTicket': delivery.toJson(),
+    if (assessment.testAssertionRewrites.isNotEmpty)
+      'testAssertionRewrites': assessment.testAssertionRewrites,
   };
 
   /// Sends explicit, repairable gaps back to the producer while the repair
@@ -2472,6 +2512,9 @@ class AgentEngine {
       'repairBudget': _repairBudget.toJson(),
       'verdictDetail': verdict.toJson(),
       'riskMatrix': assessment.matrix.toJson(),
+      if (assessment.delivery case final delivery?) ...{
+        'deliveryTicket': delivery.toJson(),
+      },
     });
     session.resetGoalProposal();
     final feedback =

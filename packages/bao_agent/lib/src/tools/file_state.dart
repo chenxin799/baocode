@@ -16,6 +16,7 @@ class FileRecord {
     this.offset,
     this.limit,
     this.shownBy,
+    this.shownByAliases = const [],
     this.observedAt,
   });
 
@@ -31,6 +32,31 @@ class FileRecord {
   /// The Read call whose result showed it to the model, while that result
   /// is still in the conversation: a read the same again is not repeated.
   final String? shownBy;
+
+  /// Other tool_use_ids whose Read results were shared with [shownBy] by
+  /// in-flight single-flight: each is a real place the model was shown the
+  /// same observation, so evidence may cite any of them.
+  final List<String> shownByAliases;
+
+  /// Whether [toolUseId] is one of the Read calls that showed this record.
+  bool wasShownBy(String? toolUseId) =>
+      toolUseId != null &&
+      (shownBy == toolUseId || shownByAliases.contains(toolUseId));
+
+  /// A record that also names [toolUseId] as a call whose result showed it.
+  FileRecord alsoShownBy(String toolUseId) {
+    if (toolUseId.isEmpty || shownBy == toolUseId) return this;
+    if (shownByAliases.contains(toolUseId)) return this;
+    return FileRecord(
+      content: content,
+      modified: modified,
+      offset: offset,
+      limit: limit,
+      shownBy: shownBy,
+      shownByAliases: [...shownByAliases, toolUseId],
+      observedAt: observedAt,
+    );
+  }
 
   /// When this record was last produced by a Read call (evidence metadata).
   final DateTime? observedAt;

@@ -26,6 +26,7 @@ import 'package:path/path.dart' as p;
 import '../util/ids.dart';
 import '../util/json.dart';
 import 'agent_run.dart';
+import 'risk_test_matrix.dart';
 import 'session.dart';
 
 /// Where and at what git version the current ticket is bound.
@@ -162,8 +163,13 @@ class DeliveryLedger {
   static final Expando<_TaskScope> _declared = Expando<_TaskScope>(
     'deliveryTask',
   );
+  static final Expando<bool> _declaredLoaded = Expando<bool>(
+    'deliveryTaskLoaded',
+  );
 
   List<Map<String, Object?>> _events = [];
+  int _exemptionCount = 0;
+  List<String> _changedFileIndex = [];
   Map<String, Object?>? _activeEvidence;
   String? _activeEvidenceId;
   DateTime? _createdAt;
@@ -203,7 +209,7 @@ class DeliveryLedger {
   }
 
   List<String> get changedFiles {
-    final seen = <String>{};
+    final seen = <String>{..._changedFileIndex};
     for (final event in _events) {
       if (event['kind'] != 'change') continue;
       final path = asText(asMap(event['data'])['path']);
@@ -226,7 +232,10 @@ class DeliveryLedger {
 
   /// Declares an explicit delivery AC for [session] when it is not a
   /// session goal (`/goal`): the host calls this when the user's request
-  /// states a delivery acceptance criterion.
+  /// states a delivery acceptance criterion. The declaration is kept atomically
+  /// beside the session conversation so a process restart resumes the same
+  /// task; old evidence stays bound to its own worktree version and is
+  /// invalidated by the normal ticket binding when HEAD or path changes.
   static void declareTask(
     AgentSession session,
     String acceptanceCriteria, {
@@ -240,26 +249,75 @@ class DeliveryLedger {
         'must not be empty',
       );
     }
-    _declared[session] = _TaskScope(
-      acceptanceCriteria: trimmed,
-      source: source,
-    );
+    final scope = _TaskScope(acceptanceCriteria: trimmed, source: source);
+    _declared[session] = scope;
+    _declaredLoaded[session] = true;
+    final file = _taskFileFor(session);
+    final payload = jsonEncode({
+      'format': 1,
+      'sessionId': session.sessionId,
+      'acceptanceCriteria': _clip(_redact(trimmed), maxFieldChars),
+      'source': source,
+      'worktree': DeliveryWorktree.resolve(session.cwd).toJson(),
+      'declaredAt': _now(),
+    });
+    _writeAtomicText(file, '$payload\n');
   }
 
   /// Clears a declaration made by [declareTask]; the goal, if any, remains.
   static void clearDeclaredTask(AgentSession session) {
     _declared[session] = null;
+    _declaredLoaded[session] = true;
+    try {
+      final file = File(_taskFileFor(session));
+      if (file.existsSync()) file.deleteSync();
+    } on FileSystemException {
+      // A missing declaration is the same as a cleared one.
+    }
+  }
+
+  static String _taskFileFor(AgentSession session) => p.join(
+    session.paths.projectDir(session.cwd),
+    '${session.sessionId}.delivery-task.json',
+  );
+
+  static _TaskScope? _loadDeclared(AgentSession session) {
+    if (_declaredLoaded[session] == true) return _declared[session];
+    _declaredLoaded[session] = true;
+    try {
+      final file = File(_taskFileFor(session));
+      if (!file.existsSync()) return null;
+      final decoded = jsonDecode(file.readAsStringSync());
+      if (decoded is! Map) return null;
+      final map = decoded.cast<String, Object?>();
+      if (map['format'] != 1 ||
+          asText(map['sessionId']) != session.sessionId) {
+        return null;
+      }
+      final ac = asText(map['acceptanceCriteria'])?.trim();
+      if (ac == null || ac.isEmpty) return null;
+      final scope = _TaskScope(
+        acceptanceCriteria: ac,
+        source: asText(map['source']) ?? 'declared',
+      );
+      _declared[session] = scope;
+      return scope;
+    } on Object {
+      // A corrupt declaration degrades to no declared task; the edit gate
+      // then treats the task as ordinary rather than trusting stale text.
+      return null;
+    }
   }
 
   /// The explicit delivery AC of [session], if the task has one.
   ///
-  /// A host-declared task always counts. A `/goal` counts when it states a
-  /// concrete delivery/acceptance outcome (tests passing, a returned value,
-  /// a must/acceptance condition), not for simple progress goals or vague
-  /// one-liners: those ordinary tasks must not grow a ticket or force extra
-  /// evidence work.
+  /// A host-declared task always counts and survives restarts. A `/goal`
+  /// counts when it states a concrete delivery/acceptance outcome (tests
+  /// passing, a returned value, a must/acceptance condition), not for simple
+  /// progress goals or vague one-liners: those ordinary tasks must not grow a
+  /// ticket or force extra evidence work.
   static _TaskScope? _activeScope(AgentSession session) {
-    final declared = _declared[session];
+    final declared = _declared[session] ?? _loadDeclared(session);
     if (declared != null && declared.acceptanceCriteria.trim().isNotEmpty) {
       return declared;
     }
@@ -349,6 +407,20 @@ class DeliveryLedger {
   /// The file a session's ticket is kept in.
   static String fileFor(AgentSession session) => _fileFor(session);
 
+  /// The atomic text write shared with host declarations.
+  static void _writeAtomicText(String path, String text) {
+    final target = File(path);
+    target.parent.createSync(recursive: true);
+    final tmp = File('$path.tmp.$pid.${_tmpCounter++}');
+    tmp.writeAsStringSync(text, flush: true);
+    try {
+      tmp.renameSync(path);
+    } on FileSystemException {
+      if (target.existsSync()) target.deleteSync();
+      tmp.renameSync(path);
+    }
+  }
+
   void _ensureCurrent(DeliveryWorktree now, _TaskScope scope) {
     if (!binding.sameAs(now)) {
       invalidated = true;
@@ -356,6 +428,8 @@ class DeliveryLedger {
           'worktree or version changed: ticket was ${binding.root}@${binding.version}, '
           'now ${now.root}@${now.version}';
       _events = [];
+      _exemptionCount = 0;
+      _changedFileIndex = [];
       _activeEvidence = null;
       _activeEvidenceId = null;
       _evidenceInvalid = true;
@@ -366,6 +440,8 @@ class DeliveryLedger {
       invalidatedReason =
           invalidatedReason ?? 'the task acceptance criterion changed';
       _events = [];
+      _exemptionCount = 0;
+      _changedFileIndex = [];
       _activeEvidence = null;
       _activeEvidenceId = null;
       _evidenceInvalid = true;
@@ -388,6 +464,8 @@ class DeliveryLedger {
     degraded = false;
     issues.clear();
     _events = [];
+    _exemptionCount = 0;
+    _changedFileIndex = [];
     _activeEvidence = null;
     _activeEvidenceId = null;
     _createdAt = null;
@@ -472,6 +550,24 @@ class DeliveryLedger {
     }
     _createdAt = DateTime.tryParse('${meta['createdAt'] ?? ''}');
     _events = _sanitizeEvents(chosen.events);
+    final countedExemptions = _events
+        .where((event) => event['kind'] == 'exemption')
+        .length;
+    final metaExemptions = asInt(meta['exemptionCount']) ?? 0;
+    _exemptionCount = metaExemptions > countedExemptions
+        ? metaExemptions
+        : countedExemptions;
+    _changedFileIndex = [
+      for (final path in asList(meta['changedFiles']))
+        if (path is String && path.isNotEmpty) path,
+    ];
+    for (final event in _events) {
+      if (event['kind'] != 'change') continue;
+      final path = asText(asMap(event['data'])['path']);
+      if (path != null && !_changedFileIndex.contains(path)) {
+        _changedFileIndex.add(path);
+      }
+    }
     final fromMeta = meta['activeEvidence'];
     if (fromMeta is Map) {
       _activeEvidence = asMap(fromMeta);
@@ -574,18 +670,50 @@ class DeliveryLedger {
     };
   }
 
-  List<Map<String, Object?>> _trimEvents(List<Map<String, Object?>> events) {
-    var list = events;
-    if (list.length > maxEvents) {
-      list = list.sublist(list.length - maxEvents);
-    }
-    var size = utf8.encode(list.map(jsonEncode).join('\n')).length;
-    while (list.length > 1 && size > maxFileBytes - 16384) {
-      list = list.sublist(1);
-      size = utf8.encode(list.map(jsonEncode).join('\n')).length;
+  /// Keeps the ticket bounded without dropping its essential delivery
+  /// records first: low-value events (decisions, risks) are evicted before
+  /// verifications/changes/exemptions/evidence. The changed-file index is
+  /// also persisted in metadata, so it never depends on surviving events.
+  List<Map<String, Object?>> _trimToLimits(
+    List<Map<String, Object?>> events, {
+    required int maxCount,
+    required int maxBytesLimit,
+  }) {
+    final list = [...events];
+    int byteSize() => utf8.encode(list.map(jsonEncode).join('\n')).length;
+    const dropOrder = [
+      'decision',
+      'risk',
+      'verification',
+      'change',
+      'exemption',
+      'evidence',
+    ];
+    while (list.length > maxCount ||
+        (list.length > 1 && byteSize() > maxBytesLimit)) {
+      var removed = false;
+      for (final kind in dropOrder) {
+        final index = list.indexWhere((event) => event['kind'] == kind);
+        if (index >= 0) {
+          list.removeAt(index);
+          removed = true;
+          break;
+        }
+      }
+      if (!removed) {
+        if (list.length <= 1) break;
+        list.removeAt(0);
+      }
     }
     return list;
   }
+
+  List<Map<String, Object?>> _trimEvents(List<Map<String, Object?>> events) =>
+      _trimToLimits(
+        events,
+        maxCount: maxEvents,
+        maxBytesLimit: maxFileBytes - 16384,
+      );
 
   /// Appends [newEvents] atomically: lock the sidecar, read the latest file
   /// (so concurrent tickets never lose one another's events), merge, bound,
@@ -603,6 +731,8 @@ class DeliveryLedger {
       var active = _activeEvidence;
       var activeId = _activeEvidenceId;
       var created = _createdAt;
+      var exemptionCount = 0;
+      var changedIndex = <String>[];
       if (parsed.meta != null && parsed.corruptLines == 0) {
         final meta = asMap(parsed.meta);
         final storedWorktree = asMap(meta['worktree']);
@@ -619,12 +749,41 @@ class DeliveryLedger {
           existing = _sanitizeEvents(parsed.events);
           keepMeta = true;
           created = DateTime.tryParse('${meta['createdAt'] ?? ''}') ?? created;
+          final fromMeta = asInt(meta['exemptionCount']) ?? 0;
+          final fromEvents = existing
+              .where((event) => event['kind'] == 'exemption')
+              .length;
+          exemptionCount = fromMeta > fromEvents ? fromMeta : fromEvents;
+          changedIndex = [
+            for (final path in asList(meta['changedFiles']))
+              if (path is String && path.isNotEmpty) path,
+          ];
+          for (final event in existing) {
+            if (event['kind'] != 'change') continue;
+            final path = asText(asMap(event['data'])['path']);
+            if (path != null && !changedIndex.contains(path)) {
+              changedIndex.add(path);
+            }
+          }
           final metaPack = meta['activeEvidence'];
           if (metaPack is Map) {
             active = asMap(metaPack);
             activeId = asText(meta['activeEvidenceId']);
           }
         }
+      }
+      exemptionCount += incoming
+          .where((event) => event['kind'] == 'exemption')
+          .length;
+      for (final event in incoming) {
+        if (event['kind'] != 'change') continue;
+        final path = asText(asMap(event['data'])['path']);
+        if (path != null && !changedIndex.contains(path)) {
+          changedIndex.add(path);
+        }
+      }
+      if (changedIndex.length > 200) {
+        changedIndex = changedIndex.sublist(changedIndex.length - 200);
       }
       final all = _trimEvents([...existing, ...incoming]);
       for (final event in incoming) {
@@ -656,6 +815,8 @@ class DeliveryLedger {
           'taskKey': _scope.key,
         },
         'worktree': binding.toJson(),
+        'exemptionCount': exemptionCount,
+        'changedFiles': changedIndex,
         'createdAt': created.toUtc().toIso8601String(),
         'updatedAt': _now(),
         if (active != null) ...{
@@ -683,6 +844,8 @@ class DeliveryLedger {
       _activeEvidence = active;
       _activeEvidenceId = activeId;
       _createdAt = created;
+      _exemptionCount = exemptionCount;
+      _changedFileIndex = changedIndex;
       if (persistEvidence) _evidenceInvalid = false;
       invalidated = false;
       invalidatedReason = null;
@@ -697,21 +860,22 @@ class DeliveryLedger {
     Map<String, Object?> meta,
     List<Map<String, Object?>> events,
   ) {
-    var list = events;
-    var out = '';
-    while (true) {
-      final lines = [
-        jsonEncode(meta),
-        for (final event in list) jsonEncode(event),
-      ];
-      out = '${lines.join('\n')}\n';
-      if (utf8.encode(out).length <= maxFileBytes || list.length <= 1) break;
-      list = list.sublist(1);
-    }
+    final metaLine = jsonEncode(meta);
+    final metaBytes = utf8.encode('$metaLine\n').length;
+    final budget = maxFileBytes - metaBytes - 1;
+    var list = _trimToLimits(
+      events,
+      maxCount: maxEvents,
+      maxBytesLimit: budget < 0 ? 0 : budget,
+    );
+    var out = '${[
+      metaLine,
+      for (final event in list) jsonEncode(event),
+    ].join('\n')}\n';
     if (utf8.encode(out).length > maxFileBytes) {
       // The pack itself is bounded so this is only a defensive last resort:
       // keep a valid metadata line alone rather than writing broken JSON.
-      out = '${jsonEncode(meta)}\n';
+      out = '$metaLine\n';
       list = const [];
     }
     _events = list;
@@ -775,18 +939,17 @@ class DeliveryLedger {
     lockFile().parent.createSync(recursive: true);
     final raf = lockFile().openSync(mode: FileMode.append);
     try {
-      try {
-        raf.lockSync(FileLock.exclusive);
-      } on Object {
-        // Best effort on filesystems without locks; single-isolate writes
-        // are still serialized synchronously below.
-      }
+      // Blocking exclusive lock: a non-blocking FileLock.exclusive throws,
+      // and swallowing that let concurrent processes overwrite each other's
+      // appended events. Failing to lock must fail the append, not proceed
+      // unlocked.
+      raf.lockSync(FileLock.blockingExclusive);
       return body();
     } finally {
       try {
         raf.unlockSync();
       } on Object {
-        // Ignore unlock failures.
+        // Ignore unlock failures; closing the handle releases the lock.
       }
       raf.closeSync();
     }
@@ -860,7 +1023,15 @@ class DeliveryLedger {
           '`evidence` pack in this Edit/Write call.',
         );
       }
-      final used = exemptions.length;
+      if (parsed.kind == 'trivial' &&
+          !_trivialChangeScale(toolName, input, path)) {
+        return DeliveryGateResult.rejected(
+          'Delivery evidence exemption rejected: a trivial exemption only '
+          'covers a small concrete edit (at most 6 changed lines / 600 '
+          'characters); include a structured evidence pack instead.',
+        );
+      }
+      final used = _exemptionCount;
       if (used >= maxExemptions) {
         return DeliveryGateResult.rejected(
           'Delivery evidence exemption limit reached ($maxExemptions per '
@@ -1106,7 +1277,7 @@ class DeliveryLedger {
       'plan',
     ];
     for (final key in requiredKeys) {
-      if (!raw.containsKey(key)) {
+      if (!raw.containsKey(key) || raw[key] == null) {
         gaps.add(
           '$key is required (use an empty list only where genuinely none; '
           'unknowns must still be stated explicitly)',
@@ -1296,17 +1467,20 @@ class DeliveryLedger {
         continue;
       }
       final citedId = asText(map['toolUseId']) ?? asText(map['tool_use_id']);
-      if (citedId != null && citedId != record.shownBy) {
+      if (citedId != null && !record.wasShownBy(citedId)) {
         gaps.add(
           'toolObservations[$i] cites toolUseId $citedId for $rawPath, but '
-          'the Read observation there has toolUseId ${record.shownBy}',
+          'the Read observation there has toolUseId ${record.shownBy}'
+          '${record.shownByAliases.isEmpty ? '' : ' (shared with ${record.shownByAliases.join(', ')})'}',
         );
         continue;
       }
       out.add({
         'source': 'toolObservation',
         'path': _relativePath(abs),
-        'toolUseId': record.shownBy,
+        'toolUseId': citedId ?? record.shownBy,
+        if (citedId != null && citedId != record.shownBy)
+          'originToolUseId': record.shownBy,
         'digest': record.contentDigest,
         if (record.observedAt != null)
           'observedAt': record.observedAt!.toUtc().toIso8601String(),
@@ -1382,9 +1556,20 @@ class DeliveryLedger {
           );
           continue;
         }
+        final citedId =
+            asText(map['toolUseId']) ?? asText(map['tool_use_id']);
+        if (citedId != null && !record.wasShownBy(citedId)) {
+          gaps.add(
+            'codeLocations[$i] cites toolUseId $citedId for $rawPath, but '
+            'the Read observation there has toolUseId ${record.shownBy}',
+          );
+          continue;
+        }
         normalized = {
           ...normalized,
-          'toolUseId': record.shownBy,
+          'toolUseId': citedId ?? record.shownBy,
+          if (citedId != null && citedId != record.shownBy)
+            'originToolUseId': record.shownBy,
           'digest': record.contentDigest,
         };
       }
@@ -1399,7 +1584,15 @@ class DeliveryLedger {
     required String cwd,
     required List<String> gaps,
   }) {
-    if (raw == null) return null;
+    if (raw == null) {
+      if (!gaps.any((g) => g.startsWith('baseline'))) {
+        gaps.add(
+          'baseline must be an object with status '
+          '(failing/passing/unknown/none) and evidence; null is not a baseline',
+        );
+      }
+      return null;
+    }
     if (raw is! Map) {
       gaps.add(
         'baseline must be an object with status '
@@ -1419,25 +1612,32 @@ class DeliveryLedger {
     final summary =
         asText(map['summary']) ?? asText(map['reason']) ?? asText(map['note']);
     if (status == 'failing' || status == 'passing') {
-      final command = asText(map['command']);
+      final command = asText(map['command'])?.trim();
       final resultRef = asText(map['resultRef']) ?? asText(map['result_ref']);
-      if (command == null) {
+      String? refProblem;
+      if (command == null || command.isEmpty) {
         gaps.add(
           'baseline.status $status needs the command that reproduced it',
         );
       }
-      if (resultRef == null) {
+      if (resultRef == null || resultRef.trim().isEmpty) {
         gaps.add(
           'baseline.status $status needs a raw result reference (resultRef) '
           'from a tool result or recorded verification',
         );
-      } else if (!_traceableResultRef(resultRef)) {
-        gaps.add(
-          'baseline.resultRef "$resultRef" is not in this session\'s tool '
-          'records or the ticket\'s recorded verifications; cite the actual '
-          'tool_use_id/result ref, or mark the baseline unknown with a '
-          'reason',
+      } else if (command != null && command.isNotEmpty) {
+        refProblem = _baselineRefProblem(
+          resultRef.trim(),
+          command,
+          status,
         );
+        if (refProblem != null) {
+          gaps.add(
+            'baseline.resultRef "$resultRef" $refProblem; cite a recorded '
+            'Bash result or ledger verification with the same command and '
+            'status, or mark the baseline unknown with a reason',
+          );
+        }
       }
       if (gaps.any((g) => g.startsWith('baseline'))) return null;
       return {
@@ -1457,45 +1657,55 @@ class DeliveryLedger {
     return {'status': status, 'summary': summary};
   }
 
-  bool _traceableResultRef(String ref) {
-    if (ref.length < 3) return false;
+  /// Why [ref] cannot back a baseline of [status] for [command], or null
+  /// when it is a matching recorded Bash result (or ledger verification).
+  String? _baselineRefProblem(String ref, String command, String status) {
+    if (ref.length < 3) {
+      return 'is too short to be a tool result reference';
+    }
+    final calls = recordedToolCalls(session.store.chain);
+    final matchingCalls = [
+      for (final call in calls)
+        if (call.id == ref) call,
+    ];
+    if (matchingCalls.isNotEmpty) {
+      final call = matchingCalls.last;
+      if (call.name != 'Bash') {
+        return 'is a ${call.name} result, not a recorded Bash test run';
+      }
+      if (call.command.trim() != command.trim()) {
+        return 'is a Bash result for "${call.command.trim()}", not "$command"';
+      }
+      if (status == 'failing' &&
+          (call.exitCode == 0 ||
+              (call.exitCode == null && !call.isError && !call.result.containsKey('timedOut')))) {
+        return 'does not record a failing exit code/result';
+      }
+      if (status == 'passing' && call.exitCode != 0) {
+        return 'does not record a passing exit code';
+      }
+      return null;
+    }
     for (final event in _events) {
       if (event['kind'] != 'verification') continue;
-      if (asText(asMap(event['data'])['resultRef']) == ref) return true;
-    }
-    try {
-      return _chainHasToolRef(session.store.chain, ref);
-    } on Object {
-      return false;
-    }
-  }
-
-  /// Whether [needle] names a real tool call or result in the conversation
-  /// (not merely text the model wrote).
-  static bool _chainHasToolRef(Object? value, String needle) {
-    if (value is Map) {
-      if (value['tool_use_id'] == needle ||
-          value['toolUseId'] == needle ||
-          value['tool_use_result'] == needle) {
-        return true;
+      final data = asMap(event['data']);
+      if (asText(data['resultRef']) != ref) continue;
+      final recordedCommand = asText(data['command'])?.trim() ?? '';
+      if (recordedCommand != command.trim()) {
+        return 'is a recorded verification for "$recordedCommand", not '
+            '"$command"';
       }
-      final type = value['type'];
-      if ((type == 'tool_use' || type == 'tool_result') &&
-          value['id'] == needle) {
-        return true;
+      final exitCode = asInt(data['exitCode']);
+      if (status == 'failing' && (exitCode == null || exitCode == 0)) {
+        return 'does not record a failing exit code';
       }
-      for (final entry in value.values) {
-        if (_chainHasToolRef(entry, needle)) return true;
+      if (status == 'passing' && exitCode != 0) {
+        return 'does not record a passing exit code';
       }
-      return false;
+      return null;
     }
-    if (value is List) {
-      for (final item in value) {
-        if (_chainHasToolRef(item, needle)) return true;
-      }
-      return false;
-    }
-    return false;
+    return 'is not in this session\'s recorded Bash results or ledger '
+        'verifications';
   }
 
   static String? _vagueAcReason(String ac) {
@@ -1532,6 +1742,139 @@ class DeliveryLedger {
 
   // --- Exemption parsing -------------------------------------------------------
 
+  bool _trivialChangeScale(
+    String toolName,
+    Map<String, Object?> input,
+    String path,
+  ) {
+    String before;
+    String after;
+    switch (toolName) {
+      case 'Edit':
+        before = asString(input['old_string']) ?? '';
+        after = asString(input['new_string']) ?? '';
+      case 'Write':
+        final file = File(path);
+        before = file.existsSync() ? file.readAsStringSync() : '';
+        after = asString(input['content']) ?? '';
+      default:
+        return false;
+    }
+    int nonemptyLines(String text) => text
+        .split('\n')
+        .where((line) => line.trim().isNotEmpty)
+        .length;
+    final lines = nonemptyLines(before) > nonemptyLines(after)
+        ? nonemptyLines(before)
+        : nonemptyLines(after);
+    final chars = before.length > after.length ? before.length : after.length;
+    if (lines == 0 && chars == 0) return false;
+    return lines <= 6 && chars <= 600;
+  }
+
+  bool _auditableExemptionText(String text, {int minLength = 12}) {
+    final cleaned = text.replaceAll(RegExp(r'[\s.!。;；,，]+'), ' ').trim();
+    if (cleaned.length < minLength) return false;
+    if (!RegExp(r'[A-Za-z\u4e00-\u9fff]').hasMatch(cleaned)) return false;
+    final lower = cleaned.toLowerCase();
+    const generic = {
+      'trivial',
+      'mechanical',
+      'ok',
+      'yes',
+      'small',
+      'simple',
+      'user authorized',
+      'user said so',
+      'user asked',
+      'because it is',
+      'just because',
+      'as is',
+      'whatever',
+      'anything',
+      'misc',
+      '琐碎',
+      '机械',
+      '小修改',
+      '简单',
+      '用户授权',
+      '用户要求',
+      '授权',
+    };
+    if (generic.contains(lower)) return false;
+    if (RegExp(
+      r'^(because|since|just|it\s+is|it\s+was|as\s+is|whatever|anything|misc)\b',
+      caseSensitive: false,
+    ).hasMatch(lower)) {
+      return false;
+    }
+    const stop = {
+      'because',
+      'since',
+      'just',
+      'it',
+      'is',
+      'was',
+      'are',
+      'the',
+      'a',
+      'an',
+      'as',
+      'so',
+      'and',
+      'or',
+      'to',
+      'in',
+      'on',
+      'for',
+      'of',
+      'with',
+      'this',
+      'that',
+      'some',
+      'thing',
+      'stuff',
+      'reason',
+      'why',
+      'change',
+      'edit',
+      'fix',
+      'update',
+      'modify',
+      'small',
+      'simple',
+      'trivial',
+      'mechanical',
+      'ok',
+      'yes',
+      'user',
+      'authorized',
+      'asked',
+      'said',
+      'please',
+      'do',
+      'here',
+      'there',
+      'only',
+      'one',
+    };
+    final tokens = [
+      for (final match
+          in RegExp(r'[A-Za-z]{2,}|[\u4e00-\u9fff]+').allMatches(cleaned))
+        match.group(0)!.toLowerCase(),
+    ].where((token) => !stop.contains(token)).toList();
+    if (tokens.isEmpty) return false;
+    final ascii = tokens
+        .where((token) => RegExp(r'^[a-z]').hasMatch(token))
+        .toList();
+    final cjk = tokens
+        .where((token) => !RegExp(r'^[a-z]').hasMatch(token))
+        .join();
+    if (ascii.length >= 2) return true;
+    if (cjk.length >= 4) return true;
+    return tokens.length >= 2 && tokens.join().length >= 8;
+  }
+
   _ExemptionCheck _parseExemption(Object? raw) {
     if (raw is! Map) {
       return const _ExemptionCheck(error: 'exemption must be an object');
@@ -1549,47 +1892,20 @@ class DeliveryLedger {
         error: 'reason is required; an empty exemption is not auditable',
       );
     }
-    final cleaned = reason.replaceAll(RegExp(r'[\s.!。;；,，]+'), ' ').trim();
-    const generic = {
-      'trivial',
-      'mechanical',
-      'ok',
-      'yes',
-      'small',
-      'simple',
-      'user authorized',
-      'user said so',
-      'user asked',
-      '琐碎',
-      '机械',
-      '小修改',
-      '简单',
-      '用户授权',
-      '用户要求',
-      '授权',
-    };
-    if (cleaned.length < 6 ||
-        generic.contains(cleaned.toLowerCase()) ||
-        !RegExp(r'[A-Za-z\u4e00-\u9fff]').hasMatch(cleaned)) {
+    if (!_auditableExemptionText(reason)) {
       return const _ExemptionCheck(
         error:
-            'reason is too short or generic; state the concrete trivial '
-            'change or the exact mechanical edit authorized',
+            'reason is too short, generic or filler; state the concrete '
+            'trivial change or the exact mechanical edit authorized',
       );
     }
     String? authorization;
     if (kind == 'userAuthorizedMechanical') {
       authorization = asText(map['authorization']);
-      final cleanedAuth = authorization
-          ?.replaceAll(RegExp(r'[\s.!。;；,，]+'), ' ')
-          .trim();
-      if (authorization == null ||
-          cleanedAuth == null ||
-          cleanedAuth.length < 4 ||
-          generic.contains(cleanedAuth.toLowerCase())) {
+      if (authorization == null || !_auditableExemptionText(authorization)) {
         return const _ExemptionCheck(
           error:
-              'userAuthorizedMechanical needs a non-empty authorization '
+              'userAuthorizedMechanical needs a specific authorization '
               'stating what the user explicitly authorized',
         );
       }
@@ -1688,7 +2004,25 @@ String _clip(String text, int max) {
 /// Secrets never enter the ledger: known key shapes and `key=value` forms
 /// are redacted before anything is persisted or kept in memory.
 String _redact(String text) {
-  var out = text.replaceAll(
+  var out = text.replaceAllMapped(
+    RegExp(
+      r'-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----',
+    ),
+    (_) => '[redacted-private-key]',
+  );
+  out = out.replaceAll(
+    RegExp(r'\b(?:AKIA|ASIA)[0-9A-Z]{16}\b'),
+    '[redacted-secret]',
+  );
+  out = out.replaceAll(
+    RegExp(r'\b(?:gh[pousr]_[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{10,})\b'),
+    '[redacted-secret]',
+  );
+  out = out.replaceAll(
+    RegExp(r'\bAIza[0-9A-Za-z_-]{20,}\b'),
+    '[redacted-secret]',
+  );
+  out = out.replaceAll(
     RegExp(r'\bsk-[A-Za-z0-9_-]{8,}\b'),
     '[redacted-secret]',
   );

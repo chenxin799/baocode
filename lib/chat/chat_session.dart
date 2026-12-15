@@ -240,29 +240,32 @@ class ChatSession extends ChangeNotifier implements ChatFeed {
   }
 
   /// Invalidates the derived projections whose inputs [event] changed.
-  /// Streamed text and status changes keep every cached projection; a new
-  /// or removed item rewinds or prepends history, or a file/task change,
-  /// invalidates the ones derived from it.
+  /// Streamed text deltas change only AssistantTextItem/ThinkingItem text,
+  /// which none of the cached projections read; every structural or
+  /// turn-boundary event invalidates the projections it affects.
   void _invalidateDerivedFor(KernelEvent event) {
     switch (event) {
       case FileEdited():
         _invalidateDerived(const {#fileChanges, #turnEdits, #filesSeen});
       case ChangesReverted():
-        _invalidateDerived(const {#fileChanges, #turnEdits});
+        // Reverting changes also removes their paths from filesSeen.
+        _invalidateDerived(const {#fileChanges, #turnEdits, #filesSeen});
       case TasksReported():
         _invalidateDerived(const {#tasks, #terminalTasks});
       case ItemUpserted() ||
           ItemCompleted() ||
           ItemRemoved() ||
           HistoryPrepended() ||
-          Rewound():
-        _invalidateAllDerived();
-      case KernelInfoChanged():
-        _invalidateAllDerived();
-      case TurnStarted() ||
-          ActivityReported() ||
+          Rewound() ||
+          TurnStarted() ||
           TurnEnded() ||
-          TextDelta() ||
+          KernelInfoChanged():
+        _invalidateAllDerived();
+      case TextDelta():
+        // Only AssistantTextItem/ThinkingItem text changes; no cached
+        // projection reads it (#lastImageNumber reads UserMessageItem).
+        break;
+      case ActivityReported() ||
           QueueReordered() ||
           InteractionRequested() ||
           InteractionResolved() ||

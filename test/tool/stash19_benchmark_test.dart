@@ -425,9 +425,15 @@ void main() {
         expect(report, contains('small_locate_fix'));
         expect(report, contains('long_log_long_session'));
         final summary = jsonDecode(summaryFile.readAsStringSync()) as Map;
+        final sourceRef = summary['source_ref'] as Map;
+        if (sourceRef['git_available'] == true) {
+          expect(sourceRef['resolved'], startsWith('13bea65e'));
+        } else {
+          expect(sourceRef['resolved'], isEmpty);
+        }
         expect(
-          (summary['source_ref'] as Map)['resolved'],
-          startsWith('13bea65e'),
+          '${sourceRef['source_hash']}',
+          matches(RegExp(r'^[0-9a-f]{64}$')),
         );
         expect((summary['measurement'] as Map)['total_runs'], 5);
         expect((summary['overall'] as Map)['pass_at_1'], 1);
