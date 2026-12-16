@@ -783,6 +783,23 @@ class BotGroups extends ChangeNotifier {
         (key, _) => key.$2 == group.id && !kept.contains(key.$1),
       );
       for (final gone in group.members.where((m) => !kept.contains(m))) {
+        // It had the group's conversation passed to it, and is gone before
+        // it took it (offline): the one who passed it is told, and it goes
+        // to another who is free ([_instead]). The group as it is now
+        // (without it) is what _instead hands it on in.
+        final room = _rooms[group.id];
+        final holderGone =
+            room != null &&
+            room.holder == gone &&
+            (room.by == _By.passed || room.by == _By.instead);
+        if (holderGone) {
+          _instead(
+            _groups[at],
+            gone,
+            'is no longer in the group',
+            missed: false,
+          );
+        }
         _rooms[group.id]?.forget(gone);
         // Gone altogether: its pictures for a turn here go with it, and
         // what it was not shown of the group it is no longer told.
@@ -1085,7 +1102,9 @@ class BotGroups extends ChangeNotifier {
       (null, final last) when last != linkGroupUser => (last, _By.last),
       _ => (members[random.nextInt(members.length)], _By.picked),
     };
-    _room(group.id).left = group.passes == 0 ? unbounded : group.passes;
+    _room(group.id)
+      ..left = group.passes == 0 ? unbounded : group.passes
+      ..seq = message.seq;
     _give(group, first, by: by);
   }
 
@@ -1644,6 +1663,9 @@ class BotGroups extends ChangeNotifier {
       for (final message in shown)
         if (message.from != member) message.seq,
     ]);
+    // Handovers from this one that did not go to whom it named are told
+    // now, once each ([_Told]).
+    final toldOut = room.take(member);
     _answering[(member, group)] = bots.now;
     room.stuck?.cancel();
     room.stuck = Timer(stuck, () {
@@ -1691,15 +1713,30 @@ class BotGroups extends ChangeNotifier {
         _By.last => '$user spoke, and you were the last to speak here',
         _By.picked => '$user spoke, and no one here has yet: you start',
         _By.passed =>
-          '${_nameOf(room.from ?? '', found)} handed the conversation to you',
+          '${_nameOf(room.from ?? '', found)} handed the conversation to you'
+              '${room.waitingFor.isEmpty ? '' : ' (it could not take it: it ${room.waitingFor})'}',
         _By.instead => '${room.instead}; so it is yours',
         _By.missed => room.instead,
       },
+      handedOut: [for (final told in toldOut) _toldLine(told, bot.name)],
       left: room.left,
       chinese: bots.chinese,
     );
     if (tell case final tell?) return tell(group, member, note);
     session!.send(ComposerMessage(text: botEventMessage(note)));
+  }
+
+  /// What [member] who passed it on is told, in its next turn at the group,
+  /// of a handover that did not go to whom it named ([_Told]): that the one
+  /// it named did not take it, and why; and where it went.
+  String _toldLine(_Told told, String me) {
+    final went = told.where.isNotEmpty
+        ? told.where
+        : told.to == me
+        ? 'it came back to you'
+        : 'it went to ${told.to} instead';
+    return 'You handed the conversation to ${told.meant}, but they did not '
+        'take it (they ${told.why}); $went.';
   }
 
   /// The group [member] is answering now, if it is: the latest told,
@@ -1732,8 +1769,14 @@ class BotGroups extends ChangeNotifier {
   /// of the others who is free, not the one who passed it if another is,
   /// told why. With none free, it stays with the one who has it, tried
   /// again once one of them is done ([_caughtUp]); with no passes left,
-  /// it stops, said why.
-  void _instead(BotGroup group, String member, String why) {
+  /// it stops, said why. One gone from the group is not missed for it
+  /// ([missed] false: its [Delivery.expired] already says it).
+  void _instead(
+    BotGroup group,
+    String member,
+    String why, {
+    bool missed = true,
+  }) {
     final room = _room(group.id);
     if (room.holder != member) return;
     final who = _nameOf(member, group);
@@ -1765,8 +1808,20 @@ class BotGroups extends ChangeNotifier {
         // The turn stopped with it: what it was to be told is missed for
         // it (nothing more comes to it), as is what was queued for anyone
         // here (no passes left: no turn is forced for it).
-        _missed(group.id, member);
+        if (missed) _missed(group.id, member);
         _stopQueued(group);
+        // Its pass did not reach whom it passed it to, and stops: the one
+        // who passed it is told.
+        _tellPassed(
+          group,
+          room,
+          member,
+          why: why,
+          to: null,
+          where: 'with no passes left, it stopped (no one took it)',
+          key: room.awaiting ?? '${room.seq ?? 0}|$member',
+        );
+        room.awaiting = null;
         // Said in the group, for the user to see: no one is told after.
         _add(
           group,
@@ -1785,10 +1840,23 @@ class BotGroups extends ChangeNotifier {
         ..instead =
             '$meant, but $who $why; no one else is free, so $who keeps it';
       // It keeps it: the turn is waited on, not missed (it is told once
-      // free, [_caughtUp]). What it has not been shown waits in its
-      // queue while it is away (at work on another group); nothing is
-      // missed here.
-      if (away) _queuedOrMissed(group, member, away);
+      // free, [_caughtUp]); the one who passed it is told why when it is
+      // told again ([room.waitingFor]), and told of it once it is here
+      // again ([_Told]). What it has not been shown waits in its queue
+      // while it is away (at work on another group) and is not gone from
+      // the group (missed:false, [_botsChanged]: gone is expired, not
+      // queued); nothing is missed here.
+      if (missed && away) _queuedOrMissed(group, member, away);
+      room.waitingFor = why;
+      _tellPassed(
+        group,
+        room,
+        member,
+        why: why,
+        to: null,
+        where: 'no one else is free, so ${_nameOf(member, group)} keeps it',
+        key: room.awaiting ?? '${room.seq ?? 0}|$member',
+      );
       return notifyListeners();
     }
     // The conversation gone to another, before it answered: what it was
@@ -1799,17 +1867,54 @@ class BotGroups extends ChangeNotifier {
     room
       ..holder = null
       ..stuck?.cancel()
-      ..stuck = null;
+      ..stuck = null
+      ..waitingFor = '';
     room
       ..left -= 1
       ..instead = '$meant, but $who $why';
-    _queuedOrMissed(group, member, away);
-    _give(
+    // Gone from the group (missed false, [_botsChanged]): its deliveries
+    // are expired already, not missed nor queued.
+    if (missed) _queuedOrMissed(group, member, away);
+    final to = pick[random.nextInt(pick.length)];
+    // It was passed to whom it could not go to, and goes to another: the
+    // one who passed it is told of it on its next turn here, once for that
+    // member in the handover; and of what becomes of the handover after
+    // ([room.awaiting]).
+    room.awaiting ??= '${room.seq ?? 0}|$member';
+    _tellPassed(
       group,
-      pick[random.nextInt(pick.length)],
-      by: _By.instead,
-      from: room.from,
+      room,
+      member,
+      why: why,
+      to: to,
+      key: '${room.seq ?? 0}|$member',
     );
+    _give(group, to, by: _By.instead, from: room.from);
+  }
+
+  /// [member] named by the one who passed it [room] ([room.by] [_By.passed]
+  /// or [_By.instead], from someone) to take it, which could not ([why]): the
+  /// one who passed it is told, on its next turn in the group, that [member]
+  /// did not take it and it went to [to], or (none, [where] says what became
+  /// of it). Told once for [member] in the handover ([key]).
+  void _tellPassed(
+    BotGroup group,
+    _Room room,
+    String member, {
+    required String why,
+    required String? to,
+    String where = '',
+    required String key,
+  }) {
+    if (room.by != _By.passed && room.by != _By.instead) return;
+    final from = room.from;
+    if (from == null) return;
+    room.tell(from, key, (
+      meant: _nameOf(member, group),
+      why: why,
+      to: to == null ? null : _nameOf(to, group),
+      where: where,
+    ));
   }
 
   /// [member]'s unshown messages of [group]: [Delivery.missed], or
@@ -2107,6 +2212,13 @@ enum _By {
   missed,
 }
 
+/// A handover from one member to another that did not go to whom it named
+/// (that one could not take it, [BotGroups._instead]): [meant], which did
+/// not take it and why; where it went ([to], by name; when [where] is not
+/// empty it says what became of it instead). The one who passed it is told
+/// of it once, on its next turn in the group ([BotGroups._wake]).
+typedef _Told = ({String meant, String why, String? to, String where});
+
 /// Where a group's conversation is: who has it, and what each was told.
 class _Room {
   /// Who has it, how it came to them ([from]: who passed it), and how many
@@ -2116,11 +2228,47 @@ class _Room {
   String? from;
   int left = 0;
 
+  /// The message of the user's the passes of this relay count from ([seq]):
+  /// what the one who was handed it was shown, and its handover, are of
+  /// that message.
+  int? seq;
+
+  /// Whom the one who has it named that could not take it, and why.
+  String waitingFor = '';
+
+  /// The handover ([_Room.awaiting]) still to be given to whom it went to
+  /// (none till it is): its key 'seq|to', so what becomes of it is told of
+  /// the one who passed it once, whatever becomes of it.
+  String? awaiting;
+
   /// The user spoke while the one who has it was at work on it.
   bool again = false;
 
   /// Why it went to whom it did, not to whom it was meant for.
   String instead = '';
+
+  /// Handovers from a member that did not go to whom it named ([_Told]),
+  /// each told once, on its next turn in the group ([BotGroups._wake]),
+  /// then gone: by member, and which handovers ([key]) were told.
+  final Map<String, Map<String, _Told>> toldOut = {};
+
+  /// Tells [from] of a handover ([told]) the member it named ([key]) did not
+  /// take, once for that member: false for one already told of it. What
+  /// becomes of the handover after is told too (the member it went to
+  /// cannot take it either, or no passes are left), each one among them
+  /// once.
+  bool tell(String from, String key, _Told told) {
+    final seen = toldOut[from] ??= {};
+    if (seen.containsKey(key)) return false;
+    seen[key] = told;
+    return true;
+  }
+
+  /// The handovers [member] was to be told of, gone.
+  List<_Told> take(String member) {
+    final seen = toldOut.remove(member);
+    return seen == null ? const [] : seen.values.toList();
+  }
 
   /// Past it, the one who has it took too long: another has it.
   Timer? stuck;

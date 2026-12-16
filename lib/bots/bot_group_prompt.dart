@@ -100,10 +100,11 @@ typedef BotGroupMessage = ({
 /// for a simple model to follow: where it is (a group chat: who is in it,
 /// [me] among them, [user] too), the time [now] and when it last looked
 /// ([looked]), the latest [messages] (each cut past [longest] characters,
-/// the rest in [chat]), how it came to have it ([by]); then what to do,
-/// what `<bot_next>` means and when to use it, and that the conversation is
-/// in its hands. Whether it may pass it on: [left] times more. Its first
-/// line says the group's ([ChatCodec.botGroupOf]).
+/// the rest in [chat]), how it came to have it ([by]); what it is told of
+/// handovers of its own that did not go to whom it named ([handedOut]);
+/// then what to do, what `<bot_next>` means and when to use it, and that the
+/// conversation is in its hands. Whether it may pass it on: [left] times
+/// more. Its first line says the group's ([ChatCodec.botGroupOf]).
 String botGroupTurn({
   required BotGroup group,
   required String chat,
@@ -115,6 +116,7 @@ String botGroupTurn({
   required List<BotGroupMessage> messages,
   int longest = 500,
   required String by,
+  List<String> handedOut = const [],
   required int left,
   bool chinese = false,
 }) {
@@ -174,6 +176,7 @@ String botGroupTurn({
     '',
     'Why you are told now: $by.',
     '',
+    if (handedOut.isNotEmpty) ...[for (final line in handedOut) line, ''],
     'What to do now:',
     '1. Read the new messages. If you have something to say, say it as '
         'yourself: one or two short messages, as in a chat, not a speech. If '
