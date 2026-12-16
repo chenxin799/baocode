@@ -1290,6 +1290,14 @@ class HostEvidenceValidator {
   }
 }
 
+/// Structural check for an attached host-evidence ref whose journal record
+/// was archived or lost. This is a self-description in the task's own note
+/// (task/worktree/baseline/digest shapes): it is NOT cryptographic proof of
+/// the original host fact because the local sidecar is not authenticated
+/// against a process that can already write the config directory. Archived
+/// attached refs are therefore skipped as unverified history (never added to
+/// the accepted host records or used as acceptance proof) and a binding that
+/// does not match the current task/worktree/baseline fails closed.
 bool _archivedAttachedBindingValid(
   HostEvidenceProposal proposal,
   DeliveryTask task,

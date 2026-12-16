@@ -793,9 +793,14 @@ class TaskOrchestrator {
   /// and an existing active task, ignoring tasks that are dependency- or
   /// parent/child-related. Detection is limited to explicit declared file
   /// scopes and worktree roots (plus dependency/parent links): undeclared
-  /// concurrent writes are not attributed here (AC3 is not assumed), and a
+  /// concurrent or external writes are NOT attributed or proven safe here
+  /// (AC3 is not assumed to have solved external writers). AC3 independently
+  /// marks overlapping/out-of-scope writes as unknown/incomplete and the
+  /// completion gate consumes those gate parameters fail closed, so a shared
+  /// worktree concurrency can never be accepted on this module's word. A
   /// task created with `checkConflicts:false` (app conversation handoffs,
-  /// parallel sibling subagents) opts out explicitly.
+  /// parallel sibling subagents) opts out of this explicit-scope check only,
+  /// not of AC3/AC2 acceptance.
   String? checkConflicts({
     required String worktreeRoot,
     required List<String> files,
@@ -1546,6 +1551,16 @@ class TaskOrchestrator {
           details: result.details,
         );
       }
+      // The awaited launch can fail and settle the task terminal. The
+      // receipt is rewritten so an idempotent replay returns the same
+      // terminal outcome as the first call (R10).
+      _recordOperation(
+        key: key,
+        operation: operation,
+        fingerprint: fingerprint,
+        taskId: taskId,
+        result: result.toJson(),
+      );
     } else {
       unawaited(_invokeLauncher(taskId));
     }
@@ -3320,14 +3335,21 @@ class TaskOrchestrator {
     }
     final storedTaskId = record.taskId ?? asText(record.result['taskId']) ?? '';
     final current = storedTaskId.isEmpty ? null : _view(storedTaskId);
-    final status = storedStatus;
+    var status = storedStatus;
+    var message = asText(record.result['message']);
+    if (status == 'started' && current != null && current.isTerminal) {
+      // Older receipts were written before an awaited launch settled the
+      // task; replay must report the real terminal outcome, not `started`.
+      status = current.phase.wire;
+      message = current.task.finalReason ?? message;
+    }
     return OrchestrationResult(
       operation: operation,
       status: status,
       task: current,
       duplicate: true,
       eventId: asText(record.result['eventId']),
-      message: asText(record.result['message']),
+      message: message,
       details: {
         for (final entry in record.result.entries)
           if (!const {

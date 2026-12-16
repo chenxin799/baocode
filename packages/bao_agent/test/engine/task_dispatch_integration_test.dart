@@ -3,6 +3,8 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:bao_agent/bao_agent.dart';
+import 'package:bao_agent/src/engine/acceptance_guard.dart';
+import 'package:bao_agent/src/engine/goal_verifier.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
 
@@ -642,6 +644,10 @@ void main() {
       message: 'more context',
     );
     expect(sent.status, 'sent');
+    await until(
+      () => hostRequests >= 1,
+      reason: 'host-launched background subagent made a model request',
+    );
     expect(hostRequests, greaterThanOrEqualTo(1));
 
     final otherDirPath = p.join(h!.root, 'noworker');
@@ -823,5 +829,123 @@ void main() {
       DeliveryPhase.cancelled,
     );
     h!.engine.session.mainRun.taskId = null;
+  });
+
+  test('engine orchestrator uses the real HostAcceptance verifier port and '
+      'acceptance fails closed without a host-recorded independent run', () async {
+    h = await Harness.start(files: {'a.txt': 'hello'});
+    await h!.engine.startTask(
+      acceptanceCriteria: 'a.txt must contain world',
+      idempotencyKey: 'host-verifier-start',
+      taskId: 'T_VERIFY',
+      cwd: h!.cwd,
+      launch: (_, _) async {},
+    );
+    final task = h!.engine.taskOrchestrator.task('T_VERIFY')!;
+    expect(task.phase, DeliveryPhase.running);
+    expect(
+      h!.engine.taskOrchestrator.verifier,
+      isA<HostAcceptanceTaskVerifier>(),
+    );
+    final rejected = await h!.engine.taskOrchestrator.accept(
+      taskId: 'T_VERIFY',
+      idempotencyKey: 'host-verifier-accept-no-run',
+    );
+    expect(rejected.status, 'failed');
+    expect(
+      h!.engine.taskOrchestrator.task('T_VERIFY')!.lastFailureCode,
+      OrchestrationFailureCode.verificationRejected,
+    );
+    expect(
+      h!.engine.taskOrchestrator.task('T_VERIFY')!.phase,
+      DeliveryPhase.failed,
+    );
+  });
+
+  test('HostAcceptanceTaskVerifier accepts only with a valid independent '
+      'host verifier run (fixture allowed only when trusted)', () async {
+    h = await Harness.start(
+      files: {'a.txt': 'hello'},
+      trustInjectedGoalVerifier: true,
+    );
+    await h!.engine.startTask(
+      acceptanceCriteria: 'a.txt must contain world',
+      idempotencyKey: 'host-verifier-fixture-start',
+      taskId: 'T_VERIFY_OK',
+      cwd: h!.cwd,
+      launch: (_, _) async {},
+    );
+    final task = h!.engine.deliveryTaskStore.task('T_VERIFY_OK')!;
+    final run = HostFactRecorder.recordVerifierRun(
+      session: h!.engine.session,
+      cwd: h!.cwd,
+      runId: 'vrun_host_port_1',
+      task: task,
+      verdict: const VerifierVerdict(VerdictKind.met, reason: 'checked'),
+      report: const VerifierRunReport(
+        agentName: 'verifier',
+        readOnly: true,
+        cleanContext: true,
+        toolNames: [],
+        wrote: false,
+      ),
+      independent: true,
+      fixture: true,
+      evidenceDigest: '',
+    );
+    expect(run, isNotNull);
+    final accepted = await h!.engine.taskOrchestrator.accept(
+      taskId: 'T_VERIFY_OK',
+      idempotencyKey: 'host-verifier-fixture-accept',
+    );
+    expect(accepted.status, 'accepted');
+    expect(accepted.task!.phase, DeliveryPhase.accepted);
+  });
+
+  test('shared worktree concurrency is rejected by explicit-scope conflict '
+      'check or stays fail-closed at acceptance (AC4 does not assume AC3 '
+      'attribution solved external writers)', () async {
+    h = await Harness.start(files: {'a.txt': 'hello'});
+    await h!.engine.startTask(
+      acceptanceCriteria: 'first shared task',
+      idempotencyKey: 'shared-first',
+      taskId: 'T_SH1',
+      cwd: h!.cwd,
+      launch: (_, _) async {},
+    );
+    await expectLater(
+      h!.engine.startTask(
+        acceptanceCriteria: 'second conflicting shared task',
+        idempotencyKey: 'shared-second-conflict',
+        taskId: 'T_SH2',
+        cwd: h!.cwd,
+        launch: (_, _) async {},
+      ),
+      throwsA(
+        isA<OrchestrationError>().having(
+          (error) => error.code,
+          'code',
+          OrchestrationErrorCode.sharedWorktree,
+        ),
+      ),
+    );
+    final second = await h!.engine.startTask(
+      acceptanceCriteria: 'second shared task opts out of explicit scope',
+      idempotencyKey: 'shared-second-optout',
+      taskId: 'T_SH3',
+      cwd: h!.cwd,
+      checkConflicts: false,
+      launch: (_, _) async {},
+    );
+    expect(second.status, 'started');
+    final rejected = await h!.engine.taskOrchestrator.accept(
+      taskId: 'T_SH3',
+      idempotencyKey: 'shared-second-accept',
+    );
+    expect(rejected.status, 'failed');
+    expect(
+      h!.engine.taskOrchestrator.task('T_SH3')!.lastFailureCode,
+      OrchestrationFailureCode.verificationRejected,
+    );
   });
 }

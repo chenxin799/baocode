@@ -2409,6 +2409,84 @@ void main() {
         cancel: CancelToken(),
       );
       expect(handle, isNull);
+      // Explicit host recovery clears degraded (with audit log) and resumes
+      // tracking; it is never silent.
+      await restarted.recoverDegraded(
+        reason: 'host acknowledged degraded epoch after re-baselining',
+        taskId: task.taskId,
+        worktreeRoot: h.cwd,
+      );
+      expect(restarted.degraded, isFalse);
+      final recoveredReport = restarted.reportFor(
+        taskId: task.taskId,
+        worktreeRoot: h.cwd,
+      );
+      expect(recoveredReport.incomplete, isFalse);
+      final recoveredDisk =
+          jsonDecode(File(file).readAsStringSync()) as Map;
+      expect(recoveredDisk['degraded'], isFalse);
+      expect(
+        '${recoveredDisk['recoveryLog']}',
+        contains('host acknowledged degraded epoch'),
+      );
+      final resumed = await restarted.beginOperation(
+        toolName: 'Bash',
+        isReadOnly: false,
+        input: {'command': 'printf recovered > recovered.txt'},
+        cwd: h.cwd,
+        agentId: 'main',
+        agentType: null,
+        parentToolUseId: null,
+        toolUseId: 'toolu_degraded_recovered',
+        cancel: CancelToken(),
+      );
+      expect(resumed, isNotNull);
+      await resumed!.finish();
+    });
+
+    test('watcher duration cap marks the operation incomplete and stops '
+        'watching', () async {
+      final h = await Harness.start(
+        files: {'a.txt': 'a\n'},
+        environment: {'BAOCODE_EXECUTION_WATCH_MAX_DURATION_MS': '80'},
+      );
+      addTearDown(h.dispose);
+      h.model.script.add(Reply.text('ready'));
+      await h.turn('boot');
+      h.engine.declareTask(_ac, source: 'host');
+      await _runBash(
+        h,
+        'sleep 0.25; printf watched > watched.txt',
+        id: 'toolu_watch_cap',
+      );
+      final op = h.engine.session.changeTracker.operations
+          .where((o) => o.toolUseId == 'toolu_watch_cap')
+          .single;
+      expect(op.complete, isFalse);
+      expect(op.issues, contains('watch_duration_exceeded'));
+    });
+
+    test('async snapshot streams files larger than 8MB instead of truncating',
+        () async {
+      final root = Directory.systemTemp.createTempSync('ac3_large_');
+      addTearDown(() => root.deleteSync(recursive: true));
+      final big = File(p.join(root.path, 'big.bin'));
+      final chunk = List<int>.filled(1024 * 1024, 7);
+      final sink = big.openWrite(mode: FileMode.write);
+      for (var i = 0; i < 9; i++) {
+        sink.add(chunk);
+      }
+      await sink.close();
+      final first = await snapshotWorktreeFilesAsync(root.path);
+      expect(first.complete, isTrue, reason: '${first.issues}');
+      expect(first.files['big.bin'], isNot(startsWith('stat:')));
+      final beforeDigest = first.files['big.bin'];
+      final raf = await big.open(mode: FileMode.append);
+      await raf.writeFrom(const [8]);
+      await raf.close();
+      final second = await snapshotWorktreeFilesAsync(root.path);
+      expect(second.complete, isTrue, reason: '${second.issues}');
+      expect(second.files['big.bin'], isNot(beforeDigest));
     });
 
     test('P1 dotted and undotted new-directory transient tamper races are '

@@ -20,6 +20,7 @@ class ResourceOwner {
     required this.id,
     required this.kind,
     this.sessionId,
+    this.taskId,
     this.worktree,
     this.label,
     required DateTime now,
@@ -35,6 +36,10 @@ class ResourceOwner {
 
   /// The conversation the owner belongs to, once known.
   String? sessionId;
+
+  /// The AC1/AC4 delivery task currently bound to this owner's session, when
+  /// the session is running orchestrated work.
+  String? taskId;
 
   /// The worktree / project folder the owner belongs to.
   String? worktree;
@@ -371,6 +376,7 @@ class OwnerSnapshot {
     required this.id,
     required this.kind,
     required this.sessionId,
+    required this.taskId,
     required this.worktree,
     required this.label,
     required this.usage,
@@ -380,6 +386,7 @@ class OwnerSnapshot {
   final String id;
   final String kind;
   final String? sessionId;
+  final String? taskId;
   final String? worktree;
   final String? label;
   final ResourceUsage usage;
@@ -389,6 +396,7 @@ class OwnerSnapshot {
     'owner_id': id,
     'kind': kind,
     'session_id': sessionId,
+    if (taskId != null) 'task_id': taskId,
     'worktree': worktree,
     if (label != null) 'label': label,
     ...usage.toJson(),
@@ -433,6 +441,7 @@ class ResourceRegistry {
     String? id,
     required String kind,
     String? sessionId,
+    String? taskId,
     String? worktree,
     String? label,
   }) {
@@ -440,6 +449,7 @@ class ResourceRegistry {
     final existing = _owners[ownerId];
     if (existing != null) {
       if (sessionId != null) existing.sessionId = sessionId;
+      if (taskId != null) existing.taskId = taskId;
       if (worktree != null) existing.worktree = worktree;
       existing.touch();
       return existing;
@@ -449,6 +459,7 @@ class ResourceRegistry {
       id: ownerId,
       kind: kind,
       sessionId: sessionId,
+      taskId: taskId,
       worktree: worktree,
       label: label,
       now: now(),
@@ -462,14 +473,17 @@ class ResourceRegistry {
 
   List<ResourceOwner> get owners => List.unmodifiable(_owners.values);
 
-  /// Owners for [sessionId], [worktree] and/or [kind], in creation order.
+  /// Owners for [sessionId], [taskId], [worktree] and/or [kind], in creation
+  /// order.
   List<ResourceOwner> ownersFor({
     String? sessionId,
+    String? taskId,
     String? worktree,
     String? kind,
   }) => [
     for (final owner in _owners.values)
       if ((sessionId == null || owner.sessionId == sessionId) &&
+          (taskId == null || owner.taskId == taskId) &&
           (worktree == null || owner.worktree == worktree) &&
           (kind == null || owner.kind == kind))
         owner,
@@ -773,6 +787,7 @@ class ResourceRegistry {
       id: owner.id,
       kind: owner.kind,
       sessionId: owner.sessionId,
+      taskId: owner.taskId,
       worktree: owner.worktree,
       label: owner.label,
       usage: _usageOfOwner(owner),
@@ -794,11 +809,13 @@ class ResourceRegistry {
 
   List<OwnerSnapshot> snapshots({
     String? sessionId,
+    String? taskId,
     String? worktree,
     String? kind,
   }) => [
     for (final owner in _owners.values)
       if ((sessionId == null || owner.sessionId == sessionId) &&
+          (taskId == null || owner.taskId == taskId) &&
           (worktree == null || owner.worktree == worktree) &&
           (kind == null || owner.kind == kind))
         _snapshotOf(owner),
@@ -810,6 +827,7 @@ class ResourceRegistry {
   /// A machine-readable summary of the whole registry or one selection.
   Map<String, Object?> summary({
     String? sessionId,
+    String? taskId,
     String? worktree,
     String? kind,
     bool includeResources = false,
@@ -817,6 +835,7 @@ class ResourceRegistry {
     final selected = [
       for (final owner in _owners.values)
         if ((sessionId == null || owner.sessionId == sessionId) &&
+            (taskId == null || owner.taskId == taskId) &&
             (worktree == null || owner.worktree == worktree) &&
             (kind == null || owner.kind == kind))
           owner,

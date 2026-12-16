@@ -352,6 +352,42 @@ void main() {
       expect(s1.unread, isFalse, reason: 'looked at: seen');
     });
 
+    test('a conversation bound to an active orchestrated task is never '
+        'closed idle and carries the task identity on its resource owner',
+        () async {
+      final harness = _Harness(3);
+      addTearDown(harness.dispose);
+      final base = harness.now;
+      await harness.load();
+      final s1 = harness.open('s1', base);
+      harness.open('s2', base.add(const Duration(minutes: 1)));
+      harness.open('s3', base.add(const Duration(minutes: 2)));
+      harness.workspace.noteOrchestratedTaskThread(
+        'T_IDLE',
+        s1,
+        active: true,
+      );
+      expect(s1.session.resourceOwner.taskId, 'T_IDLE');
+      expect(
+        harness.workspace.resources.ownersFor(taskId: 'T_IDLE'),
+        contains(s1.session.resourceOwner),
+      );
+      harness.workspace.pruneIdleSessions(
+        now: base.add(const Duration(hours: 1)),
+      );
+      expect(s1.isOpen, isTrue, reason: 'active task keeps its conversation');
+      harness.workspace.noteOrchestratedTaskThread(
+        'T_IDLE',
+        s1,
+        active: false,
+      );
+      expect(s1.session.resourceOwner.taskId, isNull);
+      harness.workspace.pruneIdleSessions(
+        now: base.add(const Duration(hours: 2)),
+      );
+      expect(s1.isOpen, isFalse, reason: 'task finished: idle close resumes');
+    });
+
     test('read when closed does not turn unread on reopening, and a '
         'turn there is unread again', () async {
       final harness = _Harness(4);

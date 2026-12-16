@@ -31,6 +31,7 @@ import 'host_evidence.dart';
 import 'host_execution_observation.dart';
 import 'risk_test_matrix.dart';
 import 'session.dart';
+import 'task_orchestrator.dart' show OrchestratedTask, TaskVerifier;
 
 class HostAcceptanceOutcome {
   const HostAcceptanceOutcome({
@@ -467,7 +468,7 @@ class HostAcceptanceGate {
     final relevantIssues = session.hostEvidenceIssueRecords.where(
       (issue) => task == null
           ? issue.taskId == null
-          : issue.taskId == task.taskId,
+          : issue.taskId == null || issue.taskId == task.taskId,
     );
     for (final issue in relevantIssues) {
       hostViolations.add(
@@ -697,4 +698,124 @@ class HostAcceptanceGate {
     cwd: cwd,
     now: _at(now),
   );
+}
+
+/// AC2 trusted verification port for AC4 orchestrated tasks.
+///
+/// Production engines wire this into the session orchestrator so a task can
+/// move `verify -> accepted` only when:
+/// - a host-recorded independent `verifierRun` for this task exists and
+///   passes the HostAcceptanceGate verifier-run validation (a model claim or
+///   a task report is never proof), and
+/// - the task binding, baseline, evidence adjudication, execution
+///   observation audit and AC3 transient/unknown/incomplete gate parameters
+///   settle cleanly through the same gate as main/subagent completion.
+///
+/// Without a valid host-recorded run this returns false and the orchestrator
+/// fails the task with `verification_rejected` (fail closed). Test fixtures
+/// are accepted only when [allowFixtures] is explicitly true.
+class HostAcceptanceTaskVerifier implements TaskVerifier {
+  HostAcceptanceTaskVerifier(
+    this.session, {
+    this.allowFixtures = false,
+    DateTime? now,
+  }) : _now = now?.toUtc();
+
+  final AgentSession session;
+  final bool allowFixtures;
+  final DateTime? _now;
+
+  @override
+  Future<bool> verify(OrchestratedTask orchestrated, {String? reason}) async {
+    final task =
+        DeliveryTaskStore.forSession(session).task(orchestrated.taskId) ??
+        orchestrated.task;
+    final cwd = orchestrated.worktreeRoot.trim().isEmpty
+        ? session.cwd
+        : orchestrated.worktreeRoot;
+    final at = (_now ?? DateTime.now()).toUtc();
+    final gate = HostAcceptanceGate(allowFixtures: allowFixtures, now: at);
+    final journal = HostEvidenceJournal.forSession(session).load();
+    if (journal.untrusted) return false;
+    final runs = [
+      for (final record in journal.records)
+        if (record.kind == HostEvidenceKind.verifierRun &&
+            record.taskId == task.taskId)
+          record,
+    ]..sort((a, b) => b.seq.compareTo(a.seq));
+    String? verifiedRunId;
+    for (final run in runs) {
+      final id = gate.verifiedVerifierRunId(
+        session: session,
+        task: task,
+        verifierRunId: run.id,
+        cwd: cwd,
+        independent: true,
+        requireMet: true,
+        now: at,
+      );
+      if (id != null) {
+        verifiedRunId = id;
+        break;
+      }
+    }
+    if (verifiedRunId == null) return false;
+    final report = session.changeTracker.reportFor(
+      taskId: task.taskId,
+      worktreeRoot: cwd,
+    );
+    final gateParams = ExecutionGateParameters(
+      transientWorktreePaths: report.transientPaths,
+      unknownWorktreePaths: report.unknownPaths,
+      executionTrackingIncomplete: report.incomplete,
+      executionTrackingIssues: report.issues,
+    );
+    final baselineSnapshot = WorktreeFileSnapshot(
+      Map<String, String>.of(task.baseline.files),
+      truncated: task.baseline.truncated,
+      issues: task.baseline.issues,
+    );
+    final currentSnapshot = await snapshotWorktreeFilesAsync(cwd);
+    final changedPaths =
+        task.baseline.usable &&
+            baselineSnapshot.complete &&
+            currentSnapshot.complete
+        ? changedWorktreePaths(cwd, baselineSnapshot, currentSnapshot)
+        : const <String>[];
+    final assessment = gate.assess(
+      snapshot: AcceptanceSnapshot.fromCondition(task.acceptanceCriteria),
+      entries: session.store.chain,
+      sinceIndex: task.baseline.startIndex ?? 0,
+      cwd: cwd,
+      currentCondition: task.acceptanceCriteria,
+      expectedTaskId: task.taskId,
+      worktreeChangedPaths: changedPaths,
+      transientWorktreePaths: gateParams.transientWorktreePaths,
+      unknownWorktreePaths: gateParams.unknownWorktreePaths,
+      executionTrackingIncomplete: gateParams.executionTrackingIncomplete,
+      executionTrackingIssues: gateParams.executionTrackingIssues,
+      worktreeSnapshotTruncated:
+          !currentSnapshot.complete || task.baseline.truncated,
+      worktreeSnapshotVerified:
+          currentSnapshot.complete && task.baseline.usable,
+      worktreeSnapshotUnavailable: !task.baseline.usable,
+    );
+    final outcome = gate.evaluate(
+      session: session,
+      cwd: cwd,
+      assessment: assessment,
+      verdict: VerifierVerdict(
+        VerdictKind.met,
+        reason: reason?.trim().isNotEmpty == true
+            ? reason!.trim()
+            : 'host acceptance verified task ${task.taskId}',
+      ),
+      verifierIndependent: true,
+      task: task,
+      verifierRunId: verifiedRunId,
+      requireVerifierRun: true,
+      now: at,
+    );
+    return outcome.decision.settleMet;
+  }
 }

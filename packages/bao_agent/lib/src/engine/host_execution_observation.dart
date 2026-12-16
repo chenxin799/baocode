@@ -385,7 +385,12 @@ class HostExecutionObservation {
       return jsonEncode({...base, 'digest': digestNow});
     }
 
-    const maxRefChars = 760;
+    const maxRefChars = 780;
+    const nestedBindingKeys = [
+      'nestedWorktree',
+      'parentWorktreeVersion',
+      'parentBaselineDigest',
+    ];
     var text = encode();
     if (text.length > maxRefChars) {
       // Compact facts before touching the binding fields: lists become a
@@ -430,24 +435,37 @@ class HostExecutionObservation {
         if (text.length <= maxRefChars) break;
       }
       if (text.length > maxRefChars) {
+        final source = _boundedFacts(this.facts);
         facts = {
-          for (final key in const [
+          for (final key in [
             'status',
             'complete',
             'tool',
             'agentId',
-            'nestedWorktree',
-            'parentWorktreeVersion',
-            'parentBaselineDigest',
+            ...nestedBindingKeys,
           ])
-            if (_boundedFacts(this.facts).containsKey(key))
-              key: _boundedFacts(this.facts)[key],
+            if (source.containsKey(key)) key: source[key],
           'clipped': true,
         };
         text = encode();
       }
       if (text.length > maxRefChars) {
-        facts = const {'clipped': true};
+        final source = _boundedFacts(this.facts);
+        facts = {
+          for (final key in nestedBindingKeys)
+            if (source.containsKey(key)) key: source[key],
+          'clipped': true,
+        };
+        text = encode();
+      }
+      if (text.length > maxRefChars) {
+        // Never drop the nested parent binding facts: they are required for
+        // historical audit. Drop the optional marker instead.
+        final source = _boundedFacts(this.facts);
+        facts = {
+          for (final key in nestedBindingKeys)
+            if (source.containsKey(key)) key: source[key],
+        };
         text = encode();
       }
     }
@@ -491,7 +509,7 @@ class HostExecutionObservation {
           c == wt ||
           p.isWithin(wt, c);
       if (!nested) {
-        if (!(c == wt || p.isWithin(wt, c) || c == taskRoot)) {
+        if (!(c == wt || p.isWithin(wt, c))) {
           problems.add('observation_cwd_outside_worktree');
         }
       } else if (!inTask) {
@@ -517,6 +535,12 @@ class HostExecutionObservation {
           worktreeVersion == 'unknown' ||
           worktreeVersion.startsWith('git:ref:')) {
         problems.add('observation_worktree_version_mismatch');
+      } else if (!Directory(worktreeRoot).existsSync()) {
+        // The child worktree was cleaned up after the observation was
+        // recorded. This is a historical audit record: keep the recorded
+        // (shape-checked) version binding and let the parent task binding,
+        // baseline digest and canonical payload digest carry the audit
+        // instead of comparing against the parent worktree's fallback.
       } else {
         try {
           final current = immutableWorktreeVersion(worktreeRoot);

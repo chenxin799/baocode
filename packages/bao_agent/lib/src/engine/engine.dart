@@ -1985,6 +1985,7 @@ class AgentEngine {
 
   AcceptanceSnapshot? _acceptanceSnapshot;
   int _goalStartIndex = 0;
+  String? _goalRecordUuid;
   List<TestFailureRecord> _goalBaselineFailures = const [];
   WorktreeFileSnapshot? _goalWorktreeBaseline;
   bool _goalSnapshotUnavailable = false;
@@ -2533,6 +2534,7 @@ class AgentEngine {
       if (session.goalBudget case final budget?) 'budget': budget.toJson(),
     });
     final recordUuid = asText(record['uuid']);
+    _goalRecordUuid = recordUuid;
     session.deliveryTaskExpected =
         DeliveryLedger.hasActiveTask(session) &&
         _goalLooksDeliverable(condition);
@@ -2705,10 +2707,108 @@ class AgentEngine {
   /// resumable.
   void _recoverTaskOrchestration() {
     try {
-      session.orchestrator.recover();
+      final orchestrator = session.orchestrator;
+      orchestrator.verifier ??= HostAcceptanceTaskVerifier(
+        session,
+        allowFixtures: trustInjectedGoalVerifier,
+      );
+      orchestrator.recover();
     } on Object {
       // A broken orchestration sidecar never stops the conversation; the
       // affected operations fail closed when called.
+    }
+  }
+
+  /// Upgrades a goal that looked generic at `setGoal` into a state-machine
+  /// delivery task once real code/test/config changes appear during the goal.
+  /// Generic factual goals with no such change keep the #19 quick path; a
+  /// goal that actually edited code can no longer settle as a task-less
+  /// quick `met`. The baseline is always the goal-start snapshot (never the
+  /// current worktree).
+  DeliveryTask? _upgradeGoalDeliveryTaskForChanges(
+    String condition,
+    List<String> worktreeChanged,
+  ) {
+    try {
+      if (_goalLooksDeliverable(condition)) return null;
+      final storeView = deliveryTaskStore.load();
+      if (storeView.untrusted ||
+          storeView.degraded ||
+          storeView.writeBlocked) {
+        return null;
+      }
+      if (deliveryTaskStore.activeTask != null) return null;
+      bool relevantPath(String path) {
+        final kind = changeKindOf(path);
+        return kind == ChangeKind.code ||
+            kind == ChangeKind.test ||
+            kind == ChangeKind.config;
+      }
+
+      final changed = worktreeChanged.any(relevantPath);
+      final editChanges = extractFileChanges(
+        session.store.chain,
+        fromIndex: _goalStartIndex,
+        cwd: session.cwd,
+      );
+      final edited = editChanges.any((change) => relevantPath(change.path));
+      if (!changed && !edited) return null;
+      final worktree = DeliveryWorktree.resolve(session.cwd);
+      final snapshot = _goalWorktreeBaseline;
+      final baseline = snapshot == null
+          ? DeliveryBaseline.unavailable(
+              source: 'goal_state',
+              issues: const ['goal_baseline_unavailable'],
+              worktreeRoot: worktree.root,
+              worktreeVersion: worktree.version,
+              startIndex: _goalStartIndex,
+              goalRecordUuid: _goalRecordUuid,
+              conditionDigest: deliveryDigest(condition),
+            )
+          : DeliveryBaseline.fromSnapshot(
+              worktree: worktree,
+              snapshot: snapshot,
+              source: 'goal_state',
+              startIndex: _goalStartIndex,
+              goalRecordUuid: _goalRecordUuid,
+              conditionDigest: deliveryDigest(condition),
+              baselineFailuresDigest: baselineFailuresDigestFor(
+                _goalBaselineFailures,
+              ),
+            );
+      final words = DeliveryTaskStore.lastUserPrompt(session) ?? condition;
+      final digest = deliveryDigest(
+        '${_goalRecordUuid ?? ''}\u0000${normalizeDeliveryAc(condition)}',
+      );
+      final created = deliveryTaskStore.createTask(
+        acceptanceCriteria: condition,
+        userWords: words,
+        idempotencyKey:
+            'goal-upgrade:${session.sessionId}:${digest.substring(0, 16)}',
+        actor: DeliveryActor.host,
+        sessionId: session.sessionId,
+        baseline: baseline,
+        worktree: worktree,
+        origin: 'goal',
+      );
+      DeliveryLedger.bindTaskId(session, created.task.taskId);
+      session.deliveryTaskExpected = true;
+      if (snapshot != null && _goalRecordUuid != null) {
+        GoalStateStore.save(
+          session: session,
+          condition: condition,
+          goalRecordUuid: _goalRecordUuid!,
+          startIndex: _goalStartIndex,
+          baseline: snapshot,
+          baselineFailures: _goalBaselineFailures,
+          taskId: created.task.taskId,
+        );
+      }
+      return created.task;
+    } on Object {
+      // Leave the goal fail-closed through the existing gate; an upgrade
+      // failure never invents a task that could auto-accept.
+      return null;
     }
   }
 
@@ -3024,6 +3124,7 @@ class AgentEngine {
     session.resetGoalCircuitBreaker();
     _acceptanceSnapshot = null;
     _goalStartIndex = 0;
+    _goalRecordUuid = null;
     _goalBaselineFailures = const [];
     _goalWorktreeBaseline = null;
     _goalSnapshotUnavailable = false;
@@ -3165,7 +3266,19 @@ class AgentEngine {
         currentWorktreeSnapshot,
       );
     }
-    final deliveryTask = _goalDeliveryTaskFor(condition);
+    var deliveryTask = _goalDeliveryTaskFor(condition);
+    deliveryTask ??= _upgradeGoalDeliveryTaskForChanges(
+      condition,
+      worktreeChanged,
+    );
+    final effectiveExecutionReport =
+        executionReport ??
+        (deliveryTask == null
+            ? null
+            : session.changeTracker.reportFor(
+                taskId: deliveryTask.taskId,
+                worktreeRoot: session.cwd,
+              ));
     final acceptanceGate = HostAcceptanceGate(
       allowFixtures: trustInjectedGoalVerifier,
     );
@@ -3179,10 +3292,14 @@ class AgentEngine {
       expectedTaskId: deliveryTask?.taskId,
       deliveryLedger: ledger,
       worktreeChangedPaths: worktreeChanged,
-      transientWorktreePaths: executionReport?.transientPaths ?? const [],
-      unknownWorktreePaths: executionReport?.unknownPaths ?? const [],
-      executionTrackingIncomplete: executionReport?.incomplete ?? false,
-      executionTrackingIssues: executionReport?.issues ?? const [],
+      transientWorktreePaths:
+          effectiveExecutionReport?.transientPaths ?? const [],
+      unknownWorktreePaths:
+          effectiveExecutionReport?.unknownPaths ?? const [],
+      executionTrackingIncomplete:
+          effectiveExecutionReport?.incomplete ?? false,
+      executionTrackingIssues:
+          effectiveExecutionReport?.issues ?? const [],
       worktreeSnapshotTruncated:
           currentWorktreeSnapshot.truncated ||
           (!snapshotUnavailable && baselineTruncated),
@@ -3540,6 +3657,7 @@ class AgentEngine {
     session.goalBudgetExhausted = null;
     session.resetGoalCircuitBreaker();
     _acceptanceSnapshot = AcceptanceSnapshot.fromCondition(active);
+    _goalRecordUuid = activeRecordUuid;
     final restoredState = activeRecordUuid == null
         ? null
         : GoalStateStore.load(

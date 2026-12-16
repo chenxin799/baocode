@@ -2381,7 +2381,13 @@ class _SessionTaskBridge {
       sessionId: 'session-tools',
       budget: budget,
       defaultOwnerId: 'host',
-      autoRecover: false,
+      // App process crash/restart: running tasks from a previous process
+      // settle as explicit failed/crash_recovered instead of staying
+      // `running` forever. Acceptance stays conservatively fail-closed:
+      // the App bridge has no bao_agent AgentSession/HostAcceptance host
+      // facts, so no verifier is wired and complete(accept:true)/accept
+      // refuses with `verifier_required` rather than pretending accepted.
+      autoRecover: true,
     );
     hostTools = HostSessionTools(orchestrator, ownerId: 'host');
   }
@@ -2678,6 +2684,7 @@ class _SessionTaskBridge {
     _threadByTask[taskId] = thread;
     _taskByThread[thread] = taskId;
     _handingOff.add(taskId);
+    workspace.noteOrchestratedTaskThread(taskId, thread, active: true);
     try {
       orchestrator.bindWork(taskId, agentId: SessionTools.idOf(thread));
       _cancelHandlersByTask[taskId] ??= orchestrator.registerCancelHandler(
@@ -2880,6 +2887,9 @@ class _SessionTaskBridge {
     if (thread != null && _taskByThread[thread] == taskId) {
       _taskByThread.remove(thread);
     }
+    if (thread != null) {
+      workspace.noteOrchestratedTaskThread(taskId, thread, active: false);
+    }
   }
 
   /// Reconciles durable task phases with live thread states: a thread
@@ -2899,6 +2909,12 @@ class _SessionTaskBridge {
         if (_handingOff.contains(task.taskId)) continue;
         final thread = _threadForTask(task);
         if (thread == null) continue;
+        if (task.phase != DeliveryPhase.verify &&
+            task.phase != DeliveryPhase.accepted &&
+            task.phase != DeliveryPhase.releaseReady &&
+            task.phase != DeliveryPhase.deploying) {
+          workspace.noteOrchestratedTaskThread(task.taskId, thread, active: true);
+        }
         final currentId = SessionTools.idOf(thread);
         if (!task.agentIds.contains(currentId)) {
           try {

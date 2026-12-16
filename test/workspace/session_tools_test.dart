@@ -12,7 +12,15 @@ import 'package:baocode/kernel/kernel_types.dart' show QuestionAnswer;
 import 'package:baocode/workspace/preference_store.dart';
 import 'package:baocode/workspace/session_tools.dart';
 import 'package:bao_agent/bao_agent.dart'
-    show DeliveryPhase, OrchestrationDeliveryRejected;
+    show
+        DeliveryBaseline,
+        DeliveryPhase,
+        DeliveryTaskStore,
+        OrchestrationDeliveryRejected,
+        OrchestrationError,
+        OrchestrationErrorCode,
+        OrchestrationFailureCode,
+        TaskOrchestrator;
 import 'package:baocode/workspace/workspace.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -1440,6 +1448,105 @@ void main() {
     );
     await settle(second);
     await SessionTools.syncHostTasks();
+  });
+
+  test('App task acceptance stays fail-closed without a host verifier port',
+      () async {
+    final started = await SessionTools.hostStart(
+      cwd: app,
+      text: 'conversation acceptance probe',
+      title: 'AcceptClosed',
+      idempotencyKey: 'app-accept-closed-1',
+    );
+    final taskId = started.taskId!;
+    final owner = started.task!.ownerId;
+    final orchestrator = SessionTools.taskOrchestrator!;
+    expect(orchestrator.verifier, isNull);
+    await expectLater(
+      orchestrator.complete(
+        taskId: taskId,
+        accept: true,
+        requesterId: owner,
+        idempotencyKey: 'app-accept-closed-complete',
+      ),
+      throwsA(
+        isA<OrchestrationError>().having(
+          (error) => error.code,
+          'code',
+          OrchestrationErrorCode.verifierRequired,
+        ),
+      ),
+    );
+    final completed = await orchestrator.complete(
+      taskId: taskId,
+      requesterId: owner,
+      idempotencyKey: 'app-accept-closed-verify',
+    );
+    expect(completed.task!.phase, DeliveryPhase.verify);
+    await expectLater(
+      orchestrator.accept(
+        taskId: taskId,
+        requesterId: owner,
+        idempotencyKey: 'app-accept-closed-accept',
+      ),
+      throwsA(
+        isA<OrchestrationError>().having(
+          (error) => error.code,
+          'code',
+          OrchestrationErrorCode.verifierRequired,
+        ),
+      ),
+    );
+    await SessionTools.hostStop(
+      taskId: taskId,
+      idempotencyKey: 'app-accept-closed-stop',
+      ownerId: owner,
+      cwd: app,
+    );
+    final thread = SessionTools.threadOf(
+      workspace,
+      started.task!.agentId!,
+    );
+    if (thread != null) await settle(thread);
+  });
+
+  test('App bridge recovers a crashed running task as crash_recovered',
+      () async {
+    SessionTools.unregister();
+    final stateFile = p.join(
+      app,
+      'state',
+      'session_tools.delivery-state.jsonl',
+    );
+    final store = DeliveryTaskStore.openFile(
+      stateFile,
+      sessionId: 'session-tools',
+    );
+    final crashed = TaskOrchestrator.openFile(
+      store,
+      sessionId: 'session-tools',
+      defaultOwnerId: 'host',
+      autoRecover: false,
+    );
+    final started = await crashed.start(
+      acceptanceCriteria: 'crashed app task',
+      idempotencyKey: 'app-crash-task-start',
+      taskId: 'T_APP_CRASH',
+      ownerId: 'host',
+      cwd: app,
+      baseline: DeliveryBaseline.capture(cwd: app, source: 'app_session'),
+      checkConflicts: false,
+      awaitLaunch: true,
+      launch: (_, _) async {},
+    );
+    expect(started.task!.phase, DeliveryPhase.running);
+    SessionTools.register(workspace, taskStateFile: stateFile);
+    final recovered = SessionTools.taskOrchestrator!.task('T_APP_CRASH')!;
+    expect(recovered.phase, DeliveryPhase.failed);
+    expect(
+      recovered.lastFailureCode,
+      OrchestrationFailureCode.crashRecovered,
+    );
   });
 }
 

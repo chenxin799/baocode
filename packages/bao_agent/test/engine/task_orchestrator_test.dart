@@ -1014,4 +1014,37 @@ void main() {
     expect(retried.task!.taskId, 'T_RETRY_retry_2');
     expect(retried.task!.phase, DeliveryPhase.running);
   });
+
+  test('awaitLaunch failure rewrites the receipt so an idempotent replay '
+      'reports the same terminal failure (R10)', () async {
+    final o = orchestrator();
+    final d = dir('r10');
+    Future<void> explode(OrchestratedTask task, CancelToken cancel) async {
+      throw StateError('launcher exploded');
+    }
+
+    final first = await o.start(
+      acceptanceCriteria: 'a.txt must contain world',
+      userWords: 'do T_R10',
+      idempotencyKey: 'r10-start',
+      taskId: 'T_R10',
+      cwd: d,
+      awaitLaunch: true,
+      launch: explode,
+    );
+    expect(first.status, 'failed');
+    expect(o.task('T_R10')!.phase, DeliveryPhase.failed);
+    final replay = await o.start(
+      acceptanceCriteria: 'a.txt must contain world',
+      userWords: 'do T_R10',
+      idempotencyKey: 'r10-start',
+      taskId: 'T_R10',
+      cwd: d,
+      awaitLaunch: true,
+      launch: explode,
+    );
+    expect(replay.duplicate, isTrue);
+    expect(replay.status, first.status);
+    expect(replay.task!.phase, DeliveryPhase.failed);
+  });
 }

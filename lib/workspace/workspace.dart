@@ -3929,6 +3929,36 @@ class Workspace extends ChangeNotifier implements ColorThemeStorage {
   /// closed idle: the phone is reading it as it comes.
   final Set<Set<String> Function()> _phoneFollowedIds = {};
 
+  /// Threads currently bound to a live AC4 orchestrated task (running,
+  /// waiting on input/permission, verify). Idle closing must never stop
+  /// their conversation: the task still owns work there.
+  final Set<AgentThread> _orchestratedTaskThreads = Set.identity();
+
+  /// Registers/removes an AC4 task binding for [thread]; also carries the
+  /// identity into the session's resource owner (`taskId`) so resource
+  /// queries can attribute caches/subscriptions/timers to the task.
+  void noteOrchestratedTaskThread(
+    String taskId,
+    AgentThread thread, {
+    required bool active,
+  }) {
+    if (active) {
+      _orchestratedTaskThreads.add(thread);
+      final session = thread._session;
+      if (session != null) {
+        session.resourceOwner.taskId = taskId;
+        session.resourceOwner.touch();
+      }
+    } else {
+      _orchestratedTaskThreads.remove(thread);
+      final session = thread._session;
+      if (session != null && session.resourceOwner.taskId == taskId) {
+        session.resourceOwner.taskId = null;
+        session.resourceOwner.touch();
+      }
+    }
+  }
+
   /// Registers [ids], the session ids a phone is now following, as
   /// never to be closed idle; unregistered as they stop being so.
   void registerPhoneFollowedIds(Set<String> Function() ids) =>
@@ -3955,8 +3985,11 @@ class Workspace extends ChangeNotifier implements ColorThemeStorage {
     if (isAppFolder(thread.project.path)) return true;
     if (isShown(thread)) return true;
     if (_phoneProtected(thread)) return true;
+    if (_orchestratedTaskThreads.contains(thread)) return true;
     final session = thread._session;
-    return session == null || !session.canCloseWhenIdle;
+    if (session == null) return true;
+    if (session.resourceOwner.taskId != null) return true;
+    return !session.canCloseWhenIdle;
   }
 
   /// When [thread] was last active: its last turn's end, or when its

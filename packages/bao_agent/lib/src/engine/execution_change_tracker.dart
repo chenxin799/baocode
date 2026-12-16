@@ -58,6 +58,7 @@ const defaultExecutionSnapshotMaxDuration = Duration(seconds: 30);
 const defaultExecutionWatchMaxDirs = 4096;
 const defaultExecutionWatchMaxEvents = 16384;
 const defaultExecutionWatchMaxPaths = 4096;
+const defaultExecutionWatchMaxDuration = Duration(minutes: 30);
 const defaultExecutionWatchDrain = Duration(milliseconds: 12);
 
 /// Tools that can change files (or run arbitrary commands); other tools are
@@ -1090,6 +1091,19 @@ class _WorktreeWatchHub {
     return Set<String>.of(token.paths);
   }
 
+  /// Stops watching for one token after the per-operation watch duration cap
+  /// is reached. The token stays inspectable and is marked incomplete with
+  /// `watch_duration_exceeded` so missed events fail closed instead of being
+  /// silently accepted as clean.
+  void expireToken(String tokenId) {
+    final token = _tokens.remove(tokenId);
+    if (token == null) return;
+    token
+      ..stopped = true
+      ..issue('watch_duration_exceeded');
+    if (_tokens.isEmpty) unawaited(_cancelAll());
+  }
+
   Future<void> _cancelAll() async {
     final subscriptions = [..._subscriptions.values];
     _subscriptions.clear();
@@ -1363,6 +1377,7 @@ class ExecutionChangeTracker {
     int? watchMaxDirs,
     int? watchMaxEvents,
     int? watchMaxPaths,
+    Duration? watchMaxDuration,
     Duration? watchDrain,
     this.injectSnapshotFault,
     this.onSnapshot,
@@ -1404,6 +1419,16 @@ class ExecutionChangeTracker {
            watchMaxPaths ??
            _envInt(session.environment, 'BAOCODE_EXECUTION_WATCH_MAX_PATHS') ??
            defaultExecutionWatchMaxPaths,
+       watchMaxDuration =
+           watchMaxDuration ??
+           Duration(
+             milliseconds:
+                 _envInt(
+                   session.environment,
+                   'BAOCODE_EXECUTION_WATCH_MAX_DURATION_MS',
+                 ) ??
+                 defaultExecutionWatchMaxDuration.inMilliseconds,
+           ),
        watchDrain =
            watchDrain ??
            Duration(
@@ -1424,6 +1449,7 @@ class ExecutionChangeTracker {
   final int watchMaxDirs;
   final int watchMaxEvents;
   final int watchMaxPaths;
+  final Duration watchMaxDuration;
   final Duration watchDrain;
   final WorktreeSnapshotFault? injectSnapshotFault;
   final void Function(String phase, String root)? onSnapshot;
@@ -1438,6 +1464,7 @@ class ExecutionChangeTracker {
   final Map<String, ExecutionTaskSummary> _summaries = {};
   final Map<String, ExecutionRiskIndex> _riskIndexes = {};
   final List<ExecutionRecovery> _recoveries = [];
+  final List<Map<String, Object?>> _recoveryLog = [];
   final Map<String, String> _rootBaselines = {};
   final Map<String, String> _rootBaselineVersions = {};
   final Set<String> _legacyTruncatedTasks = {};
@@ -1447,6 +1474,7 @@ class ExecutionChangeTracker {
   final Map<String, Set<String>> _driftUnknown = {};
   final Map<String, WorktreeSnapshotCache> _snapshotCaches = {};
   final Map<String, _WorktreeWatchHub> _watchHubs = {};
+  final Map<String, Timer> _watchTimers = {};
   final Map<String, ExecutionOperationHandle> _pendingHandles = {};
   final Set<Future<void>> _settlementFutures = {};
   var _seq = 0;
@@ -1466,6 +1494,7 @@ class ExecutionChangeTracker {
 
   bool _rootMatches(String? root, String opRoot) =>
       root == null ||
+      opRoot.isEmpty ||
       _withinOrSame(root, opRoot) ||
       _withinOrSame(opRoot, root);
 
@@ -1558,6 +1587,16 @@ class ExecutionChangeTracker {
         for (final raw in rawRecoveries) {
           final recovery = ExecutionRecovery.fromJson(raw);
           if (recovery != null) _recoveries.add(recovery);
+        }
+      }
+      final rawRecoveryLog = decoded['recoveryLog'];
+      if (rawRecoveryLog is List) {
+        for (final raw in rawRecoveryLog) {
+          if (raw is Map) {
+            _recoveryLog.add({
+              for (final entry in raw.entries) '${entry.key}': entry.value,
+            });
+          }
         }
       }
       if (decoded['degraded'] == true) {
@@ -1758,6 +1797,7 @@ class ExecutionChangeTracker {
         'rootBaselines': _rootBaselines,
         'rootBaselineVersions': _rootBaselineVersions,
         'recoveries': [for (final r in _recoveries) r.toJson()],
+        'recoveryLog': _recoveryLog.take(64).toList(),
       };
 
       bool foldOne() {
@@ -1878,6 +1918,7 @@ class ExecutionChangeTracker {
         'rootBaselines': <String, String>{},
         'rootBaselineVersions': <String, String>{},
         'recoveries': <Object?>[],
+        'recoveryLog': _recoveryLog.take(64).toList(),
       };
       _writeAtomicText(jsonEncode(tombstone));
     } on Object {
@@ -2275,6 +2316,18 @@ class ExecutionChangeTracker {
       }
     }
     _operations.add(op);
+    if (watchMaxDuration > Duration.zero) {
+      _watchTimers[op.id] = Timer(watchMaxDuration, () {
+        _watchTimers.remove(op.id);
+        final watchHub = _watchHubs[root];
+        if (watchHub == null) return;
+        watchHub.expireToken(op.id);
+        if (!watchHub.hasTokens) {
+          unawaited(watchHub.close());
+          if (_watchHubs[root] == watchHub) _watchHubs.remove(root);
+        }
+      });
+    }
     _persist();
     return ExecutionOperationHandle._(
       this,
@@ -2356,6 +2409,7 @@ class ExecutionChangeTracker {
   }) async {
     final op = handle.operation;
     if (op.settled && !backgroundFinished) return;
+    _watchTimers.remove(op.id)?.cancel();
     final root = op.worktreeRoot;
     Set<String> watchedPaths;
     try {
@@ -2587,13 +2641,14 @@ class ExecutionChangeTracker {
         recoveredAt: _now(),
       ),
     );
+    _recordRecoveryLog('recoverIncomplete', cleaned, taskId: taskId);
     _legacyTruncatedTasks.remove(taskId);
     _persist();
   }
 
   /// Explicitly acknowledge/clear a migrated legacy v1 history-truncation
   /// marker for [taskId] (other tasks stay unaffected; new tasks are never
-  /// added to the legacy set).
+  /// added to the legacy set). The reason is persisted in the recovery log.
   Future<void> recoverLegacyHistoryTruncated({
     required String taskId,
     required String reason,
@@ -2603,7 +2658,82 @@ class ExecutionChangeTracker {
       throw ArgumentError.value(reason, 'reason', 'must not be empty');
     }
     _legacyTruncatedTasks.remove(taskId);
+    _recordRecoveryLog('recoverLegacyHistoryTruncated', cleaned, taskId: taskId);
     _persist();
+  }
+
+  /// Explicit host recovery for a degraded tracker (corrupt/oversized
+  /// sidecar, risk-index overflow tombstone, failed persist). Clears the
+  /// degraded flag/issues after recording the host's reason and the counts
+  /// discarded so the recovery is auditable and never silent. With a
+  /// [taskId] (and optional [worktreeRoot], empty wildcard), also records a
+  /// recovery epoch that hides past incomplete observations of that task from
+  /// the completion gate. Without a taskId, the degraded epoch's summaries
+  /// and risk indexes are discarded while operations/history stay in the
+  /// journal. Fail-closed remains the default until this explicit call.
+  Future<void> recoverDegraded({
+    required String reason,
+    String? taskId,
+    String? worktreeRoot,
+  }) async {
+    final cleaned = reason.trim();
+    if (cleaned.isEmpty) {
+      throw ArgumentError.value(reason, 'reason', 'must not be empty');
+    }
+    final details = <String, Object?>{
+      'was_degraded': degraded,
+      'issues': issues.take(_maxOperationIssues).toList(),
+      'operations': _operations.length,
+      'summaries': _summaries.length,
+      'risk_indexes': _riskIndexes.length,
+    };
+    if (taskId != null) {
+      final root = worktreeRoot == null ? '' : _normRoot(worktreeRoot);
+      _recoveries.add(
+        ExecutionRecovery(
+          taskId: taskId,
+          worktreeRoot: root,
+          reason: cleaned,
+          seq: _seq,
+          recoveredAt: _now(),
+        ),
+      );
+      _legacyTruncatedTasks.remove(taskId);
+    } else {
+      _legacyTruncatedTasks.clear();
+    }
+    // The degraded epoch's summaries/risk indexes are no longer
+    // authoritative and may exceed their cap (the tombstone reason); drop
+    // them while keeping the operations journal and recovery log.
+    _riskIndexes.clear();
+    _summaries.clear();
+    degraded = false;
+    issues.clear();
+    _recordRecoveryLog(
+      'recoverDegraded',
+      cleaned,
+      taskId: taskId,
+      details: details,
+    );
+    _persist();
+  }
+
+  void _recordRecoveryLog(
+    String kind,
+    String reason, {
+    String? taskId,
+    Map<String, Object?>? details,
+  }) {
+    _recoveryLog.add({
+      'kind': kind,
+      'taskId': ?taskId,
+      'reason': reason,
+      'at': _now(),
+      ...?details,
+    });
+    if (_recoveryLog.length > 64) {
+      _recoveryLog.removeRange(0, _recoveryLog.length - 64);
+    }
   }
 
   /// Cancels watchers, awaits in-flight settlements and closes subscriptions
@@ -2632,6 +2762,10 @@ class ExecutionChangeTracker {
       );
     }
     _disposed = true;
+    for (final timer in _watchTimers.values) {
+      timer.cancel();
+    }
+    _watchTimers.clear();
     for (final hub in [..._watchHubs.values]) {
       await hub.close();
     }

@@ -904,9 +904,10 @@ Future<WorktreeFileSnapshot> snapshotWorktreeFilesAsync(
     return false;
   }
 
-  // Cooperative chunking: synchronous syscalls per entry avoid one event-loop
-  // turn per file (large speedup on real repositories) while yielding every
-  // few dozen entries keeps the snapshot cancellable/responsive.
+  // Cooperative non-blocking IO: async list/stat/read per entry keeps the
+  // event loop free on large directories; yielding every few dozen entries
+  // keeps the snapshot cancellable/responsive. Files larger than
+  // [_maxSnapshotFileBytes] are streamed into SHA-256 rather than truncated.
   var sinceYield = 0;
   Future<void> maybeYield() async {
     if (++sinceYield < 48) return;
@@ -923,8 +924,8 @@ Future<WorktreeFileSnapshot> snapshotWorktreeFilesAsync(
     List<FileSystemEntity> entries;
     try {
       injectFault?.call('list', dir.path);
-      entries = dir.listSync(followLinks: false)
-        ..sort((a, b) => a.path.compareTo(b.path));
+      entries = await dir.list(followLinks: false).toList();
+      entries.sort((a, b) => a.path.compareTo(b.path));
     } on FileSystemException {
       addIssue('list_failed:${_relativeSnapshotPath(rootPath, dir.path)}');
       return;
@@ -947,11 +948,11 @@ Future<WorktreeFileSnapshot> snapshotWorktreeFilesAsync(
       if (entity is Link) {
         try {
           injectFault?.call('link', entity.path);
-          final target = entity.targetSync();
+          final target = await entity.target();
           files[rel] = 'link:${target.length}:$target';
         } on FileSystemException {
           addIssue(
-            '${entity.existsSync() ? 'link_read_failed' : 'link_vanished'}:$rel',
+            '${await entity.exists() ? 'link_read_failed' : 'link_vanished'}:$rel',
           );
         } catch (_) {
           addIssue('link_read_failed:$rel');
@@ -961,14 +962,13 @@ Future<WorktreeFileSnapshot> snapshotWorktreeFilesAsync(
       if (entity is! File) continue;
       try {
         injectFault?.call('stat', entity.path);
-        final stat = entity.statSync();
+        final stat = await entity.stat();
         final size = stat.size;
         final mode = stat.mode & 0xFFF;
         String digest;
-        if (size > _maxSnapshotFileBytes || hashedBytes + size > maxTotalBytes) {
-          if (hashedBytes + size > maxTotalBytes) addIssue('size_limit_exceeded');
-          digest =
-              'stat:$size:$mode:${stat.modified.microsecondsSinceEpoch}';
+        if (size < 0 || hashedBytes + size > maxTotalBytes) {
+          addIssue('size_limit_exceeded');
+          digest = 'stat:$size:$mode:${stat.modified.microsecondsSinceEpoch}';
           truncated = true;
         } else {
           final fingerprint = _statFingerprint(stat);
@@ -980,18 +980,26 @@ Future<WorktreeFileSnapshot> snapshotWorktreeFilesAsync(
             continue;
           }
           injectFault?.call('read', entity.path);
-          final bytes = entity.readAsBytesSync();
-          hashedBytes += bytes.length;
-          digest = _snapshotDigest(
-            bytes.length,
-            mode,
-            crypto.sha256.convert(bytes).toString(),
-          );
+          String hash;
+          int length;
+          if (size > _maxSnapshotFileBytes) {
+            // Large files are hashed as a bounded stream (chunked), never
+            // truncated at 8MB and never loaded whole into memory.
+            hash = (await crypto.sha256.bind(entity.openRead()).first)
+                .toString();
+            length = size;
+          } else {
+            final bytes = await entity.readAsBytes();
+            length = bytes.length;
+            hash = crypto.sha256.convert(bytes).toString();
+          }
+          hashedBytes += length;
+          digest = _snapshotDigest(length, mode, hash);
           nextCache[rel] = _SnapshotCacheEntry(fingerprint, digest);
         }
         files[rel] = digest;
       } on FileSystemException {
-        final stillThere = entity.existsSync();
+        final stillThere = await entity.exists();
         addIssue('${stillThere ? 'stat_or_read_failed' : 'file_vanished'}:$rel');
       }
     }

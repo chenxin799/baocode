@@ -2498,5 +2498,116 @@ void main() {
       h.engine.clearHostEvidenceIssues(taskId: first.taskId);
       expect(h.engine.session.hostEvidenceIssues, isEmpty);
     });
+
+    test('nested observation remains valid for history audit after its '
+        'child worktree is removed', () async {
+      final h = await Harness.start(files: {'a.txt': 'hello'});
+      addTearDown(h.dispose);
+      h.model.script.add(Reply.text('ready'));
+      await h.turn('boot');
+      final task = h.engine.declareTask(_ac);
+      final child = p.join(h.cwd, '.claude', 'worktrees', 'child-gone');
+      Directory(child).createSync(recursive: true);
+      const childSha = 'eeee111122223333444455556666777788889999';
+      _gitHead(child, 'child', childSha);
+      final nested = HostExecutionObservation.create(
+        id: 'obs_gone',
+        kind: hostExecutionObservationKind,
+        taskId: task.taskId,
+        worktreeRoot: p.normalize(child),
+        worktreeVersion: 'git:$childSha',
+        baselineDigest: 'child-baseline-digest',
+        sourceId: 'op_gone',
+        facts: {
+          'nestedWorktree': true,
+          'parentWorktreeVersion': task.worktree.version,
+          'parentBaselineDigest': task.baseline.manifestDigest!,
+          'complete': true,
+        },
+      );
+      final ref = nested.toDeliveryRef();
+      Directory(child).deleteSync(recursive: true);
+      final audit = hostAuditExecutionObservations(
+        task: task,
+        refs: [ref],
+        cwd: h.cwd,
+      );
+      expect(audit.violations, isEmpty);
+      expect(audit.observations.single.id, 'obs_gone');
+    });
+
+    test('session-level (taskId null) host evidence diagnostics are consumed '
+        'by task acceptance and clearable', () async {
+      final h = await Harness.start(files: {'a.txt': 'hello'});
+      addTearDown(h.dispose);
+      h.model.script.add(Reply.text('ready'));
+      await h.turn('boot');
+      final task = h.engine.declareTask(_ac);
+      final gate = HostAcceptanceGate();
+      final assessment = gate.assess(
+        snapshot: AcceptanceSnapshot.fromCondition(_ac),
+        entries: h.engine.session.store.chain,
+        cwd: h.cwd,
+      );
+      h.engine.session.noteHostEvidenceIssue('unattributed journal failure');
+      final outcome = gate.evaluate(
+        session: h.engine.session,
+        cwd: h.cwd,
+        assessment: assessment,
+        verdict: const VerifierVerdict(
+          VerdictKind.inconclusive,
+          reason: 'probe',
+        ),
+        task: h.engine.deliveryTaskStore.task(task.taskId),
+      );
+      expect(
+        _codes(outcome.hostViolations),
+        contains('host_evidence_write_failed'),
+      );
+      h.engine.clearHostEvidenceIssues();
+      final after = gate.evaluate(
+        session: h.engine.session,
+        cwd: h.cwd,
+        assessment: assessment,
+        verdict: const VerifierVerdict(
+          VerdictKind.inconclusive,
+          reason: 'probe',
+        ),
+        task: h.engine.deliveryTaskStore.task(task.taskId),
+      );
+      expect(
+        _codes(after.hostViolations),
+        isNot(contains('host_evidence_write_failed')),
+      );
+    });
+
+    test('generic goal upgrades to a delivery task once code changes during '
+        'the goal, keeping the goal-start baseline', () async {
+      final h = await Harness.start(
+        files: {
+          'lib/foo.dart': 'int a() => 1;',
+          'package.json': _packageJson,
+        },
+        goalVerifier: _MetVerifier(),
+      );
+      addTearDown(h.dispose);
+      h.model.script.add(Reply.text('ready'));
+      await h.turn('boot');
+      h.engine.setGoal('all tests pass');
+      expect(h.engine.currentDeliveryTask, isNull);
+      final path = p.join(h.cwd, 'lib/foo.dart');
+      File(path).writeAsStringSync('int a() => 2;');
+      _appendEdit(h, path, 'int a() => 1;', 'int a() => 2;');
+      _appendBash(h, 'npm test', 0, 'All tests passed');
+      await _checkGoal(h.engine);
+      final tasks = h.engine.deliveryTaskStore.tasks;
+      expect(tasks, hasLength(1));
+      final task = tasks.single;
+      expect(task.origin, 'goal');
+      expect(task.phase, DeliveryPhase.accepted);
+      expect(task.baseline.manifestDigest, isNotNull);
+      expect(task.baseline.files.keys, contains('lib/foo.dart'));
+      expect(_goalRecords(h).last['met'], isTrue);
+    });
   });
 }

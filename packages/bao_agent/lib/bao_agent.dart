@@ -95,7 +95,10 @@ export 'src/engine/host_authorization.dart'
         HostAuthorizationProposal,
         HostAuthorizationResult;
 export 'src/engine/host_acceptance.dart'
-    show HostAcceptanceGate, HostAcceptanceOutcome;
+    show
+        HostAcceptanceGate,
+        HostAcceptanceOutcome,
+        HostAcceptanceTaskVerifier;
 export 'src/engine/execution_change_tracker.dart'
     show
         ExecutionChangeReport,
