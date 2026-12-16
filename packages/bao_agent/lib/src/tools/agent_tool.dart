@@ -1093,7 +1093,7 @@ class SubagentJob {
     // Subagent completion goes through the same host acceptance port as the
     // main agent: task/baseline/evidence binding, observation audit and
     // verifier-run policy apply whenever an active delivery task exists.
-    final activeDeliveryTask = HostFactRecorder.activeTaskFor(
+    final activeDeliveryTask = HostFactRecorder.activeTaskForContext(
       session,
       cwd: checkBase,
     );
@@ -1107,6 +1107,7 @@ class SubagentJob {
       ),
       verifierIndependent: false,
       task: activeDeliveryTask,
+      subagentReport: true,
     );
     final reviewedAssessment = outcome.assessment;
     final delivered = reviewedAssessment.delivered;

@@ -499,15 +499,15 @@ class HostExecutionObservation {
         problems.add('observation_baseline_mismatch');
       }
       final parentVersion = facts['parentWorktreeVersion'];
-      if (parentVersion is String &&
-          parentVersion.isNotEmpty &&
-          parentVersion != task.worktree.version) {
+      if (parentVersion is! String || parentVersion.isEmpty) {
+        problems.add('observation_parent_binding_missing');
+      } else if (parentVersion != task.worktree.version) {
         problems.add('observation_worktree_version_mismatch');
       }
       final parentBaseline = facts['parentBaselineDigest'];
-      if (parentBaseline is String &&
-          parentBaseline.isNotEmpty &&
-          parentBaseline != expectedBaseline) {
+      if (parentBaseline is! String || parentBaseline.isEmpty) {
+        problems.add('observation_parent_binding_missing');
+      } else if (parentBaseline != expectedBaseline) {
         problems.add('observation_baseline_mismatch');
       }
     }

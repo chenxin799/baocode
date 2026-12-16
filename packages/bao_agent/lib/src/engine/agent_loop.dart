@@ -1375,7 +1375,10 @@ class AgentLoop {
       // Host fact recording is best-effort for the tool result itself, but
       // the failure is surfaced and fails acceptance closed instead of being
       // swallowed.
-      session.noteHostEvidenceIssue('tool_result ${call.id}: $error');
+      session.noteHostEvidenceIssue(
+        'tool_result ${call.id}: $error',
+        taskId: HostFactRecorder.activeTaskFor(session, cwd: run.cwd)?.taskId,
+      );
     }
     if (emitResult) {
       _emit({
@@ -1698,7 +1701,10 @@ class AgentLoop {
     } on Object catch (error) {
       // A missing permission fact fails closed at authorization; keep the
       // tool flow going but surface the write failure explicitly.
-      session.noteHostEvidenceIssue('permission ${call.id}: $error');
+      session.noteHostEvidenceIssue(
+        'permission ${call.id}: $error',
+        taskId: HostFactRecorder.activeTaskFor(session, cwd: context.cwd)?.taskId,
+      );
     }
   }
 

@@ -280,17 +280,20 @@ class HostEvidenceRecord {
   }
 
   /// The reference stored on the AC1 delivery task.
-  DeliveryEvidenceRef toDeliveryEvidenceRef() => DeliveryEvidenceRef(
-    id: id,
-    kind: kind.wire,
-    ref: id,
-    actor: DeliveryActor.host,
-    recordedAt: recordedAt,
-    taskId: taskId,
-    note: 'source=$sourceId baseline=$baselineDigest '
-        'worktree=${worktree.root}@${worktree.version} '
-        'expires=$expiresAt${fixture ? ' fixture=true' : ''}',
-  );
+  DeliveryEvidenceRef toDeliveryEvidenceRef({bool attached = false}) =>
+      DeliveryEvidenceRef(
+        id: id,
+        kind: kind.wire,
+        ref: id,
+        actor: DeliveryActor.host,
+        recordedAt: recordedAt,
+        taskId: taskId,
+        note: 'source=$sourceId baseline=$baselineDigest '
+            'worktree=${worktree.root}@${worktree.version} '
+            'task=$taskId digest=$digest expires=$expiresAt'
+            '${attached ? ' attached=true' : ''}'
+            '${fixture ? ' fixture=true' : ''}',
+      );
 
   Map<String, Object?> toJson() => {
     'schemaVersion': hostEvidenceSchemaVersion,
@@ -825,6 +828,32 @@ class HostFactRecorder {
     }
   }
 
+  /// Finds the owning active delivery task for a context cwd, including an
+  /// isolated subagent worktree nested inside the parent task worktree.
+  static DeliveryTask? activeTaskForContext(
+    AgentSession session, {
+    required String cwd,
+  }) {
+    try {
+      final file = DeliveryTaskStore.fileForSession(session);
+      if (!File(file).existsSync()) return null;
+      final store = DeliveryTaskStore.forSession(session);
+      final view = store.load();
+      if (view.untrusted || view.writeBlocked) return null;
+      final target = p.normalize(p.absolute(cwd));
+      DeliveryTask? match;
+      for (final task in view.activeTasks) {
+        final root = p.normalize(p.absolute(task.worktree.root));
+        if (root == target || p.isWithin(root, target)) {
+          match = task;
+        }
+      }
+      return match;
+    } on Object {
+      return null;
+    }
+  }
+
   static String inputDigest(Map<String, Object?> input) =>
       _sha256Text(canonicalHostJson(input));
   static const int maxAttachedHostFacts = 120;
@@ -842,12 +871,15 @@ class HostFactRecorder {
       if (current.evidenceRefs.any((ref) => ref.id == record.id)) return;
       store.addEvidenceRefs(
         taskId: task.taskId,
-        refs: [record.toDeliveryEvidenceRef()],
+        refs: [record.toDeliveryEvidenceRef(attached: true)],
         actor: DeliveryActor.system,
         idempotencyKey: 'hostfact:${record.id}',
       );
     } on Object catch (error) {
-      session.noteHostEvidenceIssue('attach ${record.id}: $error');
+      session.noteHostEvidenceIssue(
+        'attach ${record.id}: $error',
+        taskId: task.taskId,
+      );
     }
   }
 
@@ -1058,6 +1090,8 @@ class HostEvidenceProposal {
     this.claimedBaselineDigest,
     this.claimedExpiresAt,
     this.claim,
+    this.attachedToTask = false,
+    this.claimedDigest,
   });
 
   factory HostEvidenceProposal.fromJson(Object? raw) {
@@ -1072,12 +1106,23 @@ class HostEvidenceProposal {
     );
   }
 
-  factory HostEvidenceProposal.fromDeliveryRef(DeliveryEvidenceRef ref) =>
-      HostEvidenceProposal(
-        id: ref.ref.trim().isEmpty ? ref.id : ref.ref.trim(),
-        kind: ref.kind,
-        claim: ref.note,
-      );
+  factory HostEvidenceProposal.fromDeliveryRef(DeliveryEvidenceRef ref) {
+    final note = ref.note ?? '';
+    final attached =
+        (ref.actor == DeliveryActor.host ||
+            ref.actor == DeliveryActor.system) &&
+        RegExp(r'(?:^|\s)attached=true(?:\s|$)').hasMatch(note);
+    final digest = RegExp(
+      r'(?:^|\s)digest=([0-9a-fA-F]{64})(?:\s|$)',
+    ).firstMatch(note)?.group(1);
+    return HostEvidenceProposal(
+      id: ref.ref.trim().isEmpty ? ref.id : ref.ref.trim(),
+      kind: ref.kind,
+      claim: note,
+      attachedToTask: attached,
+      claimedDigest: digest,
+    );
+  }
 
   final String id;
   final String? kind;
@@ -1085,6 +1130,12 @@ class HostEvidenceProposal {
   final String? claimedBaselineDigest;
   final String? claimedExpiresAt;
   final String? claim;
+
+  /// A host fact attached to the task at execution time: it stays valid for
+  /// the task lifetime (TTL only constrains unattached temporary proposals
+  /// and short-lived authorization grants).
+  final bool attachedToTask;
+  final String? claimedDigest;
 }
 
 class HostEvidenceAdjudication {
@@ -1114,6 +1165,8 @@ class HostEvidenceValidator {
     String? cwd,
     bool allowFixturesOverride = false,
     DateTime? at,
+    bool checkExpiry = true,
+    bool checkPredates = true,
   }) {
     final violations = <HostEvidenceViolation>[];
     final checkNow = (at ?? now).toUtc();
@@ -1189,7 +1242,7 @@ class HostEvidenceValidator {
         ),
       );
     } else {
-      if (!checkNow.isBefore(expires)) {
+      if (checkExpiry && !checkNow.isBefore(expires)) {
         violations.add(
           HostEvidenceViolation(
             'evidence_expired',
@@ -1198,7 +1251,8 @@ class HostEvidenceValidator {
         );
       }
       final taskCreated = DateTime.tryParse(task.createdAt)?.toUtc();
-      if (taskCreated != null &&
+      if (checkPredates &&
+          taskCreated != null &&
           recorded.isBefore(
             taskCreated.subtract(const Duration(seconds: 1)),
           )) {
@@ -1234,6 +1288,23 @@ class HostEvidenceValidator {
     }
     return violations;
   }
+}
+
+bool _archivedAttachedBindingValid(
+  HostEvidenceProposal proposal,
+  DeliveryTask task,
+) {
+  final note = proposal.claim ?? '';
+  final digest = proposal.claimedDigest ?? '';
+  if (digest.isEmpty) return false;
+  final baseline = task.baseline.manifestDigest;
+  if (!task.baseline.usable || baseline == null || baseline.isEmpty) {
+    return false;
+  }
+  return note.contains('attached=true') &&
+      note.contains('task=${task.taskId}') &&
+      note.contains('baseline=$baseline') &&
+      note.contains('worktree=${task.worktree.root}@${task.worktree.version}');
 }
 
 class HostEvidenceAdjudicator {
@@ -1282,11 +1353,35 @@ class HostEvidenceAdjudicator {
       if (!seenIds.add(id)) continue;
       final record = view.byId[id];
       if (record == null) {
+        if (proposal.attachedToTask) {
+          if (_archivedAttachedBindingValid(proposal, task)) {
+            continue;
+          }
+          violations.add(
+            HostEvidenceViolation(
+              'evidence_binding_mismatch',
+              'archived attached evidence $id does not carry a valid '
+                  'task/worktree/baseline/digest binding for this task',
+            ),
+          );
+          continue;
+        }
         violations.add(
           HostEvidenceViolation(
             'evidence_missing',
             'evidence reference $id was not generated by the host execution '
                 'layer',
+          ),
+        );
+        continue;
+      }
+      if (proposal.attachedToTask &&
+          proposal.claimedDigest != null &&
+          proposal.claimedDigest != record.digest) {
+        violations.add(
+          HostEvidenceViolation(
+            'evidence_integrity_failed',
+            'attached evidence $id digest does not match its host record',
           ),
         );
         continue;
@@ -1345,6 +1440,8 @@ class HostEvidenceAdjudicator {
         cwd: cwd,
         allowFixturesOverride: allowFixtures,
         at: now,
+        checkExpiry: !proposal.attachedToTask,
+        checkPredates: !proposal.attachedToTask,
       );
       if (recordViolations.isNotEmpty) {
         violations.addAll(recordViolations);

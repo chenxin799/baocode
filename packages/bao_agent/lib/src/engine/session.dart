@@ -214,6 +214,20 @@ class MissingCredentials implements Exception {
 
 /// Everything one session works with: where it is, its settings, the
 /// model, its tools' state, and how it talks to the host.
+/// One host fact/evidence persistence diagnostic. A null [taskId] means a
+/// session-level write failure not attributable to a single task.
+class HostEvidenceIssue {
+  const HostEvidenceIssue({
+    required this.text,
+    required this.taskId,
+    required this.at,
+  });
+
+  final String text;
+  final String? taskId;
+  final String at;
+}
+
 class AgentSession {
   AgentSession({
     required this.options,
@@ -923,18 +937,49 @@ class AgentSession {
     return cost;
   }
 
+  /// Whether the current goal has a delivery task that acceptance must
+  /// settle. Generic non-deliverable quick factual goals are intentionally
+  /// not given a task, so a missing task record only fails closed when one
+  /// was expected.
+  bool deliveryTaskExpected = false;
+
   /// Bounded diagnostics from host fact/evidence persistence failures. A
   /// write failure is never silently swallowed: acceptance fails closed with
-  /// these issues surfaced when anything could not be recorded.
-  final List<String> hostEvidenceIssues = [];
+  /// the issues relevant to the current task. Issues are task-associated and
+  /// clearable so a transient write failure does not poison every later
+  /// task in the session.
+  final List<HostEvidenceIssue> _hostEvidenceIssues = [];
 
-  void noteHostEvidenceIssue(String issue) {
+  List<String> get hostEvidenceIssues => [
+    for (final issue in _hostEvidenceIssues) issue.text,
+  ];
+
+  List<HostEvidenceIssue> get hostEvidenceIssueRecords =>
+      List.unmodifiable(_hostEvidenceIssues);
+
+  void noteHostEvidenceIssue(String issue, {String? taskId}) {
     final text = issue.trim();
     if (text.isEmpty) return;
-    if (hostEvidenceIssues.length >= 20) {
-      hostEvidenceIssues.removeAt(0);
+    if (_hostEvidenceIssues.length >= 20) {
+      _hostEvidenceIssues.removeAt(0);
     }
-    hostEvidenceIssues.add(text.length > 400 ? text.substring(0, 400) : text);
+    _hostEvidenceIssues.add(
+      HostEvidenceIssue(
+        text: text.length > 400 ? text.substring(0, 400) : text,
+        taskId: taskId,
+        at: DateTime.now().toUtc().toIso8601String(),
+      ),
+    );
+  }
+
+  /// Clears recorded host-evidence write issues; with [taskId], only that
+  /// task's issues are removed.
+  void clearHostEvidenceIssues({String? taskId}) {
+    if (taskId == null) {
+      _hostEvidenceIssues.clear();
+      return;
+    }
+    _hostEvidenceIssues.removeWhere((issue) => issue.taskId == taskId);
   }
 
   /// The models' usage as the result reports it.

@@ -453,6 +453,7 @@ class HostAcceptanceGate {
     List<HostEvidenceProposal>? evidenceProposals,
     HostAuthorizationProposal? authorizationProposal,
     List<HostAuthorizationProposal> authorizationProposals = const [],
+    bool subagentReport = false,
     String? expectedEvidenceDigest,
     List<HostEvidenceViolation> extraViolations = const [],
     DateTime? now,
@@ -463,11 +464,16 @@ class HostAcceptanceGate {
     HostEvidenceAdjudication? adjudication;
     HostAuthorizationResult? authorization;
 
-    for (final issue in session.hostEvidenceIssues) {
+    final relevantIssues = session.hostEvidenceIssueRecords.where(
+      (issue) => task == null
+          ? issue.taskId == null
+          : issue.taskId == task.taskId,
+    );
+    for (final issue in relevantIssues) {
       hostViolations.add(
         HostEvidenceViolation(
           'host_evidence_write_failed',
-          'host fact/evidence persistence failed: $issue',
+          'host fact/evidence persistence failed: ${issue.text}',
         ),
       );
     }
@@ -500,7 +506,7 @@ class HostAcceptanceGate {
           ),
         );
       }
-      if (DeliveryLedger.hasActiveTask(session)) {
+      if (session.deliveryTaskExpected) {
         hostViolations.add(
           const HostEvidenceViolation(
             'acceptance_task_missing',
@@ -512,8 +518,9 @@ class HostAcceptanceGate {
     }
 
     if (task != null) {
+      final taskCwd = subagentReport ? task.worktree.root : cwd;
       hostViolations.addAll(
-        validateTaskBinding(session: session, task: task, cwd: cwd),
+        validateTaskBinding(session: session, task: task, cwd: taskCwd),
       );
       final proposals =
           evidenceProposals ?? proposalsFromTask(task);
@@ -524,7 +531,7 @@ class HostAcceptanceGate {
         journal: HostEvidenceJournal.forSession(session),
         task: task,
         proposals: proposals,
-        cwd: cwd,
+        cwd: taskCwd,
         now: at,
       );
       hostViolations.addAll(adjudication.violations);
@@ -532,7 +539,7 @@ class HostAcceptanceGate {
         task: task,
         refs: task.evidenceRefs,
         now: at,
-        cwd: cwd,
+        cwd: taskCwd,
         checkExpiry: false,
       );
       hostViolations.addAll(observationAudit.violations);
@@ -548,7 +555,7 @@ class HostAcceptanceGate {
           session: session,
           task: task,
           proposal: proposal,
-          cwd: cwd,
+          cwd: taskCwd,
           now: at,
         );
         authorization = result;
@@ -556,15 +563,15 @@ class HostAcceptanceGate {
           hostViolations.addAll(result.violations);
         }
       }
-      final needsRun =
-          requireVerifierRun ||
-          (verdict.kind == VerdictKind.met);
+      final needsRun = subagentReport
+          ? requireVerifierRun
+          : (requireVerifierRun || verdict.kind == VerdictKind.met);
       if (needsRun || verifierRunId != null) {
         final runViolations = _validateVerifierRun(
           session: session,
           task: task,
           verifierRunId: verifierRunId,
-          cwd: cwd,
+          cwd: taskCwd,
           independent: verifierIndependent,
           requireMet: verdict.kind == VerdictKind.met,
           at: at,

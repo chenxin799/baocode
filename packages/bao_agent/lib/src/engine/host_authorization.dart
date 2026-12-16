@@ -485,13 +485,31 @@ class HostAuthorizationGate {
         now: at,
       );
     } on Object catch (error) {
-      session.noteHostEvidenceIssue('authorization fact: $error');
+      session.noteHostEvidenceIssue(
+        'authorization fact: $error',
+        taskId: task.taskId,
+      );
       return HostAuthorizationResult(
         allowed: false,
         violations: [
           HostEvidenceViolation(
             'authorization_fact_write_failed',
             'could not record the scoped authorization host fact: $error',
+          ),
+        ],
+      );
+    }
+    if (record.isExpiredAt(at)) {
+      return HostAuthorizationResult(
+        allowed: false,
+        evidenceId: record.id,
+        promptUuid: promptUuid,
+        eventRecord: record,
+        violations: const [
+          HostEvidenceViolation(
+            'authorization_grant_expired',
+            'the short-lived user_words authorization grant has expired; a '
+                'fresh explicit consent fact is required',
           ),
         ],
       );

@@ -306,6 +306,23 @@ class AgentEngine {
     }
     _migrateLegacyDeliveryTask();
     _bindActiveDeliveryTaskToLedger();
+    try {
+      final active = deliveryTaskStore.activeTask;
+      if (active != null) {
+        session.deliveryTaskExpected = true;
+      } else if (session.goal != null &&
+          DeliveryLedger.hasActiveTask(session) &&
+          _goalLooksDeliverable(session.goal!)) {
+        session.deliveryTaskExpected = true;
+      } else if (File(DeliveryLedger.taskFileFor(session)).existsSync()) {
+        session.deliveryTaskExpected = true;
+      } else {
+        session.deliveryTaskExpected = false;
+      }
+    } on Object {
+      // Keep fail-closed default when the store cannot be read.
+      session.deliveryTaskExpected = session.goal != null;
+    }
     _mcpReady = session.mcp.start().catchError((Object _) {});
     session.scheduler.load();
     for (final file in session.memory) {
@@ -2121,6 +2138,10 @@ class AgentEngine {
     );
   }
 
+  /// Clears recorded host evidence write diagnostics (all, or one task).
+  void clearHostEvidenceIssues({String? taskId}) =>
+      session.clearHostEvidenceIssues(taskId: taskId);
+
   /// Host entry point for a non-`/goal` explicit delivery AC (AC4): declares
   /// the task for this session and persists it beside the conversation so
   /// it survives process restart, compaction and resume. The state machine
@@ -2213,6 +2234,8 @@ class AgentEngine {
       );
       DeliveryLedger.bindTaskId(session, task.taskId);
     }
+    session.deliveryTaskExpected = !task.isTerminal ||
+        File(DeliveryLedger.taskFileFor(session)).existsSync();
     return task;
   }
 
@@ -2349,7 +2372,11 @@ class AgentEngine {
       if (session.goalBudget case final budget?) 'budget': budget.toJson(),
     });
     final recordUuid = asText(record['uuid']);
+    session.deliveryTaskExpected =
+        DeliveryLedger.hasActiveTask(session) &&
+        _goalLooksDeliverable(condition);
     final goalTask = _ensureGoalDeliveryTask(condition, recordUuid);
+    if (goalTask != null) session.deliveryTaskExpected = true;
     if (recordUuid != null) {
       GoalStateStore.save(
         session: session,
@@ -2379,8 +2406,10 @@ class AgentEngine {
         if (active.origin != 'goal' &&
             active.migratedFrom != 'legacy_goal_state') {
           // A host declaration takes precedence (matching DeliveryLedger's
-          // active scope); don't create a second contradicting task.
-          return null;
+          // active scope); bind it rather than creating a contradicting task.
+          DeliveryLedger.bindTaskId(session, active.taskId);
+          session.deliveryTaskExpected = true;
+          return active;
         }
         final sameAc =
             normalizeDeliveryAc(active.acceptanceCriteria) ==
@@ -2390,6 +2419,7 @@ class AgentEngine {
             active.baseline.goalRecordUuid == recordUuid;
         if (sameAc && sameRecord) {
           DeliveryLedger.bindTaskId(session, active.taskId);
+          session.deliveryTaskExpected = true;
           return active;
         }
         store.cancelTask(
@@ -2399,6 +2429,7 @@ class AgentEngine {
         );
       }
       if (!DeliveryLedger.hasActiveTask(session)) return null;
+      if (!_goalLooksDeliverable(condition)) return null;
       final worktree = DeliveryWorktree.resolve(session.cwd);
       final snapshot = _goalWorktreeBaseline;
       final baseline = snapshot == null
@@ -2429,6 +2460,7 @@ class AgentEngine {
         origin: 'goal',
       );
       DeliveryLedger.bindTaskId(session, created.task.taskId);
+      session.deliveryTaskExpected = true;
       return created.task;
     } on Object {
       // Goal behavior is governed by the existing #19 gates; a task that
@@ -2465,6 +2497,26 @@ class AgentEngine {
     } on Object {
       // The state machine remains the phase authority; binding is best effort.
     }
+  }
+
+  /// Whether a goal has a concrete delivery signal (explicit AC, file/path,
+  /// concrete value/outcome or a change verb). Generic goals such as plain
+  /// "all tests pass" remain #19 quick factual goals without a delivery task.
+  bool _goalLooksDeliverable(String condition) {
+    final text = condition.trim();
+    if (text.isEmpty) return false;
+    if (AcceptanceSnapshot.fromCondition(text).explicitAc) return true;
+    if (RegExp(
+      r'\b[\w.-]+\.(?:dart|js|jsx|ts|tsx|py|go|rs|java|kt|swift|c|cc|cpp|h|hpp|cs|rb|php|sh|md|json|ya?ml|toml|txt)\b|'
+      r'(?:^|[\s`\x27"\(])[\./]?[\w.-]+/[\w./-]+|'
+      r'\b\d+(?:\.\d+)?\b|'
+      r'\b(?:return|returns|contain|contains|equal|equals|fix|fixes|fixing|implement|refactor|add|change|update|modify|create|delete|remove|rename|build|compile|must|should|bug|feature)\b|'
+      r'修复|修改|实现|添加|删除|返回|包含|等于|必须|应该|测试通过',
+      caseSensitive: false,
+    ).hasMatch(text)) {
+      return true;
+    }
+    return false;
   }
 
   DeliveryTask? _goalDeliveryTaskFor(String condition) {
@@ -2520,7 +2572,7 @@ class AgentEngine {
                 !DeliveryLedger.hasActiveTask(session))) {
           return const _DeliverySyncResult(ok: true);
         }
-        if (met && !sentinel && DeliveryLedger.hasActiveTask(session)) {
+        if (met && !sentinel && session.deliveryTaskExpected) {
           return const _DeliverySyncResult(
             ok: false,
             error: 'acceptance_task_missing: delivery task record is missing '
@@ -2806,6 +2858,7 @@ class AgentEngine {
     _lastVerifierIndependent = false;
     _lastVerifierRunId = null;
     _lastVerifierEvidenceDigest = null;
+    session.deliveryTaskExpected = false;
   }
 
   /// Runs the verifier on a bounded bundle of the work (AC, delivered
@@ -3001,7 +3054,10 @@ class AgentEngine {
         verifierRunId = runRecord?.id;
       } on Object catch (error) {
         verifierRunId = null;
-        session.noteHostEvidenceIssue('verifier_run: $error');
+        session.noteHostEvidenceIssue(
+          'verifier_run: $error',
+          taskId: deliveryTask.taskId,
+        );
       }
     }
     _lastVerifierRunId = verifierRunId;
@@ -3041,62 +3097,6 @@ class AgentEngine {
       extraViolations: legacyViolations,
     );
     final decision = outcome.decision;
-
-    if (verdict.kind == VerdictKind.met &&
-        deliveryTask != null &&
-        !decision.settleMet &&
-        _injectedGoalVerifier == null &&
-        !_lastVerifierIndependent &&
-        _lastVerifierRun == null &&
-        !requiresIndependent &&
-        !envSubagent &&
-        assessment.violations.isEmpty &&
-        outcome.hostViolations.isNotEmpty &&
-        outcome.hostViolations.every(
-          (v) =>
-              v.code == 'verifier_run_missing_report' ||
-              v.code == 'verifier_not_independent',
-        )) {
-      // #19 low-cost quick verifier factual path: it may settle a non-delivery
-      // goal, but it can never promote a delivery task to accepted. Keep the
-      // task explicitly out of accepted and let the host gate own delivery
-      // acceptance.
-      try {
-        deliveryTaskStore.cancelTask(
-          taskId: deliveryTask.taskId,
-          reason: 'quick_verifier_not_independent: delivery acceptance needs '
-              'an independent read-only verifier run report',
-          actor: DeliveryActor.host,
-        );
-        session.resetGoalCircuitBreaker();
-        _replyFingerprintTracker.reset();
-        _endGoal(
-          met: true,
-          reason: reason,
-          residualRisks: decision.residualRisks,
-          details: {
-            ..._assessmentDetails(assessment, verdict: verdict),
-            'hostAcceptance': outcome.toJson(),
-            'quickFactualPath': true,
-          },
-          skipDeliverySync: true,
-        );
-      } on Object catch (error) {
-        _replyFingerprintTracker.reset();
-        _endGoal(
-          met: false,
-          failed: true,
-          needsHuman: true,
-          reason: 'delivery_acceptance_failed: quick verifier cannot accept '
-              'delivery task: $error',
-          details: {
-            ..._assessmentDetails(assessment, verdict: verdict),
-            'hostAcceptance': outcome.toJson(),
-          },
-        );
-      }
-      return const HookResult();
-    }
 
     if (verdict.kind == VerdictKind.met) {
       if (decision.settleMet) {

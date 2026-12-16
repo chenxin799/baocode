@@ -1945,10 +1945,32 @@ void main() {
           .where((r) => r.kind == HostEvidenceKind.verifierRun)
           .toList();
       expect(after.phase, isNot(DeliveryPhase.accepted));
-      expect(after.phase, DeliveryPhase.cancelled);
+      expect(after.phase, DeliveryPhase.failed);
+      final last = _goalRecords(h).last;
+      expect(last['met'], isFalse);
+      expect(last['needsHuman'], isTrue);
+      expect('${last['reason']}', contains('completion_rejected'));
       expect(recs, isNotEmpty);
       expect(recs.last.facts['report'], isNull);
       expect(recs.last.facts['independent'], isFalse);
+    });
+
+    test('generic quick goal without a concrete delivery signal creates no '
+        'delivery task and settles consistently', () async {
+      final h = await Harness.start(
+        files: {'a.txt': 'hello'},
+        errands: (request) => Reply.text('{"verdict":"met","reason":"ok"}'),
+      );
+      addTearDown(h.dispose);
+      h.model.script.add(Reply.text('ready'));
+      await h.turn('boot');
+      h.engine.setGoal('all tests pass');
+      expect(h.engine.currentDeliveryTask, isNull);
+      h.model.script.add(Reply.text('done'));
+      await h.turn('finish');
+      expect(h.engine.deliveryTaskStore.tasks, isEmpty);
+      final last = _goalRecords(h).last;
+      expect(last['met'], isTrue, reason: '${last['reason']}');
     });
 
     test('HostAcceptanceGate.evaluate defaults to fail closed for a task + '
@@ -2172,6 +2194,309 @@ void main() {
       expect(grant.facts['toolName'], 'Edit');
       expect(grant.facts['inputDigest'], isA<String>());
       expect(grant.fixture, isFalse);
+    });
+  });
+
+  group('re-review R1/R2 and medium regressions', () {
+    test('attached task host facts stay valid past 30min TTL and after '
+        'journal rotation loss; unattached proposals still expire', () async {
+      final h = await Harness.start(files: {'a.txt': 'hello'});
+      addTearDown(h.dispose);
+      h.model.script.add(Reply.text('ready'));
+      await h.turn('boot');
+      final task = h.engine.declareTask(_ac);
+      final record = HostFactRecorder.recordToolResult(
+        session: h.engine.session,
+        cwd: h.cwd,
+        toolName: 'Bash',
+        toolUseId: 'toolu_long',
+        input: const {'command': 'true'},
+        isError: false,
+        result: const {'exitCode': 0},
+        resultEntryUuid: 'entry-long',
+        isMain: true,
+      )!;
+      final updated = h.engine.deliveryTaskStore.task(task.taskId)!;
+      final proposals = HostAcceptanceGate.proposalsFromTask(updated);
+      expect(proposals, hasLength(1));
+      expect(proposals.single.attachedToTask, isTrue);
+      final later = DateTime.now().toUtc().add(const Duration(minutes: 31));
+      final gate = HostAcceptanceGate();
+      final adjudicated = gate.adjudicateProposals(
+        session: h.engine.session,
+        task: updated,
+        proposals: proposals,
+        cwd: h.cwd,
+        now: later,
+      );
+      expect(adjudicated.violations, isEmpty);
+      expect(adjudicated.accepted.map((r) => r.id), [record.id]);
+
+      // Unattached model/temporary proposal still obeys expiry.
+      final unattached = gate.adjudicateProposals(
+        session: h.engine.session,
+        task: updated,
+        proposals: [HostEvidenceProposal(id: record.id, kind: 'tool_result')],
+        cwd: h.cwd,
+        now: later,
+      );
+      expect(_codes(unattached.violations), contains('evidence_expired'));
+
+      // Even after the journal file/segments are gone, the host-generated
+      // attached ref keeps its task/worktree/baseline/digest binding and
+      // does not turn into evidence_missing for a long task.
+      final journalFile = HostEvidenceJournal.fileForSession(h.engine.session);
+      for (final suffix in ['', '.1', '.2', '.keys.jsonl']) {
+        final file = File('$journalFile$suffix');
+        if (file.existsSync()) file.deleteSync();
+      }
+      final archived = gate.adjudicateProposals(
+        session: h.engine.session,
+        task: updated,
+        proposals: HostAcceptanceGate.proposalsFromTask(updated),
+        cwd: h.cwd,
+        now: later,
+      );
+      expect(archived.violations, isEmpty);
+      // A forged attached note with wrong binding fails closed.
+      final forged = HostEvidenceProposal(
+        id: 'hev_forged_attached',
+        kind: 'tool_result',
+        claim:
+            'baseline=wrong worktree=${task.worktree.root}@${task.worktree.version} '
+            'task=${task.taskId} digest=${'a' * 64} attached=true',
+        attachedToTask: true,
+        claimedDigest: 'a' * 64,
+      );
+      expect(
+        _codes(
+          gate.adjudicateProposals(
+            session: h.engine.session,
+            task: updated,
+            proposals: [forged],
+            cwd: h.cwd,
+            now: later,
+          ).violations,
+        ),
+        contains('evidence_binding_mismatch'),
+      );
+    });
+
+    test('subagent completion under an active delivery task uses the parent '
+        'task context without requiring a delivery verifier run', () async {
+      final h = await Harness.start(files: {'a.txt': 'hello'});
+      addTearDown(h.dispose);
+      h.model.script.add(Reply.text('ready'));
+      await h.turn('boot');
+      final task = h.engine.declareTask(_ac);
+      final subReplies = <Reply>[
+        Reply.text('looked around'),
+      ];
+      h.model.route = (request) {
+        final first = jsonEncode((request.body['messages'] as List).first);
+        if (!first.contains('SUB-ACTIVE:')) return null;
+        return subReplies.isEmpty ? null : subReplies.removeAt(0);
+      };
+      h.model.script.addAll([
+        Reply.tool('Agent', {
+          'description': 'worker',
+          'prompt': 'SUB-ACTIVE: look',
+          'subagent_type': 'general-purpose',
+          'run_in_background': false,
+        }, id: 'toolu_agent_active'),
+        Reply.text('main done'),
+      ]);
+      await h.turn('dispatch');
+      final result = h.toolResults.firstWhere(
+        (r) => r['tool_use_id'] == 'toolu_agent_active',
+      );
+      expect(
+        result['is_error'],
+        isNot(true),
+        reason: '${result['content']}',
+      );
+      final fields = result['tool_use_result'] as Map;
+      expect(fields['status'], isNot('rejected'));
+      expect(fields['completion_rejected'], isNot(true));
+      expect(h.engine.deliveryTaskStore.task(task.taskId)!.phase,
+          DeliveryPhase.ready);
+
+      // Isolated worktree nested under the parent root binds the same parent
+      // task context.
+      final child = Directory(
+        p.join(h.cwd, '.claude', 'worktrees', 'sub-1'),
+      )..createSync(recursive: true);
+      expect(
+        HostFactRecorder.activeTaskForContext(
+          h.engine.session,
+          cwd: child.path,
+        )?.taskId,
+        task.taskId,
+      );
+      final gate = HostAcceptanceGate();
+      final assessment = gate.assess(
+        snapshot: AcceptanceSnapshot.fromCondition(_ac),
+        entries: h.engine.session.store.chain,
+        cwd: child.path,
+      );
+      final outcome = gate.evaluate(
+        session: h.engine.session,
+        cwd: child.path,
+        assessment: assessment,
+        verdict: const VerifierVerdict(VerdictKind.met, reason: 'subok'),
+        task: h.engine.deliveryTaskStore.task(task.taskId),
+        subagentReport: true,
+      );
+      expect(_codes(outcome.hostViolations), isEmpty);
+      expect(outcome.decision.settleMet, isTrue);
+    });
+
+    test('user_words authorization grant expires on replay', () async {
+      final h = await Harness.start(files: {'a.txt': 'hello'});
+      addTearDown(h.dispose);
+      h.model.script.add(Reply.text('ready'));
+      await h.turn('boot please approve changing a.txt');
+      final task = h.engine.declareTask(_ac);
+      final t0 = DateTime.now().toUtc();
+      const proposal = HostAuthorizationProposal(
+        authorizationText: 'please approve changing a.txt',
+        toolName: 'Edit',
+        toolUseId: 'toolu_ttl',
+        inputDigest: 'ttl-digest',
+      );
+      final first = h.engine.authorizeDeliveryProposal(
+        proposal,
+        taskId: task.taskId,
+        now: t0,
+      );
+      expect(first.allowed, isTrue);
+      final expired = h.engine.authorizeDeliveryProposal(
+        proposal,
+        taskId: task.taskId,
+        now: t0.add(const Duration(minutes: 11)),
+      );
+      expect(expired.allowed, isFalse);
+      expect(
+        _codes(expired.violations),
+        contains('authorization_grant_expired'),
+      );
+    });
+
+    test('nested observation without parent binding fields fails closed; '
+        'compaction keeps nested binding keys', () async {
+      final h = await Harness.start(files: {'a.txt': 'hello'});
+      addTearDown(h.dispose);
+      h.model.script.add(Reply.text('ready'));
+      await h.turn('boot');
+      final task = h.engine.declareTask(_ac);
+      final child = p.join(h.cwd, '.claude', 'worktrees', 'child-np');
+      Directory(child).createSync(recursive: true);
+      const childSha = 'dddd111122223333444455556666777788889999';
+      _gitHead(child, 'child', childSha);
+      final missingParent = HostExecutionObservation.create(
+        id: 'obs_no_parent',
+        kind: hostExecutionObservationKind,
+        taskId: task.taskId,
+        worktreeRoot: p.normalize(child),
+        worktreeVersion: 'git:$childSha',
+        baselineDigest: 'fake-child-baseline',
+        sourceId: 'op_no_parent',
+        facts: const {'nestedWorktree': true, 'complete': true},
+      );
+      expect(
+        _codes(
+          hostAuditExecutionObservations(
+            task: task,
+            refs: [missingParent.toDeliveryRef()],
+            cwd: h.cwd,
+          ).violations,
+        ),
+        contains('execution_observation_parent_binding_missing'),
+      );
+      final bigNested = HostExecutionObservation.create(
+        id: 'obs_nested_big',
+        kind: hostExecutionObservationKind,
+        taskId: task.taskId,
+        worktreeRoot: p.normalize(child),
+        worktreeVersion: 'git:$childSha',
+        baselineDigest: 'child-baseline-digest',
+        sourceId: 'op_nested_big',
+        facts: {
+          'nestedWorktree': true,
+          'parentWorktreeVersion': task.worktree.version,
+          'parentBaselineDigest': task.baseline.manifestDigest!,
+          'complete': true,
+          'changed': [
+            for (var i = 0; i < 20; i++) 'packages/very/long/path/file_$i.dart',
+          ],
+          'notes': [
+            for (var i = 0; i < 20; i++) 'some observation detail $i',
+          ],
+        },
+      );
+      final ref = bigNested.toDeliveryRef();
+      expect(ref.ref.length, lessThanOrEqualTo(800));
+      final payload = jsonDecode(ref.ref) as Map<String, Object?>;
+      final facts = (payload['facts'] as Map).cast<String, Object?>();
+      expect(facts['parentWorktreeVersion'], task.worktree.version);
+      expect(facts['parentBaselineDigest'], task.baseline.manifestDigest);
+      expect(
+        hostAuditExecutionObservations(
+          task: task,
+          refs: [ref],
+          cwd: h.cwd,
+        ).violations,
+        isEmpty,
+      );
+    });
+
+    test('host evidence write issues are task-scoped and clearable', () async {
+      final h = await Harness.start(files: {'a.txt': 'hello'});
+      addTearDown(h.dispose);
+      h.model.script.add(Reply.text('ready'));
+      await h.turn('boot');
+      final first = h.engine.declareTask(_ac);
+      final gate = HostAcceptanceGate();
+      final assessment = gate.assess(
+        snapshot: AcceptanceSnapshot.fromCondition(_ac),
+        entries: h.engine.session.store.chain,
+        cwd: h.cwd,
+      );
+      h.engine.session.noteHostEvidenceIssue(
+        'transient journal failure',
+        taskId: first.taskId,
+      );
+      final firstOutcome = gate.evaluate(
+        session: h.engine.session,
+        cwd: h.cwd,
+        assessment: assessment,
+        verdict: const VerifierVerdict(
+          VerdictKind.inconclusive,
+          reason: 'probe',
+        ),
+        task: h.engine.deliveryTaskStore.task(first.taskId),
+      );
+      expect(
+        _codes(firstOutcome.hostViolations),
+        contains('host_evidence_write_failed'),
+      );
+      final second = h.engine.declareTask('b.txt must contain 3');
+      final secondOutcome = gate.evaluate(
+        session: h.engine.session,
+        cwd: h.cwd,
+        assessment: assessment,
+        verdict: const VerifierVerdict(
+          VerdictKind.inconclusive,
+          reason: 'probe',
+        ),
+        task: h.engine.deliveryTaskStore.task(second.taskId),
+      );
+      expect(
+        _codes(secondOutcome.hostViolations),
+        isNot(contains('host_evidence_write_failed')),
+      );
+      h.engine.clearHostEvidenceIssues(taskId: first.taskId);
+      expect(h.engine.session.hostEvidenceIssues, isEmpty);
     });
   });
 }
