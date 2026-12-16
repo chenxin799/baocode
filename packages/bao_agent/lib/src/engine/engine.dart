@@ -2078,6 +2078,20 @@ class AgentEngine {
     }
     final store = deliveryTaskStore;
     final active = store.activeTask;
+    final requestedKey = idempotencyKey?.trim();
+    if (requestedKey != null && requestedKey.isNotEmpty) {
+      final existing = store.taskByIdempotencyKey(requestedKey);
+      if (existing != null) {
+        if (existing.isTerminal && active == null) {
+          if (File(DeliveryLedger.taskFileFor(session)).existsSync()) {
+            DeliveryLedger.clearDeclaredTask(session);
+          }
+        }
+        // Idempotent replay: never cancel a different active task or
+        // rewrite a declaration that belongs to it.
+        return existing;
+      }
+    }
     var writeDeclaration = true;
     DeliveryTask task;
     if (active != null &&
@@ -2157,10 +2171,25 @@ class AgentEngine {
       actor: actor,
       idempotencyKey: idempotencyKey,
     );
-    if (result.task.isTerminal &&
-        (before.origin == 'declared' ||
-            before.migratedFrom == 'legacy_declaration')) {
-      DeliveryLedger.clearDeclaredTask(session);
+    if (result.task.isTerminal) {
+      if (before.origin == 'declared' ||
+          before.migratedFrom == 'legacy_declaration' ||
+          store.legacyDeclarationMatches(
+            session,
+            before.acceptanceCriteria,
+          )) {
+        DeliveryLedger.clearDeclaredTask(session);
+      }
+      if (before.origin == 'goal' ||
+          before.migratedFrom == 'legacy_goal_state') {
+        if (session.goal != null) {
+          _endGoal(
+            met: true,
+            sentinel: true,
+            reason: 'delivery task cancelled: $reason',
+          );
+        }
+      }
     }
     return result.task;
   }

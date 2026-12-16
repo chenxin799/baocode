@@ -1229,6 +1229,50 @@ void main() {
       }
     });
 
+    test('missing main with a valid backup recovers the backup as degraded, '
+        'not as an empty store', () {
+      final store = newStore('missing-main.jsonl');
+      _create(store);
+      store.transition(
+        taskId: 'task-1',
+        to: DeliveryPhase.running,
+        actor: DeliveryActor.host,
+        idempotencyKey: 'run-before-missing',
+      );
+      expect(File(store.backupFile).existsSync(), isTrue);
+      File(store.file).deleteSync();
+      final recovered = DeliveryTaskStore.openFile(
+        store.file,
+        sessionId: 'session-1',
+      );
+      final view = recovered.load();
+      expect(view.degraded, isTrue);
+      expect(view.writeBlocked, isFalse);
+      expect(view.tasks, contains('task-1'));
+      expect(view.tasks['task-1']!.phase, DeliveryPhase.running);
+      expect(view.issues.join('\n'), contains('recovered from backup'));
+      recovered.createTask(
+        acceptanceCriteria: 'after missing main must pass',
+        userWords: 'after missing main',
+        idempotencyKey: 'after-missing',
+        taskId: 'after-missing',
+        actor: DeliveryActor.host,
+        baseline: _baseline(),
+      );
+      final reloaded = DeliveryTaskStore.openFile(
+        store.file,
+        sessionId: 'session-1',
+      ).load();
+      expect(reloaded.degraded, isTrue);
+      expect(reloaded.tasks, contains('task-1'));
+      expect(reloaded.tasks, contains('after-missing'));
+      // A genuinely fresh session (no main, no backup) stays clean.
+      final fresh = newStore('fresh-no-files.jsonl').load();
+      expect(fresh.degraded, isFalse);
+      expect(fresh.writeBlocked, isFalse);
+      expect(fresh.tasks, isEmpty);
+    });
+
     test('newer/unknown schema version is untrusted: no tasks and writes are '
         'refused without overwriting the file', () {
       final store = newStore();
@@ -2178,6 +2222,70 @@ void main() {
       expect(again.baseline.files, baselineBefore);
       expect(goalStateFile.readAsStringSync(), goalStateBefore);
       expect(goalRecords(), recordsBefore);
+      final report = h.engine.deliveryTaskStore.inspectLegacy(h.engine.session);
+      expect(report.consistent, isTrue, reason: report.issues.join('; '));
+    });
+
+    test('replaying a terminal declareTask idempotency key does not cancel '
+        'another active task', () async {
+      final h = await Harness.start(files: {'a.txt': 'hello'});
+      addTearDown(h.dispose);
+      h.model.script.add(Reply.text('ready'));
+      await h.turn('boot');
+      final old = h.engine.declareTask(
+        _ac,
+        source: 'host',
+        idempotencyKey: 'shared-key',
+      );
+      h.engine.clearDeclaredTask();
+      const otherAc = 'b.txt must contain 3 and tests pass';
+      final active = h.engine.declareTask(
+        otherAc,
+        source: 'host',
+        idempotencyKey: 'active-key',
+      );
+      expect(active.phase, DeliveryPhase.ready);
+      final replay = h.engine.declareTask(
+        _ac,
+        source: 'host',
+        idempotencyKey: 'shared-key',
+      );
+      expect(replay.taskId, old.taskId);
+      expect(replay.phase, DeliveryPhase.cancelled);
+      final current = h.engine.currentDeliveryTask!;
+      expect(current.taskId, active.taskId);
+      expect(current.phase, DeliveryPhase.ready);
+      expect(current.acceptanceCriteria, otherAc);
+      expect(DeliveryLedger.hasActiveTask(h.engine.session), isTrue);
+      final report = h.engine.deliveryTaskStore.inspectLegacy(h.engine.session);
+      expect(report.consistent, isTrue, reason: report.issues.join('; '));
+    });
+
+    test('unified cancel clears a matching legacy declaration written for a '
+        'goal task', () async {
+      final h = await Harness.start(files: {'a.txt': 'hello'});
+      addTearDown(h.dispose);
+      h.model.script.add(Reply.text('ready'));
+      await h.turn('boot');
+      h.engine.setGoal(_ac);
+      final task = h.engine.currentDeliveryTask!;
+      final declared = h.engine.declareTask(_ac, source: 'host');
+      expect(declared.taskId, task.taskId);
+      expect(declared.origin, 'goal');
+      final declarationPath = DeliveryLedger.taskFileFor(h.engine.session);
+      expect(File(declarationPath).existsSync(), isTrue);
+      final cancelled = h.engine.cancelDeliveryTask(
+        taskId: task.taskId,
+        reason: 'host takeover',
+      );
+      expect(cancelled.phase, DeliveryPhase.cancelled);
+      expect(File(declarationPath).existsSync(), isFalse);
+      expect(
+        h.engine.deliveryTaskStore
+            .legacyDeclarationMatches(h.engine.session, _ac),
+        isFalse,
+      );
+      expect(DeliveryLedger.hasActiveTask(h.engine.session), isFalse);
       final report = h.engine.deliveryTaskStore.inspectLegacy(h.engine.session);
       expect(report.consistent, isTrue, reason: report.issues.join('; '));
     });

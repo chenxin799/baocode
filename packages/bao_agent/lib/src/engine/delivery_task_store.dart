@@ -249,6 +249,28 @@ class DeliveryTaskStore {
 
   DeliveryTask? task(String taskId) => load().tasks[taskId];
 
+  DeliveryTask? taskByIdempotencyKey(String idempotencyKey) {
+    final key = idempotencyKey.trim();
+    if (key.isEmpty) return null;
+    final state = _loadState();
+    for (final task in state.tasks.values) {
+      if (task.idempotencyKey == key) return task;
+    }
+    return null;
+  }
+
+  /// Whether the legacy host declaration of [session] currently matches
+  /// [acceptanceCriteria].
+  bool legacyDeclarationMatches(
+    AgentSession session,
+    String acceptanceCriteria,
+  ) {
+    final declaration = _readLegacyDeclaration(session);
+    if (declaration == null) return false;
+    final ac = asText(declaration['acceptanceCriteria']);
+    return ac != null && _legacyAcMatches(acceptanceCriteria, ac);
+  }
+
   DeliveryTask? get activeTask => load().activeTask;
 
   List<DeliveryTask> get activeTasks => load().activeTasks;
@@ -1581,7 +1603,6 @@ class DeliveryTaskStore {
       exists = true;
       mainBytes = null;
     }
-    if (!exists) return _LoadedState();
     if (mainBytes != null && mainBytes.length > maxDeliveryStateFileBytes * 8) {
       return _LoadedState()
         ..degraded = true
@@ -1618,10 +1639,12 @@ class DeliveryTaskStore {
 
     _ParsedFile? parsedBackup;
     var backupRead = false;
+    var backupExists = false;
     List<int>? backupBytes;
     try {
       final backup = File('$file.bak');
-      if (backup.existsSync() &&
+      backupExists = backup.existsSync();
+      if (backupExists &&
           backup.lengthSync() <= maxDeliveryStateFileBytes * 8) {
         backupBytes = backup.readAsBytesSync();
         backupRead = true;
@@ -1629,6 +1652,7 @@ class DeliveryTaskStore {
     } on FileSystemException {
       backupBytes = null;
     }
+    if (!exists && !backupExists) return _LoadedState();
     if (backupRead && backupBytes != null) {
       parsedBackup = _parseFileBytes(backupBytes);
       if (parsedBackup.unsupportedVersion != null) {
@@ -1675,7 +1699,9 @@ class DeliveryTaskStore {
         }
       }
       final mainCorrupt = parsedMain?.corruptLines ?? 0;
-      final mainIssue = mainState != null
+      final mainIssue = !exists
+          ? 'delivery state file is missing'
+          : mainState != null
           ? (mainState.hadSnapshotFailure
                 ? 'delivery state snapshot was unreadable'
                 : (mainCorrupt > 0
@@ -1706,7 +1732,10 @@ class DeliveryTaskStore {
       ..mainWasValid = false;
     final corrupt = parsedMain?.corruptLines ?? 0;
     state.issues.add(
-      corrupt > 0
+      !exists
+          ? 'delivery state file is missing and no usable backup exists; '
+                'started with no tasks'
+          : corrupt > 0
           ? 'delivery state file was corrupted ($corrupt corrupt line(s)) '
                 'and no usable backup exists; started with no tasks'
           : 'delivery state file had no readable metadata; started with '
