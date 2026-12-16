@@ -38,6 +38,8 @@ class Harness {
     String? coreSystemPrompt,
     String? appendSystemPrompt,
     GoalVerifierPort? goalVerifier,
+    bool? trustInjectedGoalVerifier,
+    bool canAsk = true,
     int? maxTurns,
   }) async {
     final root =
@@ -76,6 +78,7 @@ class Harness {
         coreSystemPrompt: coreSystemPrompt,
         appendSystemPrompt: appendSystemPrompt,
         maxTurns: maxTurns,
+        canAsk: canAsk,
         environment: {
           'HOME': root,
           'PATH': Platform.environment['PATH'] ?? '/usr/bin:/bin',
@@ -88,7 +91,8 @@ class Harness {
       send: harness._receive,
       clientFactory: (_) => fake,
       goalVerifier: goalVerifier,
-      trustInjectedGoalVerifier: goalVerifier != null,
+      trustInjectedGoalVerifier:
+          trustInjectedGoalVerifier ?? goalVerifier != null,
     );
     return harness;
   }

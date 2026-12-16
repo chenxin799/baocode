@@ -58,6 +58,7 @@ class GoalStateStore {
     required int startIndex,
     required WorktreeFileSnapshot baseline,
     required List<TestFailureRecord> baselineFailures,
+    String? taskId,
   }) {
     try {
       final chain = session.store.chain;
@@ -73,6 +74,7 @@ class GoalStateStore {
         'startLeafUuid': startLeafUuid,
         'conditionDigest': _sha256(condition),
         'baselineDigest': _baselineDigest(baselineFailures),
+        if (taskId != null && taskId.trim().isNotEmpty) 'taskId': taskId.trim(),
         'worktree': {
           'truncated': baseline.truncated,
           'issues': baseline.issues.take(20).toList(),
@@ -114,6 +116,7 @@ class GoalStateStore {
     required String condition,
     required String goalRecordUuid,
     required List<Map<String, Object?>> chain,
+    String? expectedTaskId,
   }) {
     try {
       final file = File(fileFor(session));
@@ -127,6 +130,15 @@ class GoalStateStore {
         return null;
       }
       if (decoded['goalRecordUuid'] != goalRecordUuid) return null;
+      final storedTaskId = asText(decoded['taskId']);
+      final expected = expectedTaskId?.trim();
+      if (expected != null &&
+          expected.isNotEmpty &&
+          storedTaskId != null &&
+          storedTaskId.isNotEmpty &&
+          storedTaskId != expected) {
+        return null;
+      }
       if (decoded['conditionDigest'] != _sha256(condition)) return null;
       final startIndex = decoded['startIndex'];
       if (startIndex is! int || startIndex < 0 || startIndex > chain.length) {

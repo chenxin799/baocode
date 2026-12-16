@@ -6,6 +6,9 @@ import 'package:path/path.dart' as p;
 
 import '../config/extensions.dart';
 import '../engine/acceptance_guard.dart';
+import '../engine/goal_verifier.dart';
+import '../engine/host_acceptance.dart';
+import '../engine/host_evidence.dart';
 import '../engine/agent_loop.dart';
 import '../engine/agent_run.dart';
 import '../engine/done_checks.dart';
@@ -905,19 +908,6 @@ class SubagentJob {
     return (checks: checks, precheck: precheckSection(checks, scope: scope));
   }
 
-  Future<({List<DoneCheckResult> checks, String? precheck})> _preparePrecheck(
-    SessionStore store,
-  ) async {
-    final cwd = checkBase;
-    final delivered = _deliveredPaths(store, cwd);
-    final checks = await runDoneChecksAsync(
-      doneWhen,
-      cwd,
-      delivered: delivered.isEmpty ? null : delivered,
-    );
-    return _precheckData(checks: checks, delivered: delivered, cwd: cwd);
-  }
-
   ({List<DoneCheckResult> checks, String? precheck}) _preparePrecheckSync() {
     final cwd = checkBase;
     final store = _store;
@@ -1078,43 +1068,53 @@ class SubagentJob {
     );
     final note = await _settleWorktree();
     final report = result.lastText;
-    // The risk test matrix and integrity guard for this delivery: recorded
-    // edits, Bash results and the real worktree snapshot, never re-running
-    // commands.
-    final changes = extractFileChanges(store.chain, cwd: checkBase);
-    final integrity = evaluateDeliveryIntegrity(
+    // The shared #19 acceptance guard, risk test matrix and machine precheck
+    // for this delivery: recorded edits, Bash results and the real worktree
+    // snapshot, never re-running commands. Main and subagent completions use
+    // the same assessment path; no separate contradictory guard.
+    final subagentAc = [
+      if (userWords?.trim().isNotEmpty == true) userWords!.trim(),
+      if (doneWhen.isNotEmpty) ...doneWhen.map((c) => c.text),
+    ].join('\n');
+    final snapshot = AcceptanceSnapshot.fromCondition(
+      subagentAc.trim().isEmpty ? report : subagentAc,
+    );
+    final acceptanceGate = HostAcceptanceGate();
+    final assessment = acceptanceGate.assess(
+      snapshot: snapshot,
       entries: store.chain,
-      changes: changes,
-      delivered: extractDeliveredFiles(store.chain, cwd: checkBase),
       cwd: checkBase,
+      extraCriteria: doneWhen,
+      claimedDelivered: const [],
       worktreeChangedPaths: worktreeChanged,
       worktreeSnapshotTruncated:
           baselineSnapshot.truncated || afterSnapshot.truncated,
     );
-    final lastEditIndex = [
-      ...changes.map((change) => change.entryIndex),
-      ...integrity.bashMutations.map((m) => m.entryIndex),
-    ].fold<int>(
-      0,
-      (latest, index) => index > latest ? index : latest,
+    // Subagent completion goes through the same host acceptance port as the
+    // main agent: task/baseline/evidence binding, observation audit and
+    // verifier-run policy apply whenever an active delivery task exists.
+    final activeDeliveryTask = HostFactRecorder.activeTaskForContext(
+      session,
+      cwd: checkBase,
     );
-    final delivered = integrity.delivered;
-    final evidence = markStaleEvidence(
-      extractTestEvidence(store.chain),
-      lastEditIndex,
-    );
-    _riskMatrix = RiskTestMatrix.build(
-      delivered: delivered,
-      config: ProjectTestConfig.detect(
-        checkBase,
-        deliveredPaths: [for (final file in delivered) file.path],
+    final outcome = acceptanceGate.evaluate(
+      session: session,
+      cwd: checkBase,
+      assessment: assessment,
+      verdict: const VerifierVerdict(
+        VerdictKind.met,
+        reason: 'subagent report',
       ),
-      evidence: evidence,
+      verifierIndependent: false,
+      task: activeDeliveryTask,
+      subagentReport: true,
     );
+    final reviewedAssessment = outcome.assessment;
+    final delivered = reviewedAssessment.delivered;
+    final evidence = reviewedAssessment.testEvidence;
+    _riskMatrix = reviewedAssessment.matrix;
     final rejections = <String>[
-      for (final violation in detectTestTampering(changes))
-        '${violation.code}: ${violation.detail}',
-      for (final violation in integrity.violations)
+      for (final violation in reviewedAssessment.violations)
         '${violation.code}: ${violation.detail}',
       if (evidence.any((run) => run.stale))
         'stale_evidence: a recorded test run predates the last Bash/Edit '
@@ -1160,9 +1160,14 @@ class SubagentJob {
         integrityRejected: true,
       );
     }
-    // Machine precheck appended to the report, for foreground and background
-    // alike; failed machine checks add the repair instruction.
-    final prepared = await _preparePrecheck(store);
+    // Machine precheck from the shared assessment, appended to the report
+    // for foreground and background alike; failed machine checks add the
+    // repair instruction.
+    final prepared = _precheckData(
+      checks: assessment.machinePrecheck,
+      delivered: [for (final file in delivered) file.path],
+      cwd: checkBase,
+    );
     _doneChecks = prepared.checks;
     _precheck = prepared.precheck;
     final failed = _failedMachineChecks(prepared.checks);
