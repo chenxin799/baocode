@@ -151,6 +151,52 @@ void main() {
     expect(groups.messages(group.id).last.images, ['3-1.png']);
   });
 
+  test('bot_send to a group tells who got it: seq and each recipient\'s '
+      'state (pending / queued / missed), not just Sent; not in the group: '
+      'error', () async {
+    final ann = bots.save(name: 'Ann', identity: '', abilities: {});
+    final group = groups.save(name: '江湖', members: [mia.id, leo.id, ann.id]);
+    // Both idle: written pending for them (AC1: written -> pending).
+    final sent = await call(mia.folder, 'bot_send', {
+      'to': group.id,
+      'text': '大家好',
+    });
+    expect(sent.error, isFalse);
+    expect(sent.text, contains('Said in "江湖" (#1)'));
+    expect(sent.text, contains('Delivery:'));
+    expect(sent.text, contains('Leo: pending'));
+    expect(sent.text, contains('Ann: pending'));
+    // Nobody delivered yet (not shown them), and the sender is not a
+    // recipient of its own message.
+    expect(sent.text, isNot(contains('Mia:')));
+    // Leo busy in 别处 (away within _lost): queued for it, still pending
+    // for idle Ann.
+    final other = groups.save(name: '别处', members: [leo.id, mia.id]);
+    groups.send(other.id, text: '@Leo 在吗');
+    final busy = await call(mia.folder, 'bot_send', {'to': '江湖', 'text': '再来'});
+    expect(busy.error, isFalse);
+    expect(busy.text, contains('#2'));
+    expect(busy.text, contains('Leo: queued'));
+    expect(busy.text, contains('Ann: pending'));
+    // Silent past _lost (30s): lost — what is sent now is missed for
+    // Leo, still pending for Ann.
+    now = now.add(const Duration(seconds: 31));
+    final later = await call(mia.folder, 'bot_send', {
+      'to': '江湖',
+      'text': '最后',
+    });
+    expect(later.error, isFalse);
+    expect(later.text, contains('#3'));
+    expect(later.text, contains('Leo: missed'));
+    expect(later.text, contains('Ann: pending'));
+    // Not in a group by that name: an error, not Sent.
+    final none = await call(leo.folder, 'bot_send', {
+      'to': '没有这个群',
+      'text': 'hi',
+    });
+    expect(none.error, isTrue);
+  });
+
   test(
     'saying in a group with the tool: not the one it is answering',
     () async {

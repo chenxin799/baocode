@@ -18,6 +18,8 @@ import '../link/workspace_bridge.dart' show WorkspaceBridge;
 import '../models/image_api.dart' show imageMediaType;
 import '../workspace/workspace.dart';
 import 'bot.dart';
+import 'bot_delivery.dart' show DeliveryState;
+import 'bot_group_prompt.dart' show BotGroup;
 import 'bot_groups.dart' show BotGroups;
 import 'bot_pacer.dart' show BotEventKind, botTime;
 import 'bot_watch.dart';
@@ -102,6 +104,23 @@ abstract final class BotTools {
       final value = (input[key] as String? ?? '').trim();
       if (value.isEmpty) throw ArgumentError('$key is empty');
       return value;
+    }
+
+    // What became of a bot's message to [group] in it: who (by name) was
+    // shown it, who has it queued, who was off and has it missed. Empty
+    // for a message with no other recipient.
+    String receiptOf(
+      BotGroup group,
+      ({int seq, Map<String, DeliveryState> recipients}) receipt,
+    ) {
+      if (receipt.recipients.isEmpty) return '';
+      final parts = [
+        for (final MapEntry(key: member, value: state)
+            in receipt.recipients.entries)
+          '${group.names[member] ?? bots.byId(member)?.name ?? member}: '
+              '${state.state.name}',
+      ];
+      return ' Delivery: ${parts.join('; ')}.';
     }
 
     ClaudeSdkTool tool(
@@ -551,13 +570,17 @@ abstract final class BotTools {
               return 'The pictures go with your reply to "${group.name}"'
                   '${said.isEmpty ? '' : '; say your words in it'}.';
             }
-            final message = bots.groups.say(
+            final (:message, :recipients) = bots.groups.sayAndReceipt(
               group.id,
               bot.id,
               said,
               images: pictures,
             );
-            return 'Said in "${group.name}" (#${message.seq}).';
+            final delivery = receiptOf(group, (
+              seq: message.seq,
+              recipients: recipients,
+            ));
+            return 'Said in "${group.name}" (#${message.seq})$delivery';
           },
           required: ['to'],
           summary: (input, _) => '${input['to'] ?? ''}',

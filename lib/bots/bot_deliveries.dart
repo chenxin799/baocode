@@ -35,6 +35,13 @@ class Deliveries {
   /// [seq]'s states, by member: none if it has none.
   Map<String, DeliveryState>? of(int seq) => _marks[seq];
 
+  /// The numbers, ascending, of the messages [member] has a delivery of
+  /// that is still [unshown] it (pending or queued): its queue.
+  List<int> unshownSeqs(String member) => [
+    for (final MapEntry(key: seq, value: marks) in _marks.entries)
+      if (marks[member] case final state? when unshown(state.state)) seq,
+  ]..sort();
+
   void _write(int seq, String member, DeliveryState state) => onWrite({
     'seq': seq,
     'member': member,

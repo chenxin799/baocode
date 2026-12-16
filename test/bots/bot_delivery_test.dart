@@ -7,9 +7,10 @@ import 'package:flutter_test/flutter_test.dart';
 void main() {
   DateTime at(int minutes) => DateTime(2026, 11, 12, 14, minutes);
 
-  test('each delivery moves forward only: pending to delivered, missed or '
-      'expired; delivered to read, missed or expired; missed to delivered '
-      'or read; nothing out of read or expired', () {
+  test('each delivery moves forward only: pending to queued, delivered, '
+      'missed or expired; queued to delivered, missed or expired; delivered '
+      'to read, missed or expired; missed to delivered or read; nothing out '
+      'of read or expired', () {
     final allowed = <String>[];
     for (final from in Delivery.values) {
       for (final to in Delivery.values) {
@@ -23,12 +24,16 @@ void main() {
       unorderedEquals([
         // To the state it is in: kept, no move (idempotent).
         for (final state in Delivery.values) '${state.name}->${state.name}',
+        'pending->queued',
         'pending->delivered',
         'pending->missed',
         'pending->expired',
         'delivered->read',
         'delivered->missed',
         'delivered->expired',
+        'queued->delivered',
+        'queued->missed',
+        'queued->expired',
         'missed->delivered',
         'missed->read',
       ]),
@@ -42,7 +47,7 @@ void main() {
     }
   });
 
-    test('a delivery kept through open/move: open is pending, move refuses '
+  test('a delivery kept through open/move: open is pending, move refuses '
       'what is not allowed and the same state, writes only real moves', () {
     final lines = <Map<String, Object?>>[];
     final deliveries = Deliveries((line) => lines.add(line));
@@ -121,9 +126,6 @@ void main() {
       }),
     ) as Map<String, Object?>;
     expect(line['state'], 'missed');
-    expect(
-      DateTime.fromMillisecondsSinceEpoch(line['at'] as int),
-      at(3),
-    );
+    expect(DateTime.fromMillisecondsSinceEpoch(line['at'] as int), at(3));
   });
 }

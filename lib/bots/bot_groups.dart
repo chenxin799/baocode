@@ -79,6 +79,12 @@ class BotGroups extends ChangeNotifier {
   /// in its deliveries before it is [Delivery.expired]: none, it never is.
   Duration expiry = const Duration(days: 7);
 
+  /// How many messages of [group]'s at most wait in each member's queue
+  /// ([Delivery.pending] or [Delivery.queued]) for it to be shown: past
+  /// it, the oldest are [Delivery.missed] for that member (never dropped
+  /// as if shown). None or less, no bound.
+  int? queueLimit = 100;
+
   Workspace get _workspace => bots.workspace;
 
   /// The folder of the groups', in the bots'.
@@ -332,9 +338,7 @@ class BotGroups extends ChangeNotifier {
     for (final message in all) {
       expected.write(_chatChunk(group, message, index));
     }
-    return _readText(chatFile(group.id)) == expected.toString()
-        ? index
-        : null;
+    return _readText(chatFile(group.id)) == expected.toString() ? index : null;
   }
 
   /// [message] after what is in [group]'s chat, as [_chatFrom] writes
@@ -468,9 +472,9 @@ class BotGroups extends ChangeNotifier {
   /// else read from its file.
   LinkGroupMessage? _message(String group, int seq) =>
       (_messages[group] ?? const <LinkGroupMessage>[])
-              .where((m) => m.seq == seq)
-              .firstOrNull ??
-          _diskMessages(group).where((m) => m.seq == seq).firstOrNull;
+          .where((m) => m.seq == seq)
+          .firstOrNull ??
+      _diskMessages(group).where((m) => m.seq == seq).firstOrNull;
 
   static String botTimeOf(DateTime at) {
     String two(int n) => n.toString().padLeft(2, '0');
@@ -1014,6 +1018,7 @@ class BotGroups extends ChangeNotifier {
       ref: ref != null && ref < seq ? ref : null,
     );
     _add(found, message);
+    _written(found, linkGroupUser, seq);
     _seen[group] = seq;
     _unreadCount[group] = 0;
     bots.heardUser();
@@ -1021,8 +1026,34 @@ class BotGroups extends ChangeNotifier {
     return seq;
   }
 
+  /// [group]'s message [seq] as each of its recipients has it now: what
+  /// the one who sent it is told ([sayAndReceipt], [bot_send]), and what
+  /// [recipient] is in while it waits ([_written]). [recipient] left out
+  /// (its own message).
+  ({int seq, Map<String, DeliveryState> recipients}) _handed(
+    String groupId,
+    int seq, {
+    String? recipient,
+  }) => (
+    seq: seq,
+    recipients: _view(
+      groupId,
+      _deliveriesOf(groupId).of(seq) ?? const {},
+      recipient,
+    ),
+  );
+
+  Map<String, DeliveryState> _view(
+    String group,
+    Map<String, DeliveryState> states,
+    String? without,
+  ) => {
+    for (final member in byId(group)?.members ?? const <String>[])
+      if (member != without) member: ?states[member],
+  };
+
   /// The user's [message] to [group]: the conversation theirs again,
-  /// given on to whom it goes ([_firstOf]); once the one at work on it now
+  /// given on to whom it goes ([_start]); once the one at work on it now
   /// is done, if one is.
   void _heard(BotGroup group, LinkGroupMessage message) {
     final room = _room(group.id);
@@ -1078,9 +1109,7 @@ class BotGroups extends ChangeNotifier {
     final tail = _messages[group] ?? const <LinkGroupMessage>[];
     final found = tail.lastWhere((m) => m.mine, orElse: () => _none);
     if (found.seq > 0 || (tail.firstOrNull?.seq ?? 1) <= 1) return found;
-    return _diskMessages(
-      group,
-    ).lastWhere((m) => m.mine, orElse: () => _none);
+    return _diskMessages(group).lastWhere((m) => m.mine, orElse: () => _none);
   }
 
   /// The first of [members] [text] calls on (@its name), if it does.
@@ -1286,8 +1315,9 @@ class BotGroups extends ChangeNotifier {
   }) {
     _sweepId(group);
     final out = <({int seq, Delivery delivery, DateTime? at})>[];
-    for (final MapEntry(key: seq, value: states)
-        in _deliveriesOf(group).view.entries) {
+    for (final MapEntry(key: seq, value: states) in _deliveriesOf(
+      group,
+    ).view.entries) {
       if (since != null && seq < since) continue;
       if (before != null && seq > before) continue;
       if (states[member] case final state?) {
@@ -1298,10 +1328,8 @@ class BotGroups extends ChangeNotifier {
   }
 
   /// [group]'s deliveries, as kept this run, or read from its file.
-  Deliveries _deliveriesOf(String group) => _deliveries.putIfAbsent(
-    group,
-    () => _readDeliveries(group),
-  );
+  Deliveries _deliveriesOf(String group) =>
+      _deliveries.putIfAbsent(group, () => _readDeliveries(group));
 
   /// [group]'s deliveries as its [deliveriesFile] has them, a line each,
   /// a later line for the same one moving it on; each move taken after is
@@ -1364,13 +1392,82 @@ class BotGroups extends ChangeNotifier {
   }
 
   /// [message] kept in [group]: each member it is not the sender of has it
-  /// [Delivery.pending] at its time, kept.
+  /// [Delivery.pending] at its time, kept, and the oldest of that member's
+  /// queue gone past [queueLimit] [Delivery.missed] for it (bounded: never
+  /// dropped as if shown).
   void _born(BotGroup group, LinkGroupMessage message) {
     final deliveries = _deliveriesOf(group.id);
     for (final member in group.members) {
       if (member == message.from) continue;
       deliveries.open(message.seq, member, message.at);
+      _boundQueue(group.id, member);
     }
+  }
+
+  /// [member]'s queue of [group]'s messages, down to [queueLimit] of them:
+  /// the oldest still [unshown] it are [Delivery.missed], kept.
+  void _boundQueue(String group, String member) {
+    final limit = queueLimit;
+    final deliveries = _deliveries[group];
+    if (limit == null || limit < 0 || deliveries == null) return;
+    final queue = deliveries.unshownSeqs(member);
+    for (final seq in queue.take(
+      queue.length > limit ? queue.length - limit : 0,
+    )) {
+      deliveries.move(seq, member, Delivery.missed, bots.now);
+    }
+  }
+
+  /// [group]'s message [seq], written by [sender], as each of its
+  /// recipients is with it now ([_born] opened it [Delivery.pending] for
+  /// each of them): one busy — answering a turn, here or in another
+  /// group, within [_lost] — has [seq] and what it was not shown before
+  /// it [Delivery.queued], the queue bounded ([queueLimit]): it is shown
+  /// them when free and its turn here comes ([_wake] marks them
+  /// [Delivery.delivered]), not interrupted where it is. One lost (told
+  /// of a turn and silent past [_lost]) is not there to be shown it: what
+  /// was not shown it is [Delivery.missed]. One idle stays
+  /// [Delivery.pending] until a turn of its own shows it.
+  void _written(BotGroup group, String sender, int seq) {
+    final deliveries = _deliveriesOf(group.id);
+    for (final to in group.members) {
+      if (to == sender) continue;
+      final other = answering(to);
+      final since = other == null ? null : _answering[(to, other)];
+      final fresh = since != null && bots.now.difference(since) < _lost;
+      if (other != null && !fresh) {
+        // Lost: not there to be shown it.
+        for (final s in [...deliveries.unshownSeqs(to), seq]) {
+          deliveries.move(s, to, Delivery.missed, bots.now);
+        }
+        continue;
+      }
+      if (!fresh) continue;
+      // Busy: [seq] and what was not shown it before wait in its queue.
+      final states = <int>[];
+      for (final s in deliveries.seqs) {
+        if (s == seq || s > seq) continue;
+        final state = deliveries.state(s, to);
+        if (state != null && unshown(state.state)) states.add(s);
+      }
+      states.add(seq);
+      states.sort();
+      for (final s in states) {
+        deliveries.move(s, to, Delivery.queued, bots.now);
+      }
+      _boundQueue(group.id, to);
+    }
+  }
+
+  /// Whether [member] is away: at work on another group's turn, not
+  /// gone past [_lost] (where [_busy] gives it free again). One who is
+  /// away has what a group keeps for it wait [Delivery.queued] — shown it
+  /// when it is free and its turn comes ([_wake]), not interrupted there.
+  bool _away(String member, String group) {
+    final other = answering(member);
+    if (other == null || other == group) return false;
+    final since = _answering[(member, other)];
+    return since != null && bots.now.difference(since) < _lost;
   }
 
   /// [member], shown [group]'s [seqs] in a turn of it (its own left out):
@@ -1402,10 +1499,10 @@ class BotGroups extends ChangeNotifier {
   /// [member], whose turn at [group] it was and went to another (or
   /// stopped) before it answered: every message it has not read is
   /// [Delivery.missed] for it, kept — one it was shown ([Delivery.delivered]),
-  /// and one still [Delivery.pending] for it (written but not shown: the
-  /// turn it was written for went by it, and it is not given again until
-  /// a later turn, shown which makes it [Delivery.delivered]). [Delivery.read]
-  /// and [Delivery.expired] stay as they are; its own messages are not its
+  /// one still [Delivery.pending] or [Delivery.queued] for it (the turn it
+  /// was written for went by it), and one [Delivery.missed] it already was
+  /// (kept so, the move to itself not written). [Delivery.read] and
+  /// [Delivery.expired] stay as they are; its own messages are not its
   /// recipients.
   void _missed(String group, String member) {
     final deliveries = _deliveriesOf(group);
@@ -1515,19 +1612,38 @@ class BotGroups extends ChangeNotifier {
     final told = room.told[member] ?? 0;
     final chat = _chatIndex[group] ?? _rewriteChat(found);
     final total = chat.split;
-    final shown = messages.skip(
-      messages.length > recent ? messages.length - recent : 0,
-    );
+    // What it is shown, [recent] messages at most: its queue first — the
+    // messages still [Delivery.pending] or [Delivery.queued] for it
+    // (backfill: [_written], [_boundQueue]; the oldest of the queue as
+    // fits, the rest missed by [_boundQueue]) — then the latest in memory
+    // as fit after them: with nothing queued, the latest [recent], as
+    // before.
+    final deliveries = _deliveriesOf(found.id);
+    final queue = [
+      for (final seq in deliveries.unshownSeqs(member))
+        ?_message(found.id, seq),
+    ];
+    final picked = queue.take(recent).toList();
+    final pickedSeqs = {for (final message in picked) message.seq};
+    final rest = recent - picked.length;
+    final latest = <LinkGroupMessage>[];
+    for (var i = messages.length - 1; i >= 0 && latest.length < rest; i--) {
+      final message = messages[i];
+      if (pickedSeqs.contains(message.seq)) continue;
+      latest.add(message);
+    }
+    final shown = [...picked, ...latest.reversed]
+      ..sort((a, b) => a.seq.compareTo(b.seq));
     final looked = room.looked[member];
     room.told[member] = _lastSeq[group] ?? 0;
     room.looked[member] = bots.now;
     // Shown it: each of the messages it is shown, not its own, is
-    // [Delivery.delivered] for it if it was [Delivery.pending].
-    _shown(
-      found,
-      member,
-      [for (final message in shown) if (message.from != member) message.seq],
-    );
+    // [Delivery.delivered] for it if it was [Delivery.pending] or
+    // [Delivery.queued].
+    _shown(found, member, [
+      for (final message in shown)
+        if (message.from != member) message.seq,
+    ]);
     _answering[(member, group)] = bots.now;
     room.stuck?.cancel();
     room.stuck = Timer(stuck, () {
@@ -1638,6 +1754,7 @@ class BotGroups extends ChangeNotifier {
         if (id != room.from) id,
     ];
     final pick = others.isNotEmpty ? others : free;
+    final away = _away(member, group.id);
     if (pick.isEmpty || room.left <= 0) {
       if (room.left <= 0) {
         room
@@ -1646,8 +1763,10 @@ class BotGroups extends ChangeNotifier {
           ..stuck = null
           ..instead = '$meant, but $who $why; with no passes left, it stops';
         // The turn stopped with it: what it was to be told is missed for
-        // it (nothing more comes to it).
+        // it (nothing more comes to it), as is what was queued for anyone
+        // here (no passes left: no turn is forced for it).
         _missed(group.id, member);
+        _stopQueued(group);
         // Said in the group, for the user to see: no one is told after.
         _add(
           group,
@@ -1666,11 +1785,17 @@ class BotGroups extends ChangeNotifier {
         ..instead =
             '$meant, but $who $why; no one else is free, so $who keeps it';
       // It keeps it: the turn is waited on, not missed (it is told once
-      // free, [_caughtUp]).
+      // free, [_caughtUp]). What it has not been shown waits in its
+      // queue while it is away (at work on another group); nothing is
+      // missed here.
+      if (away) _queuedOrMissed(group, member, away);
       return notifyListeners();
     }
     // The conversation gone to another, before it answered: what it was
-    // told and has not read is [Delivery.missed] for it.
+    // told and has not read is [Delivery.missed] for it — unless it is
+    // away (at work on another group: the turn it is in comes first),
+    // then it waits in its queue for when it is free, missed only if it
+    // is not (gone past [_lost], [_queuedOrMissed]).
     room
       ..holder = null
       ..stuck?.cancel()
@@ -1678,7 +1803,7 @@ class BotGroups extends ChangeNotifier {
     room
       ..left -= 1
       ..instead = '$meant, but $who $why';
-    _missed(group.id, member);
+    _queuedOrMissed(group, member, away);
     _give(
       group,
       pick[random.nextInt(pick.length)],
@@ -1687,9 +1812,35 @@ class BotGroups extends ChangeNotifier {
     );
   }
 
+  /// [member]'s unshown messages of [group]: [Delivery.missed], or
+  /// [Delivery.queued] when it is [away] (at work on another group, not
+  /// gone past [_lost]) — it is given another go when free; bounded by
+  /// [queueLimit]. Missed, not dropped as if shown.
+  void _queuedOrMissed(BotGroup group, String member, bool away) {
+    final deliveries = _deliveriesOf(group.id);
+    if (!away) {
+      _missed(group.id, member);
+      return;
+    }
+    for (final seq in deliveries.seqs.toList()) {
+      final state = deliveries.state(seq, member)?.state;
+      if (state != null && unshown(state)) {
+        deliveries.move(seq, member, Delivery.queued, bots.now);
+      }
+    }
+    _boundQueue(group.id, member);
+  }
+
   /// [member] says [text] to [group], of itself (not answering it): a bot's
   /// message, there for whoever has the conversation next. Not the group
   /// it is answering: that is its reply's, in its turn.
+  ///
+  /// Its recipients' deliveries are written for it ([_written]): each
+  /// member it is not the sender of has it [Delivery.pending] while idle
+  /// (shown in its next turn here, [_wake]), [Delivery.queued] while busy
+  /// (answering a turn, here or elsewhere within [_lost] — not
+  /// interrupted there, shown when free and its turn comes), or
+  /// [Delivery.missed] if lost (silent past [_lost]).
   LinkGroupMessage say(
     String group,
     String member,
@@ -1726,7 +1877,28 @@ class BotGroups extends ChangeNotifier {
       images: _keepImages(group, seq, images),
     );
     _add(found, message);
+    _written(found, member, seq);
     return message;
+  }
+
+  /// [member] says [text] to [group], as [say], and its [seq] is given
+  /// with each recipient's delivery as it is now — the receipt the sender
+  /// is told: [Delivery.pending] for one idle, [Delivery.queued] for one
+  /// busy (answering a turn, here or elsewhere within [_lost]),
+  /// [Delivery.missed] for one lost (silent past [_lost]) or over
+  /// [queueLimit]; none for the sender itself.
+  ({LinkGroupMessage message, Map<String, DeliveryState> recipients})
+  sayAndReceipt(
+    String groupId,
+    String member,
+    String text, {
+    List<ImageAttachment> images = const [],
+  }) {
+    final message = say(groupId, member, text, images: images);
+    return (
+      message: message,
+      recipients: _handed(groupId, message.seq, recipient: member).recipients,
+    );
   }
 
   /// Under test: where what a bot is told goes, in place of its
@@ -1813,10 +1985,34 @@ class BotGroups extends ChangeNotifier {
             'Hand it to one of ${others.join(', ')} if they should answer '
             'now, or to no one';
         _give(found, member, by: _By.missed, from: member);
+      } else if (room.holder == null && !room.again) {
+        // No next, or passes spent: the turn stops, and what was queued
+        // for anyone in it is not shown by forcing a turn ([_stopQueued]).
+        _stopQueued(found);
       }
     }
     notifyListeners();
     _caughtUp(member);
+  }
+
+  /// [group]'s turn stopped (no holder): what is [Delivery.queued] for
+  /// any of its members is [Delivery.missed] — kept, not shown by a turn
+  /// forced for it. A later turn shown it makes it [Delivery.delivered]
+  /// again ([DeliveryState.canMoveTo]).
+  void _stopQueued(BotGroup group) {
+    final room = _rooms[group.id];
+    if (room != null && room.holder != null) return;
+    final deliveries = _deliveries[group.id];
+    if (deliveries == null) return;
+    for (final seq in deliveries.seqs.toList()) {
+      final states = (deliveries.of(seq) ?? const <String, DeliveryState>{})
+          .entries
+          .toList();
+      for (final MapEntry(key: member, value: state) in states) {
+        if (state.state != Delivery.queued) continue;
+        deliveries.move(seq, member, Delivery.missed, bots.now);
+      }
+    }
   }
 
   /// The member of [group] other than [member] that [name] names: by its
@@ -1881,7 +2077,12 @@ class BotGroups extends ChangeNotifier {
   }
 
   /// [member] free: told of a group's conversation it has, that waited;
-  /// not before its time ([_Room.waiting]).
+  /// not before its time ([_Room.waiting]). What is [Delivery.queued] for
+  /// it there is shown it then ([_wake] marks it [Delivery.delivered]).
+  /// A group whose turn went to another (or stopped) does not wake it:
+  /// nothing here gives it the conversation again (the passes [`passes`]
+  /// hold), so what was queued for it is [Delivery.missed] ([_stopQueued]
+  /// at the stop), never a turn forced for it.
   void _caughtUp(String member) {
     for (final group in [..._groups]) {
       if (answering(member) != null) return;

@@ -14,6 +14,13 @@ enum Delivery {
   /// Shown to the member in a turn of its own: its context had the message.
   delivered,
 
+  /// Waiting for the member in its queue: it was busy (elsewhere, or in
+  /// a turn of this group's) or off, so it was not shown it yet, and it
+  /// is shown it when it is next free and the group's conversation is
+  /// its turn again (or the member is told in a turn that comes) — up to
+  /// the turn's [passes] and the message's expiry.
+  queued,
+
   /// The member answered in a turn told of it, or had that conversation in
   /// hand past it (a later turn of it there was told).
   read,
@@ -46,9 +53,15 @@ class DeliveryState {
   ///   (the turn it was written for went to another before it was shown
   ///   it, and it was not given to the member again) or [Delivery.expired]
   ///   (never shown it in time);
+  /// - [Delivery.pending] to [Delivery.queued] (the member was busy or
+  ///   off when it was to be told: it waits in its queue);
   /// - [Delivery.delivered] to [Delivery.read] (answered), [Delivery.missed]
   ///   (the conversation taken before it answered) or [Delivery.expired]
   ///   (in time no answer, or gone);
+  /// - [Delivery.queued] to [Delivery.delivered] (shown in a later turn),
+  ///   [Delivery.missed] (the passes ran out, or the member was at work
+  ///   elsewhere when the turn went to another, or its turn failed) or
+  ///   [Delivery.expired] (past its time, or gone);
   /// - [Delivery.missed] to [Delivery.read] (said so after all) or
   ///   [Delivery.delivered] (a later turn shown it: it was given it after
   ///   all);
@@ -59,12 +72,16 @@ class DeliveryState {
   /// its time with it. Any other is not taken: the state stays as it was.
   bool canMoveTo(Delivery next) => switch ((state, next)) {
     (_, final to) when to == state => true,
+    (Delivery.pending, Delivery.queued) => true,
     (Delivery.pending, Delivery.delivered) => true,
     (Delivery.pending, Delivery.missed) => true,
     (Delivery.pending, Delivery.expired) => true,
     (Delivery.delivered, Delivery.read) => true,
     (Delivery.delivered, Delivery.missed) => true,
     (Delivery.delivered, Delivery.expired) => true,
+    (Delivery.queued, Delivery.delivered) => true,
+    (Delivery.queued, Delivery.missed) => true,
+    (Delivery.queued, Delivery.expired) => true,
     (Delivery.missed, Delivery.delivered) => true,
     (Delivery.missed, Delivery.read) => true,
     _ => false,
@@ -82,18 +99,26 @@ class DeliveryState {
 }
 
 /// Whether a delivery [state] is one still waiting on a turn of the
-/// member's: [Delivery.pending] or [Delivery.delivered], not concluded.
-/// A message is dropped from the deliveries only once none of its
-/// recipients' deliveries is such, its [Delivery.expired] standing till
-/// it is past what is kept.
+/// member's: [Delivery.pending], [Delivery.queued] or [Delivery.delivered],
+/// not concluded. A message is dropped from the deliveries only once none
+/// of its recipients' deliveries is such, its [Delivery.expired] standing
+/// till it is past what is kept.
 bool waiting(Delivery state) =>
-    state == Delivery.pending || state == Delivery.delivered;
+    state == Delivery.pending ||
+    state == Delivery.queued ||
+    state == Delivery.delivered;
+
+/// Whether a delivery [state] still has to be shown to the member: one
+/// not shown it yet ([Delivery.pending] or [Delivery.queued]).
+bool unshown(Delivery state) =>
+    state == Delivery.pending || state == Delivery.queued;
 
 /// [Delivery] by [name], as a deliveries file has it: none for a name it
 /// does not have (and for one that is not a string at all).
 Delivery? deliveryOf(Object? name) => switch (name) {
   'pending' => Delivery.pending,
   'delivered' => Delivery.delivered,
+  'queued' => Delivery.queued,
   'read' => Delivery.read,
   'missed' => Delivery.missed,
   'expired' => Delivery.expired,
