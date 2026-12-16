@@ -1,7 +1,25 @@
 import 'dart:async';
 
 import 'package:bao_agent/bao_agent.dart'
-    show DoneCriterion, parseDoneWhen, precheckSection, runDoneChecks;
+    show
+        CancelToken,
+        Cancelled,
+        DeliveryBaseline,
+        DeliveryPhase,
+        DeliveryTaskStore,
+        DoneCriterion,
+        HostSessionTools,
+        OrchestratedTask,
+        OrchestrationDeliveryRejected,
+        OrchestrationError,
+        OrchestrationErrorCode,
+        OrchestrationResult,
+        OrchestrationTree,
+        parseDoneWhen,
+        precheckSection,
+        ResourceBudget,
+        runDoneChecks,
+        TaskOrchestrator;
 import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
 
@@ -15,6 +33,7 @@ import '../kernel/claude_code/claude_sdk_tools.dart';
 import '../kernel/kernel_types.dart';
 import '../remote/project_host.dart';
 import '../remote/remote_services.dart' show remoteGitService;
+import '../platform/data_dir.dart';
 import '../remote/ssh_host.dart' show SshHost;
 import 'conversation_search_tool.dart';
 import 'preference_store.dart';
@@ -203,12 +222,18 @@ abstract final class SessionTools {
 
   static SessionToolsBots? _bots;
 
+  /// App-side AC4 task orchestration and unified budget for session_* work
+  /// (model and host entry share one TaskOrchestrator/ResourceBudget).
+  static _SessionTaskBridge? _bridge;
+
   static void register(
     Workspace workspace, {
     SessionToolsBots? bots,
     PreferenceStore? store,
+    String? taskStateFile,
   }) {
     _reports?.dispose();
+    _bridge = _SessionTaskBridge(workspace, stateFile: taskStateFile);
     _reports = _Reports(workspace, store: store);
     _bots = bots;
     for (final tool in _tools(workspace)) {
@@ -227,9 +252,222 @@ abstract final class SessionTools {
     ClaudeSdkTools.instruct(_feature, null);
     _reports?.dispose();
     _reports = null;
+    _bridge = null;
     _bots = null;
     _sent.clear();
     _pending.clear();
+  }
+
+  /// The app-side task orchestrator (AC4) used by the session_* tools and
+  /// host entry; null when session tools are not registered.
+  static TaskOrchestrator? get taskOrchestrator => _bridge?.orchestrator;
+
+  /// The app-side unified resource budget shared by handed conversations.
+  static ResourceBudget? get resourceBudget => _bridge?.budget;
+
+  /// The owner key the host entry uses when [ownerId] is not given.
+  static String hostOwnerId({
+    required String cwd,
+    String? sessionId,
+    String? ownerId,
+  }) {
+    if (ownerId != null && ownerId.trim().isNotEmpty) return ownerId.trim();
+    final bot = _botAt(cwd);
+    if (bot != null) return 'bot:$cwd';
+    return 'caller:${sessionId ?? cwd}';
+  }
+
+  /// Host-callable entry: start a real conversation through the AC4
+  /// orchestrator and unified budget. Replaying [idempotencyKey] returns
+  /// the same task/thread without creating another conversation.
+  static Future<OrchestrationResult> hostStart({
+    required String cwd,
+    required String text,
+    String? sessionId,
+    String? project,
+    String? title,
+    String? model,
+    String? worktree,
+    Object? doneWhen,
+    String? userWords,
+    String? idempotencyKey,
+    String? taskId,
+    String? ownerId,
+    List<String> dependencies = const [],
+    List<String> files = const [],
+    String? parentTaskId,
+    bool checkConflicts = false,
+    bool autoStart = true,
+  }) async {
+    final bridge = _requireBridge();
+    bridge.syncNow();
+    final projectEntry = bridge.projectFor(project, cwd);
+    final caller = _threadWithId(bridge.workspace, sessionId);
+    final owner = hostOwnerId(cwd: cwd, sessionId: sessionId, ownerId: ownerId);
+    final modelOption = switch (model) {
+      final String name when name.trim().isNotEmpty => _modelNamed(
+        caller?.session.models?.options ?? const [],
+        name.trim(),
+      ),
+      _ => null,
+    };
+    final criteria = doneWhen == null
+        ? const <DoneCriterion>[]
+        : parseDoneWhen(doneWhen);
+    final words = switch (userWords) {
+      final String value when value.trim().isNotEmpty => value.trim(),
+      _ => null,
+    };
+    final key =
+        idempotencyKey ??
+        'app:host:new:$owner:${DateTime.now().microsecondsSinceEpoch}:'
+            '${bridge.nextSequence()}';
+    return bridge.startConversation(
+      project: projectEntry,
+      caller: caller,
+      callerCwd: cwd,
+      callerSessionId: sessionId,
+      text: text,
+      title: title,
+      model: modelOption,
+      worktree: worktree,
+      doneWhen: criteria,
+      userWords: words,
+      idempotencyKey: key,
+      taskId: taskId,
+      ownerId: owner,
+      dependencies: dependencies,
+      files: files,
+      parentTaskId: parentTaskId,
+      checkConflicts: checkConflicts,
+      autoStart: autoStart,
+    );
+  }
+
+  /// Host-callable entry: idempotently send a message to the conversation
+  /// bound to [taskId]. Fails with [OrchestrationDeliveryRejected] when no
+  /// live conversation is bound (never records a fake `sent`).
+  static Future<OrchestrationResult> hostSend({
+    required String taskId,
+    required String idempotencyKey,
+    required String message,
+    String? cwd,
+    String? sessionId,
+    String? ownerId,
+  }) async {
+    final bridge = _requireBridge();
+    bridge.syncNow();
+    final task = bridge.orchestrator.task(taskId);
+    if (task == null) {
+      throw OrchestrationError(
+        OrchestrationErrorCode.taskNotFound,
+        'task $taskId does not exist',
+      );
+    }
+    final owner =
+        ownerId ??
+        (cwd != null
+            ? hostOwnerId(cwd: cwd, sessionId: sessionId)
+            : task.ownerId);
+    return bridge.sendHost(
+      taskId: taskId,
+      idempotencyKey: idempotencyKey,
+      message: message,
+      requesterId: owner,
+      callerCwd: cwd ?? task.meta.cwd,
+      callerSessionId: sessionId,
+    );
+  }
+
+  /// Host-callable entry: cancel one owned orchestration task (and its
+  /// conversations/children), never touching unrelated conversations.
+  static Future<OrchestrationResult> hostStop({
+    required String taskId,
+    required String idempotencyKey,
+    String reason = 'stopped by host',
+    String? ownerId,
+    String? cwd,
+    String? sessionId,
+  }) async {
+    final bridge = _requireBridge();
+    bridge.syncNow();
+    final task = bridge.orchestrator.task(taskId);
+    if (task == null) {
+      throw OrchestrationError(
+        OrchestrationErrorCode.taskNotFound,
+        'task $taskId does not exist',
+      );
+    }
+    final owner =
+        ownerId ??
+        (cwd != null
+            ? hostOwnerId(cwd: cwd, sessionId: sessionId)
+            : task.ownerId);
+    final result = await bridge.hostTools.stop(
+      taskId: taskId,
+      idempotencyKey: idempotencyKey,
+      reason: reason,
+      requesterId: owner,
+    );
+    bridge.cleanupStopped(result);
+    return result;
+  }
+
+  /// Host-callable entry: retry a failed/cancelled task as a new attempt
+  /// with a real conversation launch (idempotent by [idempotencyKey]).
+  static Future<OrchestrationResult> hostRetry({
+    required String taskId,
+    required String idempotencyKey,
+    String? ownerId,
+    String? cwd,
+    String? sessionId,
+  }) async {
+    final bridge = _requireBridge();
+    bridge.syncNow();
+    final task = bridge.orchestrator.task(taskId);
+    if (task == null) {
+      throw OrchestrationError(
+        OrchestrationErrorCode.taskNotFound,
+        'task $taskId does not exist',
+      );
+    }
+    final owner =
+        ownerId ??
+        (cwd != null
+            ? hostOwnerId(cwd: cwd, sessionId: sessionId)
+            : task.ownerId);
+    return bridge.retryHost(
+      taskId: taskId,
+      idempotencyKey: idempotencyKey,
+      ownerId: owner,
+    );
+  }
+
+  static List<OrchestratedTask> hostTasks() {
+    final bridge = _bridge;
+    if (bridge == null) return const [];
+    bridge.syncNow();
+    return bridge.orchestrator.tasks();
+  }
+
+  static OrchestrationTree? hostTaskTree(String taskId) {
+    final bridge = _bridge;
+    if (bridge == null) return null;
+    bridge.syncNow();
+    return bridge.orchestrator.tree(taskId);
+  }
+
+  static Future<void> syncHostTasks() async {
+    _bridge?.syncNow();
+    await Future<void>.delayed(const Duration(milliseconds: 1));
+  }
+
+  static _SessionTaskBridge _requireBridge() {
+    final bridge = _bridge;
+    if (bridge == null) {
+      throw StateError('Session tools are not registered.');
+    }
+    return bridge;
   }
 
   /// A project's agent's with the setting on; a bot's whatever it says
@@ -341,6 +579,7 @@ abstract final class SessionTools {
     /// Why [call] may not take another place: too many of those it handed
     /// work to are at work already, with the count. Null when it may.
     String? limitRefusal(ClaudeSdkCall call, {required bool started}) {
+      SessionTools._bridge?.syncNow();
       final limit = SessionToolsSetting.maxConcurrent();
       final effective = limit > 0
           ? limit
@@ -588,7 +827,11 @@ abstract final class SessionTools {
             'says. A pointer names its message (<session>:m<index>); read '
             'it with its neighbours by passing that message_id here, a '
             'long message on with offset. Use it when asked what was '
-            'agreed or said earlier ('"'"'上次定的那个约定是什么'"'"'), instead of '
+            'agreed or said earlier ('
+            "'"
+            '上次定的那个约定是什么'
+            "'"
+            '), instead of '
             'guessing or reading a conversation whole.',
         {
           'query': {
@@ -652,22 +895,20 @@ abstract final class SessionTools {
           final inContext = caller == null
               ? const <String>[]
               : [
-                  for (final message
-                      in messagesOf(idOf(caller), caller.title, caller.session))
+                  for (final message in messagesOf(
+                    idOf(caller),
+                    caller.title,
+                    caller.session,
+                  ))
                     message.text,
                 ];
           return [
-            searchConversations(
-              query,
-              corpus,
-              inContextTexts: inContext,
-            ),
+            searchConversations(query, corpus, inContextTexts: inContext),
             if (!loadedAll)
               '(Some histories were still loading: this may be incomplete.)',
           ].join('\n');
         },
-        summary: (input, _) =>
-            '${input['query'] ?? input['message_id'] ?? ''}',
+        summary: (input, _) => '${input['query'] ?? input['message_id'] ?? ''}',
       ),
       tool(
         'session_new',
@@ -761,6 +1002,45 @@ abstract final class SessionTools {
           if (budget.refuse case final refusal?) {
             throw StateError(refusal);
           }
+          OrchestrationResult? reserved;
+          String? reservedTaskId;
+          if (SessionTools._bridge case final bridge?) {
+            reserved = await bridge.beginModelDispatch(
+              ownerId: callerKey(call),
+              project: project,
+              caller: caller,
+              callerCwd: call.cwd,
+              callerSessionId: call.sessionId,
+              text: text,
+              title: switch (input['title']) {
+                final String value when value.trim().isNotEmpty => value.trim(),
+                _ => null,
+              },
+              model: model,
+              worktree: switch (input['worktree']) {
+                final String value when value.trim().isNotEmpty => value.trim(),
+                _ => null,
+              },
+              doneWhen: doneWhen,
+              userWords: userWords,
+              idempotencyKey:
+                  'app:model:new:${callerKey(call)}:'
+                  '${DateTime.now().microsecondsSinceEpoch}:'
+                  '${bridge.nextSequence()}',
+            );
+            if (reserved == null) {
+              final limit = SessionToolsSetting.maxConcurrent();
+              final effective = limit > 0
+                  ? limit
+                  : SessionToolsSetting.defaultMaxConcurrent;
+              throw StateError(
+                'Not started: too many conversations handed work are at '
+                'work (active $effective/$effective). Wait for one to '
+                'finish, then try again.',
+              );
+            }
+            reservedTaskId = reserved.taskId;
+          }
           takePlace(call);
           try {
             final worktree = switch (input['worktree']) {
@@ -769,6 +1049,9 @@ abstract final class SessionTools {
               _ => null,
             };
             final thread = workspace.startAgent(project);
+            if (reservedTaskId != null) {
+              SessionTools._bridge?.bindThread(reservedTaskId, thread);
+            }
             final session = thread.session;
             if (model != null) {
               _select(session.models, model.id);
@@ -815,6 +1098,9 @@ abstract final class SessionTools {
               doneWhen,
               worktree?.path ?? call.cwd,
             );
+            if (reservedTaskId != null) {
+              SessionTools._bridge?.completeHandoff(reservedTaskId);
+            }
             return [
               'Started: ${idOf(thread)} in ${project.name}'
                   '${switch (_modelOf(thread)) {
@@ -826,6 +1112,11 @@ abstract final class SessionTools {
               _toldOf(call.cwd),
               ?budget.reminder,
             ].join(' ');
+          } on Object catch (error) {
+            if (reservedTaskId != null) {
+              SessionTools._bridge?.abortTask(reservedTaskId, error);
+            }
+            rethrow;
           } finally {
             giveBack(call);
           }
@@ -926,7 +1217,51 @@ abstract final class SessionTools {
             }
             _select(session.models, model.id);
           }
-          _hand(workspace, call, thread, text);
+          if (SessionTools._bridge case final bridge?) {
+            bridge.syncNow();
+            var taskId = bridge.taskIdForThread(thread);
+            if (taskId == null) {
+              final started = await bridge.beginModelDispatch(
+                ownerId: callerKey(call),
+                project: thread.project,
+                caller: _callerOf(workspace, call),
+                callerCwd: call.cwd,
+                callerSessionId: call.sessionId,
+                text: text,
+                idempotencyKey:
+                    'app:model:send:${callerKey(call)}:'
+                    '${DateTime.now().microsecondsSinceEpoch}:'
+                    '${bridge.nextSequence()}',
+              );
+              if (started?.taskId == null) {
+                final limit = SessionToolsSetting.maxConcurrent();
+                final effective = limit > 0
+                    ? limit
+                    : SessionToolsSetting.defaultMaxConcurrent;
+                return 'Not delivered: too many conversations handed work '
+                    'are at work (active $effective/$effective). Wait for '
+                    'one to finish, then try again.';
+              }
+              taskId = started!.taskId!;
+              bridge.bindThread(taskId, thread);
+            }
+            final sendResult = await bridge.sendThreadMessage(
+              taskId: taskId,
+              ownerId: callerKey(call),
+              idempotencyKey:
+                  'app:model:send-msg:$taskId:'
+                  '${call.toolUseId ?? DateTime.now().microsecondsSinceEpoch}:'
+                  '${bridge.nextSequence()}',
+              message: text,
+              deliver: (message) => _hand(workspace, call, thread, message),
+            );
+            bridge.completeHandoff(taskId);
+            if (sendResult.status != 'sent') {
+              return 'Not delivered: ${sendResult.message ?? sendResult.status}';
+            }
+          } else {
+            _hand(workspace, call, thread, text);
+          }
           _sent[key] = (text, now);
           final suffix = switch (budget.reminder) {
             final reminder? => '\n\n$reminder',
@@ -1029,6 +1364,7 @@ abstract final class SessionTools {
 
           await (_reports?.waiting(call.sessionId, {...threads}, wait) ??
               wait());
+          SessionTools._bridge?.syncNow();
           final done = [
             for (final thread in threads)
               if (!_working(states[thread]!)) thread,
@@ -1083,6 +1419,10 @@ abstract final class SessionTools {
           // Stopped by the one who would be told of it.
           if (call.sessionId case final by?) _reports?.unfollow(by, thread);
           thread.session.stop();
+          await SessionTools._bridge?.cancelTasksForThread(
+            thread,
+            reason: 'stopped by session_stop',
+          );
           return thread.session.queued.isEmpty
               ? 'Stopped.'
               : 'Stopped: it takes up what waits in its queue next.';
@@ -1851,6 +2191,7 @@ class _Reports {
   }
 
   void _look() {
+    SessionTools._bridge?.syncNow();
     final threads = workspace.threads.toSet();
     var changed = false;
     for (final MapEntry(key: thread, value: told) in [..._told.entries]) {
@@ -1990,5 +2331,683 @@ class _Reports {
   void dispose() {
     _disposed = true;
     workspace.removeListener(_changed);
+  }
+}
+
+/// What a conversation handoff task was launched with, kept for host
+/// retries in this run (the task record itself keeps taskId/owner/AC).
+class _ConversationSpec {
+  const _ConversationSpec({
+    required this.project,
+    required this.callerCwd,
+    required this.text,
+    this.caller,
+    this.callerSessionId,
+    this.title,
+    this.model,
+    this.worktree,
+    this.doneWhen = const [],
+    this.userWords,
+  });
+
+  final Project project;
+  final AgentThread? caller;
+  final String callerCwd;
+  final String? callerSessionId;
+  final String text;
+  final String? title;
+  final KernelOption? model;
+  final String? worktree;
+  final List<DoneCriterion> doneWhen;
+  final String? userWords;
+}
+
+/// App-side AC4 bridge: one TaskOrchestrator and ResourceBudget for all
+/// session_* handoffs (model and host entry), with real conversation
+/// launchers/senders/stoppers and task state kept in sync with thread state.
+class _SessionTaskBridge {
+  _SessionTaskBridge(this.workspace, {String? stateFile})
+    : storeFile = stateFile ?? _defaultStateFile(workspace) {
+    store = DeliveryTaskStore.openFile(storeFile, sessionId: 'session-tools');
+    budget = ResourceBudget(
+      totalLimit: 64,
+      ownerLimit: (_) {
+        final raw = SessionToolsSetting.maxConcurrent();
+        return raw > 0 ? raw : SessionToolsSetting.defaultMaxConcurrent;
+      },
+    );
+    orchestrator = TaskOrchestrator.openFile(
+      store,
+      sessionId: 'session-tools',
+      budget: budget,
+      defaultOwnerId: 'host',
+      autoRecover: false,
+    );
+    hostTools = HostSessionTools(orchestrator, ownerId: 'host');
+  }
+
+  final Workspace workspace;
+  final String storeFile;
+  late final DeliveryTaskStore store;
+  late final ResourceBudget budget;
+  late final TaskOrchestrator orchestrator;
+  late final HostSessionTools hostTools;
+
+  final Map<String, _ConversationSpec> _specs = {};
+  final Map<String, AgentThread> _threadByTask = {};
+  final Map<AgentThread, String> _taskByThread = Map.identity();
+  final Map<String, int> _cancelHandlersByTask = {};
+  final Set<String> _handingOff = {};
+  var _sequence = 0;
+  var _syncing = false;
+
+  int nextSequence() => ++_sequence;
+
+  static String _defaultStateFile(Workspace workspace) {
+    final seed = workspace.appFolderRoot?.isNotEmpty == true
+        ? workspace.appFolderRoot!
+        : workspace.projects.map((project) => project.path).join('|');
+    var hash = 0x811c9dc5;
+    for (final rune in seed.runes) {
+      hash = ((hash ^ rune) * 0x01000193) & 0xffffffff;
+    }
+    final key = hash.toRadixString(16).padLeft(8, '0');
+    return p.join(
+      DataDirectory.current.stateDir,
+      'session_tools',
+      'tasks_$key.delivery-state.jsonl',
+    );
+  }
+
+  Project projectFor(String? name, String cwd) {
+    final listed = [
+      for (final project in workspace.sidebarProjects)
+        if (!workspace.isAppFolder(project.path)) project,
+    ];
+    if (name is String && name.trim().isNotEmpty) {
+      final named = name.trim();
+      return listed.where((project) => project.path == named).firstOrNull ??
+          listed.where((project) => project.name == named).firstOrNull ??
+          (throw ArgumentError(
+            'No project "$named". Theirs: '
+            '${listed.map((project) => '${project.name} (${project.path})').join(', ')}',
+          ));
+    }
+    final own = workspace.projectAt(cwd);
+    if (workspace.isAppFolder(own.path)) {
+      throw ArgumentError('Name its project.');
+    }
+    return own;
+  }
+
+  Future<OrchestrationResult> startConversation({
+    required Project project,
+    required String callerCwd,
+    required String text,
+    required String idempotencyKey,
+    required String ownerId,
+    AgentThread? caller,
+    String? callerSessionId,
+    String? title,
+    KernelOption? model,
+    String? worktree,
+    List<DoneCriterion> doneWhen = const [],
+    String? userWords,
+    String? taskId,
+    List<String> dependencies = const [],
+    List<String> files = const [],
+    String? parentTaskId,
+    bool checkConflicts = false,
+    bool autoStart = true,
+  }) async {
+    final ac = text.trim().isEmpty ? 'conversation handoff' : text.trim();
+    final spec = _ConversationSpec(
+      project: project,
+      caller: caller,
+      callerCwd: callerCwd,
+      callerSessionId: callerSessionId,
+      text: text,
+      title: title,
+      model: model,
+      worktree: worktree,
+      doneWhen: doneWhen,
+      userWords: userWords,
+    );
+    final result = await orchestrator.start(
+      acceptanceCriteria: ac,
+      userWords: userWords ?? ac,
+      idempotencyKey: idempotencyKey,
+      taskId: taskId,
+      dependencies: dependencies,
+      files: files,
+      parentTaskId: parentTaskId,
+      ownerId: ownerId,
+      cwd: project.path,
+      // App conversation handoffs are not scoped file-edit delivery tasks:
+      // keep a baseline record but do not fail on unrelated worktree
+      // activity during the conversation.
+      baseline: DeliveryBaseline.capture(
+        cwd: project.path,
+        source: 'app_session',
+      ),
+      checkConflicts: checkConflicts,
+      autoStart: autoStart,
+      awaitLaunch: true,
+      launch: (task, cancel) => _launchConversation(task, cancel, spec),
+    );
+    if (result.taskId case final id?) _specs[id] = spec;
+    return result;
+  }
+
+  Future<void> _launchConversation(
+    OrchestratedTask task,
+    CancelToken cancel,
+    _ConversationSpec spec,
+  ) async {
+    if (cancel.isCancelled) throw const Cancelled('task cancelled');
+    ({String path, String branch})? worktree;
+    if (spec.worktree case final branch? when branch.trim().isNotEmpty) {
+      worktree = await SessionTools._newWorktree(
+        workspace,
+        spec.project,
+        branch.trim(),
+      );
+    }
+    if (cancel.isCancelled) throw const Cancelled('task cancelled');
+    final thread = workspace.startAgent(spec.project);
+    try {
+      final session = thread.session;
+      if (spec.model != null) {
+        SessionTools._select(session.models, spec.model!.id);
+      }
+      if (spec.caller != null && SessionTools._botAt(spec.callerCwd) == null) {
+        if (spec.caller!.session.selected(KernelChoiceKind.permission)
+            case final permission?) {
+          SessionTools._select(session.permissions, permission);
+        }
+        if (!workspace.isAppFolder(spec.caller!.project.path)) {
+          workspace.attachChild(thread, spec.caller!);
+        }
+      }
+      if (spec.title case final title? when title.trim().isNotEmpty) {
+        workspace.rename(thread, title.trim());
+      }
+      final handed = <String>[
+        switch (worktree) {
+          (:final path, :final branch) =>
+            'Work in $path (branch $branch, a worktree made for this task): '
+                'read and edit the files and run the commands there.\n\n'
+                '${spec.text}',
+          null => spec.text,
+        },
+        if (spec.userWords case final words?)
+          '<system-reminder>The user\'s words, quoted verbatim: '
+              '$words</system-reminder>',
+        if (spec.doneWhen.isNotEmpty)
+          '<system-reminder>Acceptance criteria (a machine precheck of the '
+              'checkable ones is appended to your report; it never judges '
+              'success):\n'
+              '${spec.doneWhen.map((c) => '- ${c.text}').join('\n')}'
+              '</system-reminder>',
+      ].join('\n\n');
+      final call = ClaudeSdkCall(
+        cwd: spec.callerCwd,
+        sessionId: spec.callerSessionId,
+      );
+      bindThread(task.taskId, thread);
+      SessionTools._hand(workspace, call, thread, handed);
+      if (spec.doneWhen.isNotEmpty) {
+        SessionTools._reports?.rememberPrecheck(
+          thread,
+          spec.doneWhen,
+          worktree?.path ?? spec.callerCwd,
+        );
+      }
+      completeHandoff(task.taskId);
+      if (cancel.isCancelled) {
+        if (thread.isOpen) thread.session.stop();
+        throw const Cancelled('task cancelled');
+      }
+    } on Object {
+      if (thread.isOpen) thread.session.stop();
+      rethrow;
+    }
+  }
+
+  Future<OrchestrationResult?> beginModelDispatch({
+    required String ownerId,
+    required Project project,
+    required String callerCwd,
+    required String text,
+    required String idempotencyKey,
+    AgentThread? caller,
+    String? callerSessionId,
+    String? title,
+    KernelOption? model,
+    String? worktree,
+    List<DoneCriterion> doneWhen = const [],
+    String? userWords,
+  }) async {
+    final ac = text.trim().isEmpty ? 'conversation handoff' : text.trim();
+    final spec = _ConversationSpec(
+      project: project,
+      caller: caller,
+      callerCwd: callerCwd,
+      callerSessionId: callerSessionId,
+      text: text,
+      title: title,
+      model: model,
+      worktree: worktree,
+      doneWhen: doneWhen,
+      userWords: userWords,
+    );
+    final created = await orchestrator.start(
+      acceptanceCriteria: ac,
+      userWords: userWords ?? ac,
+      idempotencyKey: idempotencyKey,
+      ownerId: ownerId,
+      cwd: project.path,
+      baseline: DeliveryBaseline.capture(
+        cwd: project.path,
+        source: 'app_session',
+      ),
+      checkConflicts: false,
+      autoStart: false,
+    );
+    final id = created.taskId;
+    if (id == null) return null;
+    _specs[id] = spec;
+    final started = await orchestrator.startTask(
+      id,
+      idempotencyKey: 'app:model:start:$id',
+      requesterId: ownerId,
+      awaitLaunch: false,
+      launch: (_, _) async {},
+    );
+    if (started.task?.phase != DeliveryPhase.running) {
+      try {
+        await orchestrator.fail(
+          taskId: id,
+          code: OrchestrationErrorCode.concurrencyLimit,
+          reason: 'dispatch refused: ${started.status}',
+          requesterId: ownerId,
+          idempotencyKey: 'app:model:refuse:$id',
+        );
+      } on Object {
+        // Best effort refusal; the caller still gets null.
+      }
+      return null;
+    }
+    return started;
+  }
+
+  String? taskIdForThread(AgentThread thread) {
+    final mapped = _taskByThread[thread];
+    if (mapped != null) {
+      final task = orchestrator.task(mapped);
+      if (task != null &&
+          !task.isTerminal &&
+          task.phase != DeliveryPhase.verify &&
+          task.phase != DeliveryPhase.accepted) {
+        return mapped;
+      }
+      _taskByThread.remove(thread);
+      _threadByTask.remove(mapped);
+      _releaseCancel(mapped);
+    }
+    final currentId = SessionTools.idOf(thread);
+    for (final task in orchestrator.tasks()) {
+      if (task.isTerminal ||
+          task.phase == DeliveryPhase.verify ||
+          task.phase == DeliveryPhase.accepted) {
+        continue;
+      }
+      if (task.agentIds.contains(currentId) ||
+          task.agentIds.any(
+            (id) => SessionTools.threadOf(workspace, id) == thread,
+          )) {
+        _taskByThread[thread] = task.taskId;
+        _threadByTask[task.taskId] = thread;
+        return task.taskId;
+      }
+    }
+    return null;
+  }
+
+  void bindThread(String taskId, AgentThread thread) {
+    _threadByTask[taskId] = thread;
+    _taskByThread[thread] = taskId;
+    _handingOff.add(taskId);
+    try {
+      orchestrator.bindWork(taskId, agentId: SessionTools.idOf(thread));
+      _cancelHandlersByTask[taskId] ??= orchestrator.registerCancelHandler(
+        taskId,
+        (reason) {
+          if (thread.isOpen) thread.session.stop();
+        },
+      );
+    } on Object {
+      // The conversation still runs; the next sync repairs the binding.
+    }
+  }
+
+  void completeHandoff(String taskId) {
+    _handingOff.remove(taskId);
+    syncNow();
+  }
+
+  void _releaseCancel(String taskId) {
+    final handlerId = _cancelHandlersByTask.remove(taskId);
+    if (handlerId == null) return;
+    try {
+      orchestrator.unregisterCancelHandler(taskId, handlerId);
+    } on Object {
+      // Best effort.
+    }
+  }
+
+  Future<OrchestrationResult> sendThreadMessage({
+    required String taskId,
+    required String ownerId,
+    required String idempotencyKey,
+    required String message,
+    required void Function(String message) deliver,
+  }) => orchestrator.send(
+    taskId: taskId,
+    idempotencyKey: idempotencyKey,
+    message: message,
+    requesterId: ownerId,
+    deliver: (_, text) async => deliver(text),
+  );
+
+  Future<OrchestrationResult> sendHost({
+    required String taskId,
+    required String idempotencyKey,
+    required String message,
+    required String requesterId,
+    required String callerCwd,
+    String? callerSessionId,
+  }) {
+    syncNow();
+    return orchestrator.send(
+      taskId: taskId,
+      idempotencyKey: idempotencyKey,
+      message: message,
+      requesterId: requesterId,
+      deliver: (task, text) async {
+        final threads = _threadsForTask(task);
+        if (threads.isEmpty) {
+          throw OrchestrationDeliveryRejected(
+            'No conversation is bound to task ${task.taskId}; not sent.',
+          );
+        }
+        final call = ClaudeSdkCall(cwd: callerCwd, sessionId: callerSessionId);
+        for (final thread in threads) {
+          final session = thread.session;
+          if (SessionTools._waitsFor(session) case final asked?) {
+            throw OrchestrationDeliveryRejected(
+              'Not delivered: it waits on the user. $asked',
+            );
+          }
+          try {
+            SessionTools._hand(workspace, call, thread, text);
+          } on StateError catch (error) {
+            throw OrchestrationDeliveryRejected(error.message);
+          }
+        }
+      },
+    );
+  }
+
+  List<AgentThread> _threadsForTask(OrchestratedTask task) {
+    final out = <AgentThread>[];
+    void add(AgentThread? thread) {
+      if (thread == null) return;
+      if (out.any((existing) => identical(existing, thread))) return;
+      out.add(thread);
+    }
+
+    add(_threadByTask[task.taskId]);
+    for (final id in task.agentIds) {
+      add(SessionTools.threadOf(workspace, id));
+    }
+    return out;
+  }
+
+  Future<OrchestrationResult> retryHost({
+    required String taskId,
+    required String idempotencyKey,
+    required String ownerId,
+  }) async {
+    final spec = _findSpec(taskId);
+    if (spec == null) {
+      throw StateError(
+        'No launch details are available to retry task $taskId.',
+      );
+    }
+    final result = await orchestrator.retry(
+      taskId: taskId,
+      idempotencyKey: idempotencyKey,
+      ownerId: ownerId,
+      cwd: spec.project.path,
+      awaitLaunch: true,
+      launch: (task, cancel) => _launchConversation(task, cancel, spec),
+    );
+    if (result.taskId case final id?) _specs[id] = spec;
+    return result;
+  }
+
+  _ConversationSpec? _findSpec(String taskId) {
+    if (_specs[taskId] case final spec?) return spec;
+    String? cursor = taskId;
+    final seen = <String>{};
+    while (cursor != null && seen.add(cursor)) {
+      if (_specs[cursor] case final spec?) return spec;
+      final task = orchestrator.task(cursor);
+      cursor = task?.meta.retryOf ?? task?.meta.rootTaskId;
+    }
+    return null;
+  }
+
+  Future<void> cancelTasksForThread(
+    AgentThread thread, {
+    required String reason,
+  }) async {
+    final currentId = SessionTools.idOf(thread);
+    final matching = <OrchestratedTask>[];
+    for (final task in orchestrator.tasks()) {
+      if (task.isTerminal) continue;
+      if (_threadByTask[task.taskId] == thread ||
+          _taskByThread[thread] == task.taskId ||
+          task.agentIds.contains(currentId)) {
+        matching.add(task);
+      }
+    }
+    for (final task in matching) {
+      try {
+        await orchestrator.stop(
+          taskId: task.taskId,
+          idempotencyKey:
+              'app:stop:${task.taskId}:${DateTime.now().microsecondsSinceEpoch}',
+          reason: reason,
+          requesterId: task.ownerId,
+          cascadeChildren: true,
+        );
+      } on Object {
+        // Best effort; the conversation itself is stopped by the caller.
+      }
+      cleanupTask(task.taskId);
+    }
+  }
+
+  void abortTask(String taskId, Object error) {
+    final task = orchestrator.task(taskId);
+    if (task == null || task.isTerminal) return;
+    final thread = _threadByTask[taskId];
+    if (thread != null && thread.isOpen) thread.session.stop();
+    cleanupTask(taskId);
+    unawaited(
+      Future<void>.sync(() async {
+        try {
+          await orchestrator.fail(
+            taskId: taskId,
+            code: 'launch_failed',
+            reason: 'Dispatch failed: $error',
+            requesterId: task.ownerId,
+            idempotencyKey: 'app:abort:$taskId',
+          );
+        } on Object {
+          // The dispatch already failed to the caller.
+        }
+      }),
+    );
+  }
+
+  void cleanupStopped(OrchestrationResult result) {
+    final ids = result.details['cancelledTaskIds'];
+    if (ids is List) {
+      for (final id in ids) {
+        if (id is String) cleanupTask(id);
+      }
+    }
+    if (result.taskId case final id?) cleanupTask(id);
+  }
+
+  void cleanupTask(String taskId) {
+    _releaseCancel(taskId);
+    _handingOff.remove(taskId);
+    final thread = _threadByTask.remove(taskId);
+    if (thread != null && _taskByThread[thread] == taskId) {
+      _taskByThread.remove(thread);
+    }
+  }
+
+  /// Reconciles durable task phases with live thread states: a thread
+  /// waiting on the user parks the task in waiting_input, a resumed thread
+  /// resumes it, and a finished/failed thread settles it and frees its
+  /// budget slot. Synchronous lease/transition parts run before returning.
+  void syncNow() {
+    if (_syncing) return;
+    _syncing = true;
+    try {
+      final all = orchestrator.tasks();
+      for (final task in all) {
+        if (task.isTerminal) {
+          cleanupTask(task.taskId);
+          continue;
+        }
+        if (_handingOff.contains(task.taskId)) continue;
+        final thread = _threadForTask(task);
+        if (thread == null) continue;
+        final currentId = SessionTools.idOf(thread);
+        if (!task.agentIds.contains(currentId)) {
+          try {
+            orchestrator.bindWork(task.taskId, agentId: currentId);
+          } on Object {
+            // Keep going; the other tasks still reconcile.
+          }
+        }
+        if (task.phase == DeliveryPhase.verify ||
+            task.phase == DeliveryPhase.accepted ||
+            task.phase == DeliveryPhase.releaseReady ||
+            task.phase == DeliveryPhase.deploying) {
+          cleanupTask(task.taskId);
+          continue;
+        }
+        final state = SessionTools._stateOf(thread);
+        if (task.phase == DeliveryPhase.running) {
+          if (state == _State.waiting) {
+            try {
+              orchestrator.markWaitingInput(task.taskId, 'waiting_on_user');
+            } on Object catch (error) {
+              _failTask(task, 'state_error', '$error');
+            }
+          } else if (state == _State.done || state == _State.failed) {
+            _finishTask(task, failed: state == _State.failed);
+          }
+        } else if (task.phase == DeliveryPhase.waitingInput) {
+          if (state == _State.waiting) continue;
+          if (state == _State.running) {
+            try {
+              orchestrator.resumeInput(task.taskId, reason: 'thread resumed');
+            } on Object catch (error) {
+              _failTask(task, 'state_error', '$error');
+            }
+          } else if (state == _State.done || state == _State.failed) {
+            try {
+              orchestrator.resumeInput(task.taskId, reason: 'thread ended');
+            } on Object {
+              // Continue to settle explicitly below.
+            }
+            _finishTask(task, failed: state == _State.failed);
+          }
+        }
+      }
+    } on Object catch (error) {
+      debugPrint('Session task state sync failed: $error');
+    } finally {
+      _syncing = false;
+    }
+  }
+
+  AgentThread? _threadForTask(OrchestratedTask task) {
+    final mapped = _threadByTask[task.taskId];
+    if (mapped != null) return mapped;
+    for (final id in task.agentIds) {
+      final thread = SessionTools.threadOf(workspace, id);
+      if (thread != null) {
+        _threadByTask[task.taskId] = thread;
+        _taskByThread[thread] = task.taskId;
+        return thread;
+      }
+    }
+    return null;
+  }
+
+  void _finishTask(OrchestratedTask task, {required bool failed}) {
+    cleanupTask(task.taskId);
+    unawaited(
+      Future<void>.sync(() async {
+        try {
+          if (failed) {
+            await orchestrator.fail(
+              taskId: task.taskId,
+              code: 'thread_failed',
+              reason: 'conversation ended with an error',
+              requesterId: task.ownerId,
+              idempotencyKey: 'app:thread-failed:${task.taskId}',
+            );
+          } else {
+            await orchestrator.complete(
+              taskId: task.taskId,
+              idempotencyKey: 'app:thread-done:${task.taskId}',
+              requesterId: task.ownerId,
+              summary: 'conversation finished',
+            );
+          }
+        } on Object {
+          // The task stays inspectable in its durable phase; next sync retries.
+        }
+      }),
+    );
+  }
+
+  void _failTask(OrchestratedTask task, String code, String reason) {
+    cleanupTask(task.taskId);
+    unawaited(
+      Future<void>.sync(() async {
+        try {
+          await orchestrator.fail(
+            taskId: task.taskId,
+            code: code,
+            reason: reason,
+            requesterId: task.ownerId,
+            idempotencyKey: 'app:fail:${task.taskId}:$code',
+          );
+        } on Object {
+          // The failure was already reported by the caller path.
+        }
+      }),
+    );
   }
 }

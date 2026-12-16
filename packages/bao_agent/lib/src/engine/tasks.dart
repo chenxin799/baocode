@@ -6,7 +6,9 @@ import 'package:path/path.dart' as p;
 
 import '../util/cancel.dart';
 import '../util/ids.dart';
+import '../tools/tool.dart' show ToolFailure;
 import '../util/processes.dart';
+import 'resource_budget.dart';
 import 'session.dart';
 
 /// Where a task stands.
@@ -73,6 +75,16 @@ class BackgroundTask {
   int tokens = 0;
   int toolUses = 0;
   String? error;
+
+  /// The orchestrated task that owns this background task (AC4), if any.
+  String? ownerTaskId;
+
+  /// The unified resource-budget lease held while it runs; released once.
+  ResourceLease? budgetLease;
+
+  /// Its own orchestrator cancel-handler registration id, when bound to an
+  /// owning delivery task.
+  int? cancelHandlerId;
 
   final Completer<void> _done = Completer<void>();
 
@@ -176,34 +188,99 @@ class TaskManager {
     });
   }
 
+  void _bindToOwner(BackgroundTask task) {
+    final owner = task.ownerTaskId;
+    if (owner == null || task.cancelHandlerId != null) return;
+    final orchestrator = session.orchestratorOrNull;
+    if (orchestrator == null) return;
+    try {
+      orchestrator.bindWork(owner, backgroundTaskId: task.id);
+      task.cancelHandlerId = orchestrator.registerCancelHandler(owner, (
+        reason,
+      ) {
+        if (task.status.done) return;
+        task.cancel.cancel(reason);
+        unawaited(stop(task.id));
+      });
+    } on Object {
+      // The task still runs and is tracked; cancellation falls back to its
+      // owner cancellation path.
+    }
+  }
+
+  void _unbindFromOwner(BackgroundTask task) {
+    final owner = task.ownerTaskId;
+    final handlerId = task.cancelHandlerId;
+    task.cancelHandlerId = null;
+    if (owner == null) return;
+    final orchestrator = session.orchestratorOrNull;
+    if (orchestrator == null) return;
+    try {
+      if (handlerId != null) {
+        orchestrator.unregisterCancelHandler(owner, handlerId);
+      }
+      orchestrator.unbindWork(owner, backgroundTaskId: task.id);
+    } on Object {
+      // Best effort; the task has already ended.
+    }
+  }
+
   /// Runs [command] in the background, from [cwd], for [limit] at most.
   Future<BackgroundTask> startShell({
     required String command,
     required String description,
     required String cwd,
     String? toolUseId,
+    String? ownerTaskId,
     Duration? limit,
   }) async {
+    final lease = session.resourceBudget.tryAcquire(
+      kind: 'background',
+      ownerId: session.sessionId,
+      resourceKey: ownerTaskId == null ? null : 'task:$ownerTaskId',
+    );
+    if (lease == null) {
+      throw ToolFailure(
+        'Background task refused: concurrency budget exhausted '
+        '(${session.resourceBudget.active}/'
+        '${session.resourceBudget.totalLimit}).',
+        result: {
+          'status': 'rejected',
+          'reason': 'resource_budget',
+          ...session.resourceBudget.snapshot().toJson(),
+        },
+      );
+    }
     final task = _register(
       type: 'local_bash',
       description: description,
       toolUseId: toolUseId,
       command: command,
-    );
+    )..ownerTaskId = ownerTaskId;
+    task.budgetLease = lease;
     final shell = session.shell;
     final cwdFile = p.join(outputDir, '${task.id}.cwd');
-    final process = await Process.start(
-      shell.executable,
-      shell.arguments(command, cwdFile),
-      workingDirectory: cwd,
-      environment: session.shellEnvironment,
-      includeParentEnvironment: false,
-    );
+    final Process process;
+    try {
+      process = await Process.start(
+        shell.executable,
+        shell.arguments(command, cwdFile),
+        workingDirectory: cwd,
+        environment: session.shellEnvironment,
+        includeParentEnvironment: false,
+      );
+    } on Object {
+      task.budgetLease?.release();
+      task.budgetLease = null;
+      tasks.remove(task.id);
+      rethrow;
+    }
     task.process = process;
     unawaited(process.stdin.close().catchError((_) {}));
     final sink = File(task.outputFile).openWrite(mode: FileMode.append);
     final output = ProcessOutput(process, sink.add, sink.add);
     _started(task);
+    _bindToOwner(task);
     final timer = limit == null
         ? null
         : Timer(limit, () {
@@ -241,17 +318,46 @@ class TaskManager {
     );
     task
       ..process = command.process
-      ..backgrounded = false;
+      ..backgrounded = false
+      ..ownerTaskId = command.ownerTaskId;
     command.registered = task;
     _started(task);
+    _bindToOwner(task);
     return task;
   }
 
   /// Takes on a command that was running in the foreground: its output so
   /// far and what follows go to its file.
   BackgroundTask adoptShell(ForegroundCommand command) {
+    final registered = command.registered;
+    var lease = registered?.budgetLease;
+    if (lease == null) {
+      // Take the budget slot before changing any state: a refusal leaves
+      // the foreground command exactly as it was (still foreground, no
+      // untracked background process).
+      lease = session.resourceBudget.tryAcquire(
+        kind: 'background',
+        ownerId: session.sessionId,
+        resourceKey: command.ownerTaskId == null
+            ? null
+            : 'task:${command.ownerTaskId}',
+      );
+      if (lease == null) {
+        throw ToolFailure(
+          'Background task refused: concurrency budget exhausted '
+          '(${session.resourceBudget.active}/'
+          '${session.resourceBudget.totalLimit}).',
+          result: {
+            'status': 'rejected',
+            'reason': 'resource_budget',
+            ...session.resourceBudget.snapshot().toJson(),
+          },
+        );
+      }
+    }
     final BackgroundTask task;
-    if (command.registered case final registered?) {
+    if (registered != null) {
+      registered.budgetLease ??= lease;
       task = registered..backgrounded = true;
       command.background(task);
       session.emitSystem('task_updated', {
@@ -265,10 +371,14 @@ class TaskManager {
         toolUseId: command.toolUseId,
         command: command.command,
       );
-      task.process = command.process;
+      task
+        ..process = command.process
+        ..ownerTaskId = command.ownerTaskId
+        ..budgetLease = lease;
       command.background(task);
       _started(task);
     }
+    _bindToOwner(task);
     session.emitSystem('background_tasks_changed', {
       'tasks': [
         for (final t in running) {'task_id': t.id},
@@ -319,6 +429,9 @@ class TaskManager {
     if (task.status.done && task._done.isCompleted) return;
     task.status = status;
     task.ended = DateTime.now();
+    task.budgetLease?.release();
+    task.budgetLease = null;
+    _unbindFromOwner(task);
     if (result != null) task.result = result;
     final callbacks = [...task.onFinished];
     task.onFinished.clear();
@@ -428,12 +541,14 @@ class ForegroundCommand {
     required this.command,
     required this.description,
     required this.toolUseId,
+    this.ownerTaskId,
   });
 
   final Process process;
   final String command;
   final String description;
   final String toolUseId;
+  final String? ownerTaskId;
 
   final StringBuffer stdout = StringBuffer();
   final StringBuffer stderr = StringBuffer();

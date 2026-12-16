@@ -160,6 +160,7 @@ ${_shellNote(session)}- ${_search(session)} Keep a search narrow (a folder, a fi
         description: description,
         cwd: context.cwd,
         toolUseId: context.toolUseId,
+        ownerTaskId: context.run.taskId,
         limit: Duration(
           milliseconds:
               (asInt(input['timeout']) ??
@@ -197,6 +198,7 @@ ${_shellNote(session)}- ${_search(session)} Keep a search narrow (a folder, a fi
       command: command,
       description: description,
       toolUseId: context.toolUseId,
+      ownerTaskId: context.run.taskId,
     );
     session.tasks.foreground[context.toolUseId] = running;
     // Shown as a task once it has gone on a while: one the user can send

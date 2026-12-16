@@ -25,6 +25,7 @@ import 'runaway_reminder.dart';
 import 'session.dart';
 import 'session_store.dart';
 import 'single_flight.dart';
+import 'task_orchestrator.dart';
 import 'transcript.dart';
 
 /// The tools an agent has, by name.
@@ -1597,10 +1598,10 @@ class AgentLoop {
                     );
                   } else {
                     ticket.abandon();
-                    output = await _execute(tool, input, context);
+                    output = await _executeBudgeted(tool, input, context);
                   }
                 } else {
-                  output = await _execute(tool, input, context);
+                  output = await _executeBudgeted(tool, input, context);
                 }
               case PermissionDeny(:final message, :final interrupt):
                 ticket?.abandon();
@@ -1750,15 +1751,45 @@ class AgentLoop {
     _Call call,
     SingleFlightWaiter<ToolOutput> ticket,
   ) async {
-    final outcome = await ticket.run((flightCancel) {
-      final sharedContext = ToolContext(
-        session: session,
-        run: run,
-        toolUseId: call.id,
-        cancel: flightCancel,
+    // Single-flight execution still needs a slot in the unified budget: all
+    // waiters of the same flight share one lease (one slot), and a flight
+    // that cannot get a slot is refused instead of bypassing the cap.
+    final lease = session.resourceBudget.tryAcquire(
+      kind: 'tool',
+      ownerId: session.sessionId,
+      // A tool running inside a delivery task is part of that task's one
+      // budget slot; outside a task the flight gets its own slot.
+      resourceKey: run.taskId == null
+          ? 'tool:${ticket.key}'
+          : 'task:${run.taskId}',
+    );
+    if (lease == null) {
+      ticket.abandon();
+      return ToolOutput.error(
+        'Concurrency budget exhausted '
+        '(${session.resourceBudget.active}/'
+        '${session.resourceBudget.totalLimit}).',
+        result: {
+          'status': 'rejected',
+          'reason': 'resource_budget',
+          ...session.resourceBudget.snapshot().toJson(),
+        },
       );
-      return _execute(tool, input, sharedContext);
-    });
+    }
+    final SingleFlightResult<ToolOutput> outcome;
+    try {
+      outcome = await ticket.run((flightCancel) {
+        final sharedContext = ToolContext(
+          session: session,
+          run: run,
+          toolUseId: call.id,
+          cancel: flightCancel,
+        );
+        return _execute(tool, input, sharedContext);
+      });
+    } finally {
+      lease.release();
+    }
     final participants = outcome.participants;
     // Every tool_use_id that received this Read observation is a valid
     // origin for evidence metadata, not only the one that ran it.
@@ -1805,7 +1836,6 @@ class AgentLoop {
     );
   }
 
-
   Future<void> _settleChangeOperation(
     ExecutionOperationHandle? handle, {
     bool isError = false,
@@ -1824,6 +1854,37 @@ class AgentLoop {
     } on Object {
       // Settlement failures are reflected by the tracker's fail-closed
       // flags; they never hide the tool result from the model.
+    }
+  }
+
+  Future<ToolOutput> _executeBudgeted(
+    Tool tool,
+    Map<String, Object?> input,
+    ToolContext context,
+  ) async {
+    final taskId = run.taskId;
+    if (taskId == null) return _execute(tool, input, context);
+    final lease = session.resourceBudget.tryAcquire(
+      kind: 'tool',
+      ownerId: session.sessionId,
+      resourceKey: 'task:$taskId',
+    );
+    if (lease == null) {
+      return ToolOutput.error(
+        'Concurrency budget exhausted '
+        '(${session.resourceBudget.active}/'
+        '${session.resourceBudget.totalLimit}).',
+        result: {
+          'status': 'rejected',
+          'reason': 'resource_budget',
+          ...session.resourceBudget.snapshot().toJson(),
+        },
+      );
+    }
+    try {
+      return await _execute(tool, input, context);
+    } finally {
+      lease.release();
     }
   }
 
@@ -2080,6 +2141,26 @@ class AgentLoop {
       }
     }
     final Map<String, Object?> response;
+    // While the user is asked, a task the run belongs to waits in
+    // waiting_input: its timeout is suspended, recovery keeps it open, and
+    // the task is not mistaken for closed or done.
+    final taskId = run.taskId;
+    var parked = false;
+    if (taskId != null) {
+      try {
+        parked = session.orchestrator.markWaitingInput(
+          taskId,
+          'permission:${tool.name}',
+        );
+      } on Object catch (error) {
+        // Without a durable waiting state, asking could race the task's
+        // timeout/recovery: fail closed instead of swallowing the error.
+        return PermissionDeny(
+          'Permission wait could not be recorded safely: $error',
+          reasonType: 'other',
+        );
+      }
+    }
     try {
       response = await context.cancel.guard(
         session.hostRequest('can_use_tool', {
@@ -2099,12 +2180,39 @@ class AgentLoop {
         }),
       );
     } on Cancelled {
+      if (parked) {
+        await _releasePermissionWait(taskId!, reason: 'permission cancelled');
+      }
       rethrow;
     } on Object catch (error) {
+      if (parked) {
+        final resumeError = await _releasePermissionWait(
+          taskId!,
+          reason: 'permission failed',
+        );
+        if (resumeError != null) {
+          return PermissionDeny(
+            'Permission wait could not be resumed safely: $resumeError',
+            reasonType: 'other',
+          );
+        }
+      }
       return PermissionDeny(
         'Permission could not be asked for: $error',
         reasonType: 'other',
       );
+    }
+    if (parked) {
+      final resumeError = await _releasePermissionWait(
+        taskId!,
+        reason: 'permission answered',
+      );
+      if (resumeError != null) {
+        return PermissionDeny(
+          'Permission wait could not be resumed safely: $resumeError',
+          reasonType: 'other',
+        );
+      }
     }
     if (response['behavior'] == 'allow') {
       _applyUpdates(asList(response['updatedPermissions']));
@@ -2126,6 +2234,32 @@ class AgentLoop {
       reasonType: 'user',
       interrupt: response['interrupt'] == true,
     );
+  }
+
+  /// Releases one permission wait and returns an error text when the
+  /// durable state could not be resumed (the task is then failed closed).
+  Future<String?> _releasePermissionWait(
+    String taskId, {
+    required String reason,
+  }) async {
+    try {
+      session.orchestrator.resumeInput(taskId, reason: reason);
+      return null;
+    } on Object catch (error) {
+      try {
+        final view = session.orchestrator.task(taskId);
+        await session.orchestrator.fail(
+          taskId: taskId,
+          code: OrchestrationFailureCode.stateError,
+          reason: 'permission wait state error: $error',
+          requesterId: view?.ownerId,
+          idempotencyKey: 'orch:wait-state-error:$taskId',
+        );
+      } on Object {
+        // The failure is still returned to the caller.
+      }
+      return '$error';
+    }
   }
 
   /// Applies what the user allowed from now on.

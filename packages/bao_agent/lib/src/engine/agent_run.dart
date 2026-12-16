@@ -16,6 +16,7 @@ class AgentRun {
     this.effort,
     this.readOnly = false,
     this.independent = false,
+    this.taskId,
     ReadFileState? readFiles,
   }) : _cwd = cwd ?? session.cwd,
        readFiles = readFiles ?? ReadFileState();
@@ -30,6 +31,10 @@ class AgentRun {
 
   /// The kind of subagent (`Explore`, `general-purpose`…).
   final String? agentType;
+
+  /// The orchestrated delivery task this run belongs to (AC4), shared with
+  /// host dispatch and its subagents; null for ordinary work.
+  String? taskId;
 
   /// Where its shell is: a `cd` in one command holds for the next.
   String get cwd => _cwd;
