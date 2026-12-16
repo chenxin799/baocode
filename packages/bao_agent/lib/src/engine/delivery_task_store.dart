@@ -9,20 +9,23 @@
 /// with kinds `created`, `transition`, `evidence` and `budget`. Every write
 /// takes a blocking exclusive file lock on `<file>.lock`, re-reads the latest
 /// state, validates the state-machine transition or idempotent replay, writes
-/// a temp file atomically and renames it over the main file, keeping the
-/// previous valid file as `.bak`.
+/// a temp file atomically and renames it over the main file, and keeps the
+/// latest complete atomic write in `.bak` (including a compacted snapshot).
 ///
 /// Recovery and rollback rules: files are never edited in place and rejected
 /// transitions append nothing; a phase has no general backward transition
 /// (only `verify -> running` for verifier-requested rework), and
 /// `deploying -> failed` is the terminal failure path with recovery evidence
-/// left to AC7. Corrupt lines are salvaged if the metadata is readable, or
-/// the last valid `.bak` is used when the main file has no readable metadata
-/// (rolls back to the last complete atomic write). Any recovery leaves
-/// `degraded` set (persisted in metadata) so completion stays fail-closed
-/// until the host consciously replaces the sidecar. A newer or unknown schema
-/// version is not trusted at all (`untrusted`), and writes are refused rather
-/// than overwriting it; there is no automatic schema downgrade.
+/// left to AC7. If the main file is damaged (corrupt line, unreadable or
+/// structure-invalid snapshot, missing snapshot base, conflicting events) a
+/// valid `.bak` is preferred, merging any valid newer event tail, and the
+/// recovered state stays `degraded` (persisted in metadata) so completion
+/// stays fail-closed. If no usable backup exists, reads degrade to the
+/// salvaged view with `writeBlocked` set and every write is refused
+/// (`store_corrupt`) so the damaged main is not overwritten with partial
+/// data. A newer or unknown schema version is not trusted at all
+/// (`untrusted`), and writes are refused rather than overwriting it; there is
+/// no automatic schema downgrade.
 ///
 /// Legacy bridge (#19): sessions with a `DeliveryLedger` host declaration or
 /// an active `/goal` but no state-machine record are migrated on resume (or
@@ -84,6 +87,7 @@ abstract final class DeliveryTaskErrorCode {
   static const taskTerminal = 'task_terminal';
   static const lockFailed = 'lock_failed';
   static const ioError = 'store_io_error';
+  static const storeCorrupt = 'store_corrupt';
 }
 
 class DeliveryTaskError implements Exception {
@@ -122,6 +126,7 @@ class DeliveryTaskStoreView {
     required this.untrusted,
     required this.schemaVersion,
     required this.duplicateEvents,
+    this.writeBlocked = false,
   });
 
   final Map<String, DeliveryTask> tasks;
@@ -131,6 +136,11 @@ class DeliveryTaskStoreView {
   final bool degraded;
   final List<String> issues;
   final bool untrusted;
+
+  /// True when the main file is damaged and no valid backup restores a
+  /// complete state; writes are refused so the damaged main is not
+  /// overwritten with partial data.
+  final bool writeBlocked;
   final int? schemaVersion;
   final int duplicateEvents;
 
@@ -229,6 +239,7 @@ class DeliveryTaskStore {
       degraded: state.degraded,
       issues: List.unmodifiable([...state.issues]),
       untrusted: state.untrusted,
+      writeBlocked: state.writeBlocked,
       schemaVersion: state.schemaVersion,
       duplicateEvents: state.duplicateEvents,
     );
@@ -834,9 +845,13 @@ class DeliveryTaskStore {
           'duplicate evidence reference ids with different content',
         );
       }
-      if (merged.length == task.evidenceRefs.length) {
+      final noChange = merged.length == task.evidenceRefs.length;
+      if (noChange && key == null && providedEventId == null) {
         return DeliveryTaskWriteResult(task: task, duplicate: true);
       }
+      // A no-op call that supplies an eventId/idempotencyKey still records
+      // the event so those identifiers are occupied and later different
+      // operations cannot silently reuse them.
       final seq = state.lastSeq + 1;
       final eventIdOut = providedEventId ?? newDeliveryId('evt');
       final updated = task.copyWith(
@@ -871,7 +886,7 @@ class DeliveryTaskStore {
       _persistUnlocked(state);
       return DeliveryTaskWriteResult(
         task: updated,
-        duplicate: false,
+        duplicate: noChange,
         eventId: eventIdOut,
       );
     });
@@ -1012,11 +1027,12 @@ class DeliveryTaskStore {
 
   // --- Legacy #19 bridge and migration -------------------------------------------
 
-  /// Migrates a session's legacy #19 task declaration or active goal into a
-  /// state-machine record if no record exists yet. Idempotent: a repeated
-  /// call creates nothing and returns the existing task/state. A legacy
-  /// session with no declaration and no active delivery goal is left alone
-  /// (no sidecar is created), so ordinary sessions stay ordinary.
+  /// Migrates a session's current legacy #19 task declaration or active goal
+  /// into a state-machine record, matching the current legacy record even
+  /// when earlier terminal tasks remain in the sidecar. Idempotent: a
+  /// repeated call returns the already-active matching task. A legacy session
+  /// with no declaration and no active delivery goal is left alone (no sidecar
+  /// is created), so ordinary sessions stay ordinary.
   DeliveryMigrationResult migrateLegacy(AgentSession session) {
     final state = _loadState();
     if (state.untrusted) {
@@ -1025,16 +1041,18 @@ class DeliveryTaskStore {
         issues: [...state.issues, 'delivery_state_untrusted'],
       );
     }
-    if (state.tasks.isNotEmpty) {
+    if (state.writeBlocked) {
       return DeliveryMigrationResult(
         migrated: false,
-        task: state.activeTask ?? state.taskList.last,
-        issues: List.unmodifiable(state.issues),
+        issues: [...state.issues, 'delivery_state_write_blocked'],
       );
     }
     final declaration = _readLegacyDeclaration(session);
     if (declaration != null) {
-      return _migrateDeclared(session, declaration, state.issues);
+      final ac = asText(declaration['acceptanceCriteria']);
+      if (ac != null) {
+        return _migrateDeclared(session, declaration, state.issues);
+      }
     }
     final goal = _activeLegacyGoal(session);
     if (goal != null && DeliveryLedger.hasActiveTask(session)) {
@@ -1044,6 +1062,31 @@ class DeliveryTaskStore {
       migrated: false,
       issues: List.unmodifiable(state.issues),
     );
+  }
+
+  DeliveryMigrationResult _cancelSupersededActive(
+    List<DeliveryTask> active,
+    String reason,
+  ) {
+    for (final task in active) {
+      if (task.isTerminal) continue;
+      try {
+        cancelTask(
+          taskId: task.taskId,
+          reason: reason,
+          actor: DeliveryActor.system,
+        );
+      } on DeliveryTaskError catch (error) {
+        if (error.code == DeliveryTaskErrorCode.taskTerminal) continue;
+        return DeliveryMigrationResult(
+          migrated: false,
+          issues: [error.code, error.message],
+        );
+      } on Object catch (error) {
+        return DeliveryMigrationResult(migrated: false, issues: ['$error']);
+      }
+    }
+    return const DeliveryMigrationResult(migrated: false);
   }
 
   DeliveryMigrationResult _migrateDeclared(
@@ -1056,6 +1099,29 @@ class DeliveryTaskStore {
       return DeliveryMigrationResult(
         migrated: false,
         issues: [...storeIssues, 'legacy_declaration_missing_ac'],
+      );
+    }
+    final state = _loadState();
+    final active = state.activeTasks;
+    for (final task in active) {
+      if (_legacyAcMatches(task.acceptanceCriteria, ac)) {
+        return DeliveryMigrationResult(
+          migrated: false,
+          task: task,
+          source: 'delivery-task',
+          issues: [...storeIssues],
+        );
+      }
+    }
+    final cancelled = _cancelSupersededActive(
+      active,
+      'superseded by legacy declaration migration',
+    );
+    if (cancelled.issues.isNotEmpty) {
+      return DeliveryMigrationResult(
+        migrated: false,
+        source: 'delivery-task',
+        issues: [...storeIssues, ...cancelled.issues],
       );
     }
     final now = _now();
@@ -1078,34 +1144,51 @@ class DeliveryTaskStore {
     final digest = _shortHash(
       '${session.sessionId}\u0000${normalizeDeliveryAc(ac)}',
     );
-    try {
-      final result = createTask(
-        acceptanceCriteria: ac,
-        userWords: lastUserPrompt(session) ?? ac,
-        idempotencyKey: 'legacy_declaration:$digest',
-        actor: DeliveryActor.system,
-        sessionId: session.sessionId,
-        taskId: 'legacy_${digest.substring(0, 16)}',
-        baseline: baseline,
-        worktree: worktree,
-        origin: 'declared',
-        migratedFrom: 'legacy_declaration',
-        evidenceRefs: evidenceRefs,
-        createdAt: now,
-      );
-      return DeliveryMigrationResult(
-        migrated: !result.duplicate,
-        task: result.task,
-        source: 'delivery-task',
-        issues: [...storeIssues, ...baseline.issues],
-      );
-    } on DeliveryTaskError catch (error) {
-      return DeliveryMigrationResult(
-        migrated: false,
-        source: 'delivery-task',
-        issues: [...storeIssues, error.code, error.message],
-      );
+    final baseKey = 'legacy_declaration:$digest';
+    for (var attempt = 0; attempt < 10; attempt++) {
+      final key = attempt == 0 ? baseKey : '$baseKey:attempt:$attempt';
+      final candidateId = attempt == 0
+          ? 'legacy_${digest.substring(0, 16)}'
+          : 'legacy_${digest.substring(0, 12)}_$attempt';
+      try {
+        final result = createTask(
+          acceptanceCriteria: ac,
+          userWords: lastUserPrompt(session) ?? ac,
+          idempotencyKey: key,
+          actor: DeliveryActor.system,
+          sessionId: session.sessionId,
+          taskId: candidateId,
+          baseline: baseline,
+          worktree: worktree,
+          origin: 'declared',
+          migratedFrom: 'legacy_declaration',
+          evidenceRefs: evidenceRefs,
+          createdAt: now,
+        );
+        if (result.task.isTerminal) continue;
+        return DeliveryMigrationResult(
+          migrated: !result.duplicate,
+          task: result.task,
+          source: 'delivery-task',
+          issues: [...storeIssues, ...baseline.issues],
+        );
+      } on DeliveryTaskError catch (error) {
+        if (error.code == DeliveryTaskErrorCode.idempotencyConflict &&
+            attempt < 9) {
+          continue;
+        }
+        return DeliveryMigrationResult(
+          migrated: false,
+          source: 'delivery-task',
+          issues: [...storeIssues, error.code, error.message],
+        );
+      }
     }
+    return DeliveryMigrationResult(
+      migrated: false,
+      source: 'delivery-task',
+      issues: [...storeIssues, 'legacy_declaration_migration_attempts_exhausted'],
+    );
   }
 
   DeliveryMigrationResult _migrateGoal(
@@ -1114,6 +1197,63 @@ class DeliveryTaskStore {
     String? recordUuid,
     List<String> storeIssues,
   ) {
+    final state = _loadState();
+    final active = state.activeTasks;
+    final matching = [
+      for (final task in active)
+        if (_legacyAcMatches(task.acceptanceCriteria, condition)) task,
+    ];
+    final currentMatching = matching.isEmpty ? null : matching.last;
+    final sameRecord =
+        currentMatching == null ||
+        recordUuid == null ||
+        currentMatching.baseline.goalRecordUuid == recordUuid;
+    if (currentMatching != null &&
+        sameRecord &&
+        matching.length == active.length) {
+      return DeliveryMigrationResult(
+        migrated: false,
+        task: currentMatching,
+        source: 'goal',
+        issues: [...storeIssues],
+      );
+    }
+    final superseded = [
+      for (final task in active)
+        if (!matching.contains(task)) task,
+    ];
+    final cancelResult = _cancelSupersededActive(
+      superseded,
+      'superseded by legacy goal migration',
+    );
+    if (cancelResult.issues.isNotEmpty) {
+      return DeliveryMigrationResult(
+        migrated: false,
+        source: 'goal',
+        issues: [...storeIssues, ...cancelResult.issues],
+      );
+    }
+    if (currentMatching != null && sameRecord) {
+      return DeliveryMigrationResult(
+        migrated: false,
+        task: currentMatching,
+        source: 'goal',
+        issues: [...storeIssues],
+      );
+    }
+    if (currentMatching != null && !sameRecord) {
+      final replaced = _cancelSupersededActive(
+        matching,
+        'goal baseline replaced by a new goal record',
+      );
+      if (replaced.issues.isNotEmpty) {
+        return DeliveryMigrationResult(
+          migrated: false,
+          source: 'goal',
+          issues: [...storeIssues, ...replaced.issues],
+        );
+      }
+    }
     final now = _now();
     final chain = _sessionChain(session);
     final liveWorktree = DeliveryWorktree.resolve(session.cwd);
@@ -1156,6 +1296,8 @@ class DeliveryTaskStore {
           issues: const ['legacy_baseline_unavailable'],
           worktreeRoot: liveWorktree.root,
           worktreeVersion: 'legacy_unknown',
+          goalRecordUuid: recordUuid,
+          conditionDigest: _sha256(condition),
         );
       }
     } else {
@@ -1164,6 +1306,7 @@ class DeliveryTaskStore {
         issues: const ['legacy_baseline_unavailable'],
         worktreeRoot: liveWorktree.root,
         worktreeVersion: 'legacy_unknown',
+        conditionDigest: _sha256(condition),
       );
     }
     final ledgerRef = _legacyFileRef(
@@ -1175,34 +1318,83 @@ class DeliveryTaskStore {
     final digest = _shortHash(
       '${session.sessionId}\u0000${recordUuid ?? _sha256(condition)}',
     );
-    try {
-      final result = createTask(
-        acceptanceCriteria: condition,
-        userWords: lastUserPrompt(session) ?? condition,
-        idempotencyKey: 'legacy_goal:$digest',
-        actor: DeliveryActor.system,
-        sessionId: session.sessionId,
-        taskId: 'legacy_${digest.substring(0, 16)}',
-        baseline: baseline,
-        worktree: liveWorktree,
-        origin: 'goal',
-        migratedFrom: 'legacy_goal_state',
-        evidenceRefs: evidenceRefs,
-        createdAt: now,
-      );
-      return DeliveryMigrationResult(
-        migrated: !result.duplicate,
-        task: result.task,
-        source: 'goal',
-        issues: [...storeIssues, ...baseline.issues],
-      );
-    } on DeliveryTaskError catch (error) {
-      return DeliveryMigrationResult(
-        migrated: false,
-        source: 'goal',
-        issues: [...storeIssues, error.code, error.message],
-      );
+    final baseKey = 'legacy_goal:$digest';
+    for (var attempt = 0; attempt < 10; attempt++) {
+      final key = attempt == 0 ? baseKey : '$baseKey:attempt:$attempt';
+      final candidateId = attempt == 0
+          ? 'legacy_${digest.substring(0, 16)}'
+          : 'legacy_${digest.substring(0, 12)}_$attempt';
+      try {
+        final result = createTask(
+          acceptanceCriteria: condition,
+          userWords: lastUserPrompt(session) ?? condition,
+          idempotencyKey: key,
+          actor: DeliveryActor.system,
+          sessionId: session.sessionId,
+          taskId: candidateId,
+          baseline: baseline,
+          worktree: liveWorktree,
+          origin: 'goal',
+          migratedFrom: 'legacy_goal_state',
+          evidenceRefs: evidenceRefs,
+          createdAt: now,
+        );
+        if (result.task.isTerminal) continue;
+        return DeliveryMigrationResult(
+          migrated: !result.duplicate,
+          task: result.task,
+          source: 'goal',
+          issues: [...storeIssues, ...baseline.issues],
+        );
+      } on DeliveryTaskError catch (error) {
+        if (error.code == DeliveryTaskErrorCode.idempotencyConflict &&
+            attempt < 9) {
+          continue;
+        }
+        return DeliveryMigrationResult(
+          migrated: false,
+          source: 'goal',
+          issues: [...storeIssues, error.code, error.message],
+        );
+      }
     }
+    return DeliveryMigrationResult(
+      migrated: false,
+      source: 'goal',
+      issues: [...storeIssues, 'legacy_goal_migration_attempts_exhausted'],
+    );
+  }
+
+  /// Fail-closed check for the legacy edit gate: when legacy declaration/goal
+  /// is active but the state-machine record has no active matching task
+  /// (terminal or missing), edits are refused instead of proceeding on a
+  /// contradictory legacy view. Returns null when consistent or when no task
+  /// record exists yet (pre-migration legacy sessions stay unchanged).
+  String? legacyGateProblem(
+    AgentSession session,
+    String legacyAcceptanceCriteria,
+  ) {
+    final state = _loadState();
+    if (state.untrusted) return 'delivery state is untrusted';
+    if (state.writeBlocked) return 'delivery state needs recovery';
+    if (state.tasks.isEmpty) return null;
+    for (final task in state.activeTasks) {
+      if (_legacyAcMatches(task.acceptanceCriteria, legacyAcceptanceCriteria)) {
+        return null;
+      }
+    }
+    DeliveryTask? terminal;
+    for (final task in state.tasks.values) {
+      if (_legacyAcMatches(task.acceptanceCriteria, legacyAcceptanceCriteria)) {
+        terminal = task;
+      }
+    }
+    if (terminal != null && terminal.isTerminal) {
+      return 'delivery task ${terminal.taskId} is already terminal '
+          '(${terminal.phase.wire}) while the legacy declaration is active';
+    }
+    return 'delivery state has no active task matching the active legacy '
+        'declaration';
   }
 
   /// Compares the state-machine view with #19 legacy state so callers/tests
@@ -1212,6 +1404,7 @@ class DeliveryTaskStore {
     final state = _loadState();
     final issues = <String>[...state.issues];
     if (state.untrusted) issues.add('delivery_state_untrusted');
+    if (state.writeBlocked) issues.add('delivery_state_write_blocked');
     final active = state.activeTask;
     final declaration = _readLegacyDeclaration(session);
     final declarationAc = declaration == null
@@ -1243,7 +1436,42 @@ class DeliveryTaskStore {
       issues.add('legacy_declaration_missing');
     }
     if (active == null && legacyAc != null) {
-      issues.add('missing_state_machine_record');
+      final terminalMatches = state.tasks.values.where(
+        (task) =>
+            task.isTerminal &&
+            _legacyAcMatches(task.acceptanceCriteria, legacyAc),
+      );
+      issues.add(
+        terminalMatches.isNotEmpty
+            ? 'state_terminal_with_active_legacy'
+            : 'missing_state_machine_record',
+      );
+    }
+    if (goalActive &&
+        active != null &&
+        (active.origin == 'goal' ||
+            active.migratedFrom == 'legacy_goal_state')) {
+      final recordUuid = goal.recordUuid;
+      if (recordUuid != null &&
+          active.baseline.goalRecordUuid != recordUuid) {
+        issues.add('legacy_goal_record_mismatch');
+      }
+      if (recordUuid != null &&
+          active.baseline.usable &&
+          active.baseline.manifestDigest != null) {
+        final restored = GoalStateStore.load(
+          session: session,
+          condition: goal.condition,
+          goalRecordUuid: recordUuid,
+          chain: _sessionChain(session),
+        );
+        if (restored == null) {
+          issues.add('legacy_goal_state_unavailable');
+        } else if (manifestDigestFor(restored.baseline.files) !=
+            active.baseline.manifestDigest) {
+          issues.add('legacy_goal_baseline_mismatch');
+        }
+      }
     }
     return DeliveryBridgeReport(
       activeTask: active,
@@ -1323,15 +1551,23 @@ class DeliveryTaskStore {
   }
 
   void _requireWritable(_LoadedState state) {
-    if (!state.untrusted) return;
-    throw DeliveryTaskError(
-      DeliveryTaskErrorCode.storeUntrusted,
-      'delivery state cannot be trusted: ${state.issues.join('; ')}',
-      details: {
-        if (state.schemaVersion != null) 'schemaVersion': state.schemaVersion,
-        'issues': [...state.issues],
-      },
-    );
+    if (state.untrusted) {
+      throw DeliveryTaskError(
+        DeliveryTaskErrorCode.storeUntrusted,
+        'delivery state cannot be trusted: ${state.issues.join('; ')}',
+        details: {
+          if (state.schemaVersion != null) 'schemaVersion': state.schemaVersion,
+          'issues': [...state.issues],
+        },
+      );
+    }
+    if (state.writeBlocked) {
+      throw DeliveryTaskError(
+        DeliveryTaskErrorCode.storeCorrupt,
+        'delivery state is damaged with no usable backup; writes are refused',
+        details: {'issues': [...state.issues]},
+      );
+    }
   }
 
   _LoadedState _loadState() {
@@ -1362,88 +1598,129 @@ class DeliveryTaskStore {
           'unsupported_schema_version: ${parsedMain.unsupportedVersion}',
         );
     }
-    _ParsedFile? chosen;
-    var degraded = false;
-    var mainWasValid = false;
-    final issues = <String>[];
     if (parsedMain != null && parsedMain.meta != null) {
-      chosen = parsedMain;
-      if (parsedMain.corruptLines > 0) {
-        degraded = true;
-        issues.add(
-          '${parsedMain.corruptLines} corrupt line(s) skipped in '
-          'delivery state file',
-        );
-      } else {
-        mainWasValid = true;
-      }
-    } else {
-      final backup = File('$file.bak');
-      List<int>? backupBytes;
-      try {
-        if (backup.existsSync()) backupBytes = backup.readAsBytesSync();
-      } on FileSystemException {
-        backupBytes = null;
-      }
-      if (backupBytes != null &&
-          backupBytes.length <= maxDeliveryStateFileBytes * 8) {
-        final parsedBackup = _parseFileBytes(backupBytes);
-        if (parsedBackup.unsupportedVersion != null) {
-          return _LoadedState()
-            ..degraded = true
-            ..untrusted = true
-            ..schemaVersion = parsedBackup.unsupportedVersion
-            ..issues.add(
-              'unsupported_schema_version: ${parsedBackup.unsupportedVersion}',
-            );
-        }
-        if (parsedBackup.meta != null) {
-          chosen = parsedBackup;
-          degraded = true;
-          issues.add('delivery state file was unreadable; recovered from backup');
-          final corrupt = parsedMain?.corruptLines ?? 0;
-          if (corrupt > 0) {
-            issues.add('main delivery state had $corrupt corrupt line(s)');
-          }
-          if (parsedBackup.corruptLines > 0) {
-            issues.add(
-              'backup delivery state had ${parsedBackup.corruptLines} '
-              'corrupt line(s)',
-            );
-          }
-        }
-      }
-      if (chosen == null) {
-        final state = _LoadedState()
+      final meta = asMap(parsedMain.meta);
+      final metaSession = asText(meta['sessionId']);
+      if (sessionId != null && metaSession != sessionId) {
+        return _LoadedState()
           ..degraded = true
-          ..mainWasValid = false;
-        final corrupt = parsedMain?.corruptLines ?? 0;
-        state.issues.add(
-          corrupt > 0
-              ? 'delivery state file was corrupted ($corrupt corrupt line(s)) '
-                    'and no usable backup exists; started with no tasks'
-              : 'delivery state file had no readable metadata; started with '
-                    'no tasks',
-        );
-        return state;
+          ..untrusted = true
+          ..meta = meta
+          ..schemaVersion = deliveryTaskSchemaVersion
+          ..issues.add('delivery state metadata does not match this session');
       }
     }
-    final meta = asMap(chosen.meta);
-    final metaSession = asText(meta['sessionId']);
-    if (sessionId != null && metaSession != sessionId) {
-      return _LoadedState()
-        ..degraded = true
-        ..untrusted = true
-        ..meta = meta
-        ..schemaVersion = deliveryTaskSchemaVersion
-        ..issues.add('delivery state metadata does not match this session');
+    _LoadedState? mainState;
+    if (parsedMain != null && parsedMain.meta != null) {
+      mainState = _stateFromParsed(parsedMain, fromBackup: false);
+    }
+    if (mainState != null && !mainState.damaged) return mainState;
+
+    _ParsedFile? parsedBackup;
+    var backupRead = false;
+    List<int>? backupBytes;
+    try {
+      final backup = File('$file.bak');
+      if (backup.existsSync() &&
+          backup.lengthSync() <= maxDeliveryStateFileBytes * 8) {
+        backupBytes = backup.readAsBytesSync();
+        backupRead = true;
+      }
+    } on FileSystemException {
+      backupBytes = null;
+    }
+    if (backupRead && backupBytes != null) {
+      parsedBackup = _parseFileBytes(backupBytes);
+      if (parsedBackup.unsupportedVersion != null) {
+        return _LoadedState()
+          ..degraded = true
+          ..untrusted = true
+          ..schemaVersion = parsedBackup.unsupportedVersion
+          ..issues.add(
+            'unsupported_schema_version: ${parsedBackup.unsupportedVersion}',
+          );
+      }
+    }
+    _LoadedState? backupState;
+    if (parsedBackup != null && parsedBackup.meta != null) {
+      final backupMeta = asMap(parsedBackup.meta);
+      final backupSession = asText(backupMeta['sessionId']);
+      if (sessionId == null || backupSession == sessionId) {
+        final candidate = _stateFromParsed(parsedBackup, fromBackup: true);
+        if (!candidate.untrusted && !candidate.damaged) {
+          backupState = candidate;
+        } else if (mainState == null && !candidate.untrusted) {
+          backupState = candidate..writeBlocked = true;
+        }
+      }
+    }
+    if (backupState != null && backupState.writeBlocked) {
+      backupState.degraded = true;
+      backupState.issues.add(
+        'delivery state backup was partially damaged; writes blocked',
+      );
+      return backupState;
+    }
+    if (backupState != null && !backupState.writeBlocked) {
+      if (parsedMain != null && parsedMain.meta != null) {
+        _mergeMainTail(backupState, parsedMain);
+      }
+      backupState.degraded = true;
+      backupState.mainWasValid = false;
+      if (mainState != null) {
+        for (final issue in mainState.issues) {
+          if (!backupState.issues.contains(issue)) {
+            backupState.issues.add(issue);
+          }
+        }
+      }
+      final mainCorrupt = parsedMain?.corruptLines ?? 0;
+      final mainIssue = mainState != null
+          ? (mainState.hadSnapshotFailure
+                ? 'delivery state snapshot was unreadable'
+                : (mainCorrupt > 0
+                      ? 'main delivery state had $mainCorrupt corrupt line(s)'
+                      : 'main delivery state had an invalid record'))
+          : (mainCorrupt > 0
+                ? 'main delivery state had $mainCorrupt corrupt line(s)'
+                : 'delivery state file had no readable metadata');
+      backupState.issues.add('$mainIssue; recovered from backup');
+      return backupState;
+    }
+    if (mainState != null) {
+      mainState.degraded = true;
+      mainState.writeBlocked = true;
+      mainState.mainWasValid = false;
+      mainState.issues.add(
+        mainState.hadSnapshotFailure
+            ? 'delivery state snapshot was unreadable and no usable backup '
+                  'exists; writes blocked'
+            : 'delivery state had corrupt data and no usable backup exists; '
+                  'writes blocked',
+      );
+      return mainState;
     }
     final state = _LoadedState()
+      ..degraded = true
+      ..writeBlocked = true
+      ..mainWasValid = false;
+    final corrupt = parsedMain?.corruptLines ?? 0;
+    state.issues.add(
+      corrupt > 0
+          ? 'delivery state file was corrupted ($corrupt corrupt line(s)) '
+                'and no usable backup exists; started with no tasks'
+          : 'delivery state file had no readable metadata; started with '
+                'no tasks',
+    );
+    return state;
+  }
+
+  _LoadedState _stateFromParsed(_ParsedFile parsed, {required bool fromBackup}) {
+    final meta = asMap(parsed.meta);
+    final state = _LoadedState()
       ..meta = meta
-      ..degraded = degraded
-      ..issues.addAll(issues)
-      ..mainWasValid = mainWasValid
-      ..schemaVersion = deliveryTaskSchemaVersion;
+      ..schemaVersion = deliveryTaskSchemaVersion
+      ..mainWasValid = !fromBackup && parsed.corruptLines == 0;
     if (meta['degraded'] == true) {
       state.degraded = true;
       final saved = meta['issues'];
@@ -1455,17 +1732,35 @@ class DeliveryTaskStore {
         }
       }
     }
-    if (chosen.corruptLines > 0) {
+    if (parsed.corruptLines > 0) {
       state.degraded = true;
-      final msg =
-          '${chosen.corruptLines} corrupt line(s) skipped in '
-          'delivery state file';
-      if (!state.issues.contains(msg)) state.issues.add(msg);
+      state.damaged = true;
+      state.issues.add(
+        '${parsed.corruptLines} corrupt line(s) skipped in '
+        'delivery state file',
+      );
     }
-    final issuesBefore = state.issues.length;
-    _replayEntries(state, chosen.entries);
-    if (state.issues.length > issuesBefore) state.mainWasValid = false;
+    _replayEntries(state, parsed.entries);
+    if (state.hadSnapshotFailure ||
+        state.missingSnapshotBase ||
+        state.replayDamaged) {
+      state.damaged = true;
+      state.degraded = true;
+    }
+    if (state.damaged) state.mainWasValid = false;
     return state;
+  }
+
+  void _mergeMainTail(_LoadedState state, _ParsedFile mainParsed) {
+    for (final entry in mainParsed.entries) {
+      if (entry['type'] != 'event') continue;
+      final seq = asInt(entry['seq']);
+      final id = asText(entry['id']);
+      if (seq == null || id == null) continue;
+      if (seq <= state.lastSeq) continue;
+      if (state.eventFingerprints.containsKey(id)) continue;
+      _replayEvent(state, entry);
+    }
   }
 
   void _persistUnlocked(_LoadedState state) {
@@ -1526,14 +1821,15 @@ class DeliveryTaskStore {
     final target = File(file);
     try {
       target.parent.createSync(recursive: true);
-      if (state.mainWasValid && target.existsSync()) {
-        try {
-          _atomicWriteBytes('$file.bak', target.readAsBytesSync());
-        } on FileSystemException {
-          // Best effort; the main write is still atomic.
-        }
-      }
       _atomicWriteBytes(file, bytes);
+      // Keep the backup as the latest complete atomic write, including a
+      // compacted snapshot; a corrupted snapshot/event line in main can then
+      // recover all tasks instead of reverting to an older pre-compaction log.
+      try {
+        _atomicWriteBytes('$file.bak', bytes);
+      } on FileSystemException {
+        // Best effort; the main write is still atomic and valid.
+      }
     } on FileSystemException catch (error) {
       throw DeliveryTaskError(
         DeliveryTaskErrorCode.ioError,
@@ -1582,7 +1878,12 @@ class _LoadedState {
   final List<String> issues = [];
   bool degraded = false;
   bool untrusted = false;
+  bool writeBlocked = false;
   bool mainWasValid = false;
+  bool damaged = false;
+  bool hadSnapshotFailure = false;
+  bool missingSnapshotBase = false;
+  bool replayDamaged = false;
   int duplicateEvents = 0;
   int lastSeq = 0;
   int? schemaVersion;
@@ -1598,12 +1899,14 @@ class _LoadedState {
   }
 
   DeliveryTask? get activeTask {
-    final active = [
-      for (final task in taskList)
-        if (!task.isTerminal) task,
-    ];
+    final active = activeTasks;
     return active.isEmpty ? null : active.last;
   }
+
+  List<DeliveryTask> get activeTasks => [
+    for (final task in taskList)
+      if (!task.isTerminal) task,
+  ];
 }
 
 class _ParsedFile {
@@ -1698,21 +2001,39 @@ void _replayEntries(_LoadedState state, List<Map<String, Object?>> entries) {
     if (entries[i]['type'] == 'snapshot') lastSnapshot = i;
   }
   var start = 0;
+  var appliedSnapshot = false;
   if (lastSnapshot >= 0) {
     if (_applySnapshot(state, entries[lastSnapshot])) {
+      appliedSnapshot = true;
       start = lastSnapshot + 1;
     } else {
       state.degraded = true;
+      state.hadSnapshotFailure = true;
       state.issues.add(
         'delivery state snapshot was unreadable; started with no tasks',
       );
       start = lastSnapshot + 1;
     }
   }
+  if (!appliedSnapshot && lastSnapshot < 0 && start < entries.length) {
+    final first = entries[start];
+    final firstSeq = asInt(first['seq']);
+    if (first['type'] == 'event' &&
+        firstSeq != null &&
+        firstSeq > 1) {
+      state.degraded = true;
+      state.missingSnapshotBase = true;
+      state.issues.add(
+        'delivery state events start at seq $firstSeq without a readable '
+        'snapshot',
+      );
+    }
+  }
   for (var i = start; i < entries.length; i++) {
     final entry = entries[i];
     if (entry['type'] != 'event') {
       state.degraded = true;
+      state.replayDamaged = true;
       state.issues.add('unexpected snapshot position in delivery state');
       continue;
     }
@@ -1791,12 +2112,14 @@ void _replayEvent(_LoadedState state, Map<String, Object?> event) {
       at == null ||
       seq == null) {
     state.degraded = true;
+    state.replayDamaged = true;
     state.issues.add('malformed delivery event; ignored');
     return;
   }
   final actor = DeliveryActor.fromWire(actorText);
   if (actor == null) {
     state.degraded = true;
+    state.replayDamaged = true;
     state.issues.add('delivery event $id has an unknown actor; ignored');
     return;
   }
@@ -1815,11 +2138,13 @@ void _replayEvent(_LoadedState state, Map<String, Object?> event) {
       return;
     }
     state.degraded = true;
+    state.replayDamaged = true;
     state.issues.add('conflicting duplicate event id $id; ignored');
     return;
   }
   if (seq <= state.lastSeq) {
     state.degraded = true;
+    state.replayDamaged = true;
     state.issues.add(
       'non-monotonic event sequence $seq <= ${state.lastSeq} ($id); ignored',
     );
@@ -1827,6 +2152,7 @@ void _replayEvent(_LoadedState state, Map<String, Object?> event) {
   }
   if (seq > state.lastSeq + 1) {
     state.degraded = true;
+    state.replayDamaged = true;
     state.issues.add(
       'delivery event sequence gap: expected ${state.lastSeq + 1}, got $seq',
     );
@@ -1841,6 +2167,7 @@ void _replayEvent(_LoadedState state, Map<String, Object?> event) {
         state.duplicateEvents++;
       } else {
         state.degraded = true;
+        state.replayDamaged = true;
         state.issues.add(
           'idempotency key conflict in delivery event $id; ignored',
         );
@@ -1865,6 +2192,7 @@ void _replayEvent(_LoadedState state, Map<String, Object?> event) {
   state.lastSeq = seq;
   if (!applied) {
     state.degraded = true;
+    state.replayDamaged = true;
     state.issues.add('invalid $kind event $id; ignored');
     return;
   }

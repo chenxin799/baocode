@@ -437,6 +437,9 @@ class DeliveryBaseline {
     List<String> issues = const ['legacy_baseline_unavailable'],
     String? worktreeRoot,
     String? worktreeVersion,
+    int? startIndex,
+    String? goalRecordUuid,
+    String? conditionDigest,
   }) => DeliveryBaseline(
     status: DeliveryBaselineStatus.unavailable,
     source: source,
@@ -445,6 +448,9 @@ class DeliveryBaseline {
         worktreeRoot == null || worktreeVersion == null
             ? null
             : DeliveryWorktree(root: worktreeRoot, version: worktreeVersion),
+    startIndex: startIndex,
+    goalRecordUuid: goalRecordUuid,
+    conditionDigest: conditionDigest,
     files: const {},
     truncated: false,
     issues: issues,

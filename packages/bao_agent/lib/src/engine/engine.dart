@@ -2106,17 +2106,23 @@ class AgentEngine {
           ? idempotencyKey!.trim()
           : 'declare:${session.sessionId}:${DateTime.now().microsecondsSinceEpoch}:'
                 '${randomId(8)}';
-      task = store
-          .createTask(
-            acceptanceCriteria: ac,
-            userWords: words,
-            idempotencyKey: key,
-            actor: DeliveryActor.host,
-            dependencies: dependencies,
-            origin: 'declared',
-            cwd: session.cwd,
-          )
-          .task;
+      final created = store.createTask(
+        acceptanceCriteria: ac,
+        userWords: words,
+        idempotencyKey: key,
+        actor: DeliveryActor.host,
+        dependencies: dependencies,
+        origin: 'declared',
+        cwd: session.cwd,
+      );
+      task = created.task;
+      if (created.duplicate && task.isTerminal) {
+        // Replaying a pre-clear idempotency key returns the already terminal
+        // task; do not resurrect a legacy declaration beside it, and clear
+        // any stale declaration left by a direct store cancellation.
+        DeliveryLedger.clearDeclaredTask(session);
+        writeDeclaration = false;
+      }
     }
     if (writeDeclaration) {
       DeliveryLedger.declareTask(
@@ -2128,13 +2134,48 @@ class AgentEngine {
     return task;
   }
 
+  /// Unified host entry for cancelling a delivery task: the state change and
+  /// a declared task's legacy declaration stay consistent. Direct store
+  /// cancellation is still guarded fail-closed by the edit gate.
+  DeliveryTask cancelDeliveryTask({
+    required String taskId,
+    required String reason,
+    DeliveryActor actor = DeliveryActor.host,
+    String? idempotencyKey,
+  }) {
+    final store = deliveryTaskStore;
+    final before = store.task(taskId);
+    if (before == null) {
+      throw DeliveryTaskError(
+        DeliveryTaskErrorCode.notFound,
+        'delivery task $taskId does not exist',
+      );
+    }
+    final result = store.cancelTask(
+      taskId: taskId,
+      reason: reason,
+      actor: actor,
+      idempotencyKey: idempotencyKey,
+    );
+    if (result.task.isTerminal &&
+        (before.origin == 'declared' ||
+            before.migratedFrom == 'legacy_declaration')) {
+      DeliveryLedger.clearDeclaredTask(session);
+    }
+    return result.task;
+  }
+
   /// Clears a task declared by [declareTask]; a `/goal` is unaffected. An
   /// active declared task is cancelled (terminal) rather than left active
-  /// without a declaration; completion never happens automatically.
+  /// without a declaration; completion never happens automatically. If the
+  /// state change cannot be made (for example a lock failure) the legacy
+  /// declaration is kept so both views stay consistent.
   void clearDeclaredTask() {
     try {
       final store = deliveryTaskStore;
-      final active = store.activeTask;
+      final view = store.load();
+      if (view.untrusted || view.writeBlocked) return;
+      final active = view.activeTask;
       if (active != null &&
           (active.origin == 'declared' ||
               active.migratedFrom == 'legacy_declaration')) {
@@ -2144,9 +2185,10 @@ class AgentEngine {
           actor: DeliveryActor.host,
         );
       }
+    } on DeliveryTaskError catch (error) {
+      if (error.code != DeliveryTaskErrorCode.taskTerminal) return;
     } on Object {
-      // A broken state store still clears the declaration; the task cannot
-      // auto-complete because it has no valid state record transition.
+      return;
     }
     DeliveryLedger.clearDeclaredTask(session);
   }
@@ -2154,6 +2196,19 @@ class AgentEngine {
   /// Sets [condition] as the session's goal: a Stop hook of the session's
   /// that checks it each time the agent would stop.
   void setGoal(String condition) {
+    // Re-setting the same goal while its state-machine task is active is
+    // idempotent: rewriting GoalStateStore with a new record/baseline here
+    // would diverge from the task's original baseline binding.
+    final activeGoalTask = deliveryTaskStore.activeTask;
+    if (session.goal != null &&
+        session.goal!.trim() == condition.trim() &&
+        activeGoalTask != null &&
+        (activeGoalTask.origin == 'goal' ||
+            activeGoalTask.migratedFrom == 'legacy_goal_state') &&
+        normalizeDeliveryAc(activeGoalTask.acceptanceCriteria) ==
+            normalizeDeliveryAc(sanitizeDeliveryText(condition))) {
+      return;
+    }
     session.goal = condition;
     session.goalSetAt = session.goalClock();
     session.goalChecks = 0;
@@ -2224,13 +2279,16 @@ class AgentEngine {
           // active scope); don't create a second contradicting task.
           return;
         }
-        if (normalizeDeliveryAc(active.acceptanceCriteria) ==
-            normalizeDeliveryAc(sanitizeDeliveryText(condition))) {
-          return;
-        }
+        final sameAc =
+            normalizeDeliveryAc(active.acceptanceCriteria) ==
+            normalizeDeliveryAc(sanitizeDeliveryText(condition));
+        final sameRecord =
+            recordUuid == null ||
+            active.baseline.goalRecordUuid == recordUuid;
+        if (sameAc && sameRecord) return;
         store.cancelTask(
           taskId: active.taskId,
-          reason: 'superseded by a new goal',
+          reason: sameAc ? 'goal baseline replaced' : 'superseded by a new goal',
           actor: DeliveryActor.host,
         );
       }

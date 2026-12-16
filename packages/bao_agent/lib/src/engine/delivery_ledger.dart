@@ -26,6 +26,7 @@ import 'package:path/path.dart' as p;
 import '../util/ids.dart';
 import '../util/json.dart';
 import 'agent_run.dart';
+import 'delivery_task_store.dart';
 import 'risk_test_matrix.dart';
 import 'session.dart';
 
@@ -996,6 +997,15 @@ class DeliveryLedger {
     final ledger = await forSession(session, cwd: cwd);
     if (ledger == null) {
       return const DeliveryGateResult.allowed(null);
+    }
+    final stateProblem = DeliveryTaskStore.forSession(
+      session,
+    ).legacyGateProblem(session, ledger.taskAcceptanceCriteria);
+    if (stateProblem != null) {
+      return DeliveryGateResult.rejected(
+        'Delivery state gate closed: $stateProblem. Re-declare, migrate or '
+        'clear the task consistently before mutating files.',
+      );
     }
     return ledger._beforeMutation(
       run: run,
