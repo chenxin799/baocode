@@ -900,10 +900,10 @@ class _WorktreeWatchHub {
     };
     final isCreateOrMove =
         event is FileSystemCreateEvent || event is FileSystemMoveEvent;
-    final candidates = <({String path, bool? isDir})>[
-      (path: event.path, isDir: eventIsDirectory),
+    final candidates = <({String path, bool? isDir, bool isSource})>[
+      (path: event.path, isDir: eventIsDirectory, isSource: true),
       if (event is FileSystemMoveEvent && event.destination != null)
-        (path: event.destination!, isDir: eventIsDirectory),
+        (path: event.destination!, isDir: eventIsDirectory, isSource: false),
     ];
     for (final token in [..._tokens.values]) {
       token.events++;
@@ -922,7 +922,43 @@ class _WorktreeWatchHub {
       final rel = p.relative(absolute, from: root).replaceAll(r'\', '/');
       if (rel.isEmpty || isSkippedWorktreeRelativePath(rel)) continue;
       final type = FileSystemEntity.typeSync(absolute, followLinks: false);
-      for (final token in [..._tokens.values]) {
+      final isDeleteOrMoveAway = candidate.isSource &&
+          (event is FileSystemDeleteEvent || event is FileSystemMoveEvent);
+      final tokens = [..._tokens.values];
+      if (isDeleteOrMoveAway) {
+        final existingTokens = tokens
+            .where((token) => token.beforeDirRels.contains(rel))
+            .toList();
+        if (existingTokens.isNotEmpty) {
+          // Event-order lifecycle revocation: a delete/move-away of a
+          // directory that existed before the operation revokes its old
+          // known state and watcher generation unconditionally, even if by
+          // the time Dart processes the event a same-name recreated
+          // directory already exists (typeSync == directory). Later create
+          // / delete events for the path are therefore handled as a new
+          // directory lifecycle.
+          for (final token in tokens) {
+            token.recordPath(absolute);
+          }
+          for (final token in existingTokens) {
+            token.revokedDirRels.add(rel);
+          }
+          _revokeDirectoryPath(absolute);
+          if (type == FileSystemEntityType.directory) {
+            // Same-name recreation is already visible while the old
+            // delete/move-away event is processed; record it as a new
+            // directory lifecycle AFTER revoking the old state so its later
+            // deletion cannot be mistaken for the old directory's normal
+            // deletion.
+            for (final token in tokens) {
+              token.observedDirRels.add(rel);
+            }
+            unawaited(_attachDirectoryTree(absolute));
+          }
+          continue;
+        }
+      }
+      for (final token in tokens) {
         token.recordPath(absolute);
         final wasExistingDir = token.beforeDirRels.contains(rel);
         final wasCreatedDir = token.observedDirRels.contains(rel);

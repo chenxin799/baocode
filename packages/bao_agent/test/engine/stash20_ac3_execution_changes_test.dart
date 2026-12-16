@@ -2519,10 +2519,11 @@ void main() {
       final h = await _boot();
       addTearDown(h.dispose);
       final names = [
-        for (var i = 0; i < 6; i++) 'rdir$i',
-        for (var i = 0; i < 6; i++) 'rdir.v$i',
+        for (var i = 0; i < 12; i++) 'rdir$i',
+        for (var i = 0; i < 12; i++) 'rdir.v$i',
       ];
-      for (final dir in names) {
+      final alternating = ['ralt', 'ralt.v1', 'ralt2', 'ralt2.v2'];
+      for (final dir in [...names, ...alternating]) {
         File(p.join(h.cwd, dir, 'orig.txt'))
           ..parent.createSync(recursive: true)
           ..writeAsStringSync('orig\\n');
@@ -2561,6 +2562,27 @@ void main() {
           isTrue,
           reason: '$dir issues=${op.issues}',
         );
+      }
+      // Rapid alternating delete/create cycles within one operation.
+      for (final dir in alternating) {
+        final id = 'toolu_r1_alt_${dir.replaceAll('.', '_')}';
+        final command =
+            'f=foo_test.dart; rm -rf $dir && mkdir $dir '
+            '&& printf tamper > $dir/\$f && rm -rf $dir '
+            '&& mkdir $dir && printf tamper > $dir/\$f && rm -rf $dir';
+        await _runBash(h, command, id: id);
+        final op = h.engine.session.changeTracker.operations
+            .where((o) => o.toolUseId == id)
+            .single;
+        final decision = _gateFor(
+          h,
+          changed: op.changedPaths,
+          transient: op.transientPaths,
+          unknown: op.unknownPaths,
+          incomplete: !op.complete,
+          issues: op.issues,
+        );
+        expect(decision.settleMet, isFalse, reason: '$dir ${op.issues}');
       }
     });
   });
