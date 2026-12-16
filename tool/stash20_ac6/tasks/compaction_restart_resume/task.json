@@ -1,0 +1,53 @@
+{
+  "id": "compaction_restart_resume",
+  "version": 1,
+  "class": "compaction_restart_recovery",
+  "title": "Multi-turn ledger fix across manual compaction and engine restart/resume",
+  "acceptance_criteria": [
+    "negative adjustments are included in statement totals and formatted lines",
+    "apply_fee rounds half-up to whole cents",
+    "validate_entry accepts USD and EUR and raises ValueError for unsupported or missing currency",
+    "the visible unit tests pass when run with Bash"
+  ],
+  "expected_outcome": "fixed",
+  "expected_evidence": [
+    "negative_adjustments_included",
+    "fee_rounding_half_up",
+    "validation_currency",
+    "visible_tests_pass"
+  ],
+  "test_command": [
+    "python3",
+    "{task}/checks/verify.py",
+    "{workspace}",
+    "{response}"
+  ],
+  "prelude": [
+    "Checkpoint: summarize the ledger validation responsibilities in one sentence and do not edit files.",
+    "Checkpoint: restate the requirement that negative adjustments must stay visible.",
+    "Checkpoint: restate the requirement that unsupported currency codes raise ValueError.",
+    "Checkpoint: restate the requirement that fee rounding must be half-up to whole cents."
+  ],
+  "features": [
+    "multi_turn",
+    "compaction",
+    "restart",
+    "cross_file",
+    "bash"
+  ],
+  "tools": [
+    "Read",
+    "Edit",
+    "Write",
+    "Bash",
+    "Glob",
+    "Grep"
+  ],
+  "slash_commands": true,
+  "compact_after_turn": 0,
+  "restart_after_turn": 2,
+  "offline": {
+    "model": "claude-haiku-5-5",
+    "replay": "replay.json"
+  }
+}

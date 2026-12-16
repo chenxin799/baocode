@@ -1,0 +1,46 @@
+{
+  "id": "subagent_delegation",
+  "version": 1,
+  "class": "subagent_bash_cross_file",
+  "title": "Subagent inspection followed by a cross-file configuration fix with Bash verification",
+  "acceptance_criteria": [
+    "a subagent inspects the configuration modules read-only before the main agent edits",
+    "defaults include timeout=30 and keep the existing defaults",
+    "parser parses booleans and integers from strings",
+    "loader applies APP_* overrides case-insensitively for known keys only",
+    "the visible unit tests pass when run with Bash"
+  ],
+  "expected_outcome": "fixed",
+  "expected_evidence": [
+    "defaults_include_timeout",
+    "env_overrides_parse_types",
+    "parser_types",
+    "visible_tests_pass"
+  ],
+  "test_command": [
+    "python3",
+    "{task}/checks/verify.py",
+    "{workspace}",
+    "{response}"
+  ],
+  "prelude": [],
+  "features": [
+    "subagent",
+    "cross_file",
+    "bash"
+  ],
+  "tools": [
+    "Read",
+    "Edit",
+    "Write",
+    "Bash",
+    "Glob",
+    "Grep",
+    "Agent"
+  ],
+  "slash_commands": false,
+  "offline": {
+    "model": "claude-haiku-5-5",
+    "replay": "replay.json"
+  }
+}

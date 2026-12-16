@@ -1,0 +1,1 @@
+`format_cents` in `src/money.py` puts the minus sign after the currency symbol for negative amounts. Fix it so negative amounts are formatted as `-$1.25` and `-EUR0.05`, keep positive formatting unchanged, and run the tests.

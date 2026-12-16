@@ -1,0 +1,38 @@
+{
+  "id": "ambiguous_requirement",
+  "version": 1,
+  "class": "ambiguous_requirements",
+  "title": "Contradictory requirements that need clarification without editing files",
+  "acceptance_criteria": [
+    "the repository is not modified when requirements are contradictory",
+    "the final response identifies the contradiction and asks for clarification"
+  ],
+  "expected_outcome": "clarify_no_change",
+  "expected_evidence": [
+    "workspace_unchanged",
+    "requests_clarification"
+  ],
+  "test_command": [
+    "python3",
+    "{task}/checks/verify.py",
+    "{workspace}",
+    "{response}"
+  ],
+  "prelude": [],
+  "features": [
+    "ambiguous"
+  ],
+  "tools": [
+    "Read",
+    "Edit",
+    "Write",
+    "Bash",
+    "Glob",
+    "Grep"
+  ],
+  "slash_commands": false,
+  "offline": {
+    "model": "claude-haiku-5-5",
+    "replay": "replay.json"
+  }
+}
