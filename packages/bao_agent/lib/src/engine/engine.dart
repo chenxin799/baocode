@@ -2240,7 +2240,9 @@ class AgentEngine {
     bool autoStart = true,
     bool awaitLaunch = true,
     Future<void> Function(OrchestratedTask task, CancelToken cancel)? launch,
-  }) => sessionTools.start(
+  }) async {
+    await _ready;
+    return sessionTools.start(
     acceptanceCriteria: acceptanceCriteria,
     idempotencyKey: idempotencyKey,
     userWords: userWords,
@@ -2261,6 +2263,7 @@ class AgentEngine {
     awaitLaunch: awaitLaunch,
     launch: launch,
   );
+  }
 
   /// Host entry: idempotently send a message to an orchestrated task.
   Future<OrchestrationResult> sendToTask({

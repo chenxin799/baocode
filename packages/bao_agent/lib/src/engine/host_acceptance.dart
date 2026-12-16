@@ -725,41 +725,24 @@ class HostAcceptanceTaskVerifier implements TaskVerifier {
   final bool allowFixtures;
   final DateTime? _now;
 
-  @override
-  Future<bool> verify(OrchestratedTask orchestrated, {String? reason}) async {
+  /// The evidence-bundle digest the verifier must bind its host verifier
+  /// run to for the task's current completion window (same digest definition
+  /// as the engine goal verifier path). Hosts/tests recording a real verifier
+  /// run use [evidenceDigestFor] before recording it.
+  Future<String> evidenceDigestFor(OrchestratedTask orchestrated) async =>
+      (await _prepare(orchestrated)).evidenceDigest;
+
+  Future<_PreparedTaskAcceptance> _prepare(
+    OrchestratedTask orchestrated, {
+    DateTime? now,
+  }) async {
     final task =
         DeliveryTaskStore.forSession(session).task(orchestrated.taskId) ??
         orchestrated.task;
     final cwd = orchestrated.worktreeRoot.trim().isEmpty
         ? session.cwd
         : orchestrated.worktreeRoot;
-    final at = (_now ?? DateTime.now()).toUtc();
-    final gate = HostAcceptanceGate(allowFixtures: allowFixtures, now: at);
-    final journal = HostEvidenceJournal.forSession(session).load();
-    if (journal.untrusted) return false;
-    final runs = [
-      for (final record in journal.records)
-        if (record.kind == HostEvidenceKind.verifierRun &&
-            record.taskId == task.taskId)
-          record,
-    ]..sort((a, b) => b.seq.compareTo(a.seq));
-    String? verifiedRunId;
-    for (final run in runs) {
-      final id = gate.verifiedVerifierRunId(
-        session: session,
-        task: task,
-        verifierRunId: run.id,
-        cwd: cwd,
-        independent: true,
-        requireMet: true,
-        now: at,
-      );
-      if (id != null) {
-        verifiedRunId = id;
-        break;
-      }
-    }
-    if (verifiedRunId == null) return false;
+    final gate = HostAcceptanceGate(allowFixtures: allowFixtures, now: now);
     final report = session.changeTracker.reportFor(
       taskId: task.taskId,
       worktreeRoot: cwd,
@@ -800,10 +783,62 @@ class HostAcceptanceTaskVerifier implements TaskVerifier {
           currentSnapshot.complete && task.baseline.usable,
       worktreeSnapshotUnavailable: !task.baseline.usable,
     );
+    final bundle = VerificationBundle.render(
+      assessment: assessment,
+      messages: session.store.apiMessages(),
+    );
+    final evidenceDigest = hostBundleDigestFor(
+      condition: task.acceptanceCriteria,
+      bundle: bundle,
+    );
+    return _PreparedTaskAcceptance(
+      task: task,
+      cwd: cwd,
+      assessment: assessment,
+      evidenceDigest: evidenceDigest,
+    );
+  }
+
+  @override
+  Future<bool> verify(OrchestratedTask orchestrated, {String? reason}) async {
+    final at = (_now ?? DateTime.now()).toUtc();
+    final prepared = await _prepare(orchestrated, now: at);
+    final task = prepared.task;
+    final cwd = prepared.cwd;
+    final gate = HostAcceptanceGate(allowFixtures: allowFixtures, now: at);
+    final journal = HostEvidenceJournal.forSession(session).load();
+    if (journal.untrusted) return false;
+    final runs = [
+      for (final record in journal.records)
+        if (record.kind == HostEvidenceKind.verifierRun &&
+            record.taskId == task.taskId)
+          record,
+    ]..sort((a, b) => b.seq.compareTo(a.seq));
+    HostEvidenceRecord? verifiedRecord;
+    VerifierRunReport? verifiedReport;
+    for (final run in runs) {
+      final record = gate.verifiedVerifierRunRecord(
+        session: session,
+        task: task,
+        verifierRunId: run.id,
+        cwd: cwd,
+        independent: true,
+        requireMet: true,
+        now: at,
+        expectedEvidenceDigest: prepared.evidenceDigest,
+      );
+      if (record == null) continue;
+      final report = VerifierRunReport.fromJson(record.facts['report']);
+      if (report == null) continue;
+      verifiedRecord = record;
+      verifiedReport = report;
+      break;
+    }
+    if (verifiedRecord == null || verifiedReport == null) return false;
     final outcome = gate.evaluate(
       session: session,
       cwd: cwd,
-      assessment: assessment,
+      assessment: prepared.assessment,
       verdict: VerifierVerdict(
         VerdictKind.met,
         reason: reason?.trim().isNotEmpty == true
@@ -811,11 +846,27 @@ class HostAcceptanceTaskVerifier implements TaskVerifier {
             : 'host acceptance verified task ${task.taskId}',
       ),
       verifierIndependent: true,
+      verifierRun: verifiedReport,
       task: task,
-      verifierRunId: verifiedRunId,
+      verifierRunId: verifiedRecord.id,
       requireVerifierRun: true,
+      expectedEvidenceDigest: prepared.evidenceDigest,
       now: at,
     );
     return outcome.decision.settleMet;
   }
+}
+
+class _PreparedTaskAcceptance {
+  const _PreparedTaskAcceptance({
+    required this.task,
+    required this.cwd,
+    required this.assessment,
+    required this.evidenceDigest,
+  });
+
+  final DeliveryTask task;
+  final String cwd;
+  final CompletionAssessment assessment;
+  final String evidenceDigest;
 }

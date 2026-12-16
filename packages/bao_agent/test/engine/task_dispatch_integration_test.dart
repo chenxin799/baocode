@@ -15,6 +15,96 @@ class _AllowVerifier implements TaskVerifier {
   Future<bool> verify(OrchestratedTask task, {String? reason}) async => true;
 }
 
+const _packageJson = '{"scripts":{"test":"node -e \\"process.exit(0)\\""}}';
+
+const _cleanVerifierReport = VerifierRunReport(
+  agentName: 'verifier',
+  readOnly: true,
+  cleanContext: true,
+  toolNames: [],
+  wrote: false,
+);
+
+void _appendTaskEdit(
+  Harness h,
+  String path,
+  String oldText,
+  String newText, {
+  required String id,
+}) {
+  h.engine.session.store.append({
+    'type': 'assistant',
+    'message': {
+      'role': 'assistant',
+      'content': [
+        {
+          'type': 'tool_use',
+          'id': id,
+          'name': 'Edit',
+          'input': {
+            'file_path': path,
+            'old_string': oldText,
+            'new_string': newText,
+          },
+        },
+      ],
+    },
+  });
+  h.engine.session.store.append({
+    'type': 'user',
+    'message': {
+      'role': 'user',
+      'content': [
+        {'type': 'tool_result', 'tool_use_id': id, 'content': 'Changed'},
+      ],
+    },
+    'toolUseResult': {
+      'filePath': path,
+      'oldString': oldText,
+      'newString': newText,
+      'originalFile': oldText,
+    },
+  });
+}
+
+void _appendTaskBash(
+  Harness h,
+  String command,
+  int exitCode,
+  String output, {
+  required String id,
+}) {
+  h.engine.session.store.append({
+    'type': 'assistant',
+    'message': {
+      'role': 'assistant',
+      'content': [
+        {
+          'type': 'tool_use',
+          'id': id,
+          'name': 'Bash',
+          'input': {'command': command},
+        },
+      ],
+    },
+  });
+  h.engine.session.store.append({
+    'type': 'user',
+    'message': {
+      'role': 'user',
+      'content': [
+        {'type': 'tool_result', 'tool_use_id': id, 'content': output},
+      ],
+    },
+    'toolUseResult': {
+      'stdout': output,
+      'stderr': '',
+      'exitCode': exitCode,
+      'interrupted': false,
+    },
+  });
+}
+
 void main() {
   late Harness? h;
   tearDown(() async {
@@ -876,22 +966,20 @@ void main() {
       launch: (_, _) async {},
     );
     final task = h!.engine.deliveryTaskStore.task('T_VERIFY_OK')!;
+    final verifier = h!.engine.taskOrchestrator.verifier!;
+    expect(verifier, isA<HostAcceptanceTaskVerifier>());
+    final digest = await (verifier as HostAcceptanceTaskVerifier)
+        .evidenceDigestFor(h!.engine.taskOrchestrator.task('T_VERIFY_OK')!);
     final run = HostFactRecorder.recordVerifierRun(
       session: h!.engine.session,
       cwd: h!.cwd,
       runId: 'vrun_host_port_1',
       task: task,
       verdict: const VerifierVerdict(VerdictKind.met, reason: 'checked'),
-      report: const VerifierRunReport(
-        agentName: 'verifier',
-        readOnly: true,
-        cleanContext: true,
-        toolNames: [],
-        wrote: false,
-      ),
+      report: _cleanVerifierReport,
       independent: true,
       fixture: true,
-      evidenceDigest: '',
+      evidenceDigest: digest,
     );
     expect(run, isNotNull);
     final accepted = await h!.engine.taskOrchestrator.accept(
@@ -900,6 +988,250 @@ void main() {
     );
     expect(accepted.status, 'accepted');
     expect(accepted.task!.phase, DeliveryPhase.accepted);
+  });
+
+  test('HostAcceptanceTaskVerifier accepts changed code + passing tests with '
+      'a real independent host verifier run bound to the current bundle '
+      'digest (High-1), while a stale digest run is rejected (Medium-1) and '
+      'the task baseline records its session startIndex (Medium-2)', () async {
+    h = await Harness.start(
+      files: {
+        'lib/foo.dart': 'int a() => 1;',
+        'package.json': _packageJson,
+      },
+    );
+    h!.model.script.add(Reply.text('ready'));
+    await h!.turn('boot');
+    // Evidence recorded before the task starts must not be audited as part
+    // of this task's window (Medium-2).
+    _appendTaskBash(
+      h!,
+      'npm test',
+      1,
+      'pre-task failure',
+      id: 'toolu_pre_task_failure',
+    );
+    final chainBefore = h!.engine.session.store.chain.length;
+    await h!.engine.startTask(
+      acceptanceCriteria: 'lib/foo.dart must contain 2 and npm tests pass',
+      idempotencyKey: 'changed-code-start',
+      taskId: 'T_CHANGED',
+      cwd: h!.cwd,
+      launch: (_, _) async {},
+    );
+    final orchestrator = h!.engine.taskOrchestrator;
+    final startedTask = h!.engine.deliveryTaskStore.task('T_CHANGED')!;
+    expect(startedTask.baseline.startIndex, chainBefore);
+    final path = p.join(h!.cwd, 'lib/foo.dart');
+    File(path).writeAsStringSync('int a() => 2;');
+    _appendTaskEdit(
+      h!,
+      path,
+      'int a() => 1;',
+      'int a() => 2;',
+      id: 'toolu_changed_edit',
+    );
+    _appendTaskBash(
+      h!,
+      'npm test',
+      0,
+      'All tests passed',
+      id: 'toolu_changed_test',
+    );
+    final verifier = orchestrator.verifier! as HostAcceptanceTaskVerifier;
+    final digest = await verifier.evidenceDigestFor(
+      orchestrator.task('T_CHANGED')!,
+    );
+    final run = HostFactRecorder.recordVerifierRun(
+      session: h!.engine.session,
+      cwd: h!.cwd,
+      runId: 'vrun_changed_real',
+      task: h!.engine.deliveryTaskStore.task('T_CHANGED')!,
+      verdict: const VerifierVerdict(VerdictKind.met, reason: 'checked 2'),
+      report: _cleanVerifierReport,
+      independent: true,
+      fixture: false,
+      evidenceDigest: digest,
+    );
+    expect(run, isNotNull);
+    final accepted = await orchestrator.accept(
+      taskId: 'T_CHANGED',
+      idempotencyKey: 'changed-code-accept',
+    );
+    expect(
+      accepted.status,
+      'accepted',
+      reason: '${accepted.message} ${accepted.task?.lastFailureCode}',
+    );
+    expect(accepted.task!.phase, DeliveryPhase.accepted);
+
+    // A valid run recorded for an earlier bundle cannot accept newer edits.
+    await h!.engine.startTask(
+      acceptanceCriteria: 'lib/foo.dart must contain 3 and npm tests pass',
+      idempotencyKey: 'stale-digest-start',
+      taskId: 'T_STALE',
+      cwd: h!.cwd,
+      checkConflicts: false,
+      launch: (_, _) async {},
+    );
+    final staleTask = h!.engine.deliveryTaskStore.task('T_STALE')!;
+    expect(staleTask.baseline.startIndex, isNotNull);
+    File(path).writeAsStringSync('int a() => 3;');
+    _appendTaskEdit(
+      h!,
+      path,
+      'int a() => 2;',
+      'int a() => 3;',
+      id: 'toolu_stale_edit_1',
+    );
+    _appendTaskBash(
+      h!,
+      'npm test',
+      0,
+      'All tests passed',
+      id: 'toolu_stale_test_1',
+    );
+    final oldDigest = await verifier.evidenceDigestFor(
+      orchestrator.task('T_STALE')!,
+    );
+    final staleRun = HostFactRecorder.recordVerifierRun(
+      session: h!.engine.session,
+      cwd: h!.cwd,
+      runId: 'vrun_stale_digest',
+      task: h!.engine.deliveryTaskStore.task('T_STALE')!,
+      verdict: const VerifierVerdict(VerdictKind.met, reason: 'stale'),
+      report: _cleanVerifierReport,
+      independent: true,
+      fixture: false,
+      evidenceDigest: oldDigest,
+    );
+    expect(staleRun, isNotNull);
+    File(path).writeAsStringSync('int a() => 4;');
+    _appendTaskEdit(
+      h!,
+      path,
+      'int a() => 3;',
+      'int a() => 4;',
+      id: 'toolu_stale_edit_2',
+    );
+    final rejected = await orchestrator.accept(
+      taskId: 'T_STALE',
+      idempotencyKey: 'stale-digest-accept',
+    );
+    expect(rejected.status, 'failed');
+    expect(
+      orchestrator.task('T_STALE')!.lastFailureCode,
+      OrchestrationFailureCode.verificationRejected,
+    );
+  });
+
+  test('production HostAcceptanceTaskVerifier rejects fixture and '
+      'non-independent verifier runs even with the current digest', () async {
+    h = await Harness.start(
+      files: {
+        'lib/foo.dart': 'int a() => 1;',
+        'package.json': _packageJson,
+      },
+    );
+    h!.model.script.add(Reply.text('ready'));
+    await h!.turn('boot');
+    await h!.engine.startTask(
+      acceptanceCriteria: 'lib/foo.dart must contain 2 and npm tests pass',
+      idempotencyKey: 'neg-fixture-start',
+      taskId: 'T_NEG_FIXTURE',
+      cwd: h!.cwd,
+      launch: (_, _) async {},
+    );
+    final orchestrator = h!.engine.taskOrchestrator;
+    final path = p.join(h!.cwd, 'lib/foo.dart');
+    File(path).writeAsStringSync('int a() => 2;');
+    _appendTaskEdit(
+      h!,
+      path,
+      'int a() => 1;',
+      'int a() => 2;',
+      id: 'toolu_neg_edit_1',
+    );
+    _appendTaskBash(
+      h!,
+      'npm test',
+      0,
+      'All tests passed',
+      id: 'toolu_neg_test_1',
+    );
+    final verifier = orchestrator.verifier! as HostAcceptanceTaskVerifier;
+    final fixtureDigest = await verifier.evidenceDigestFor(
+      orchestrator.task('T_NEG_FIXTURE')!,
+    );
+    final fixtureRun = HostFactRecorder.recordVerifierRun(
+      session: h!.engine.session,
+      cwd: h!.cwd,
+      runId: 'vrun_neg_fixture',
+      task: h!.engine.deliveryTaskStore.task('T_NEG_FIXTURE')!,
+      verdict: const VerifierVerdict(VerdictKind.met, reason: 'fixture'),
+      report: _cleanVerifierReport,
+      independent: true,
+      fixture: true,
+      evidenceDigest: fixtureDigest,
+    );
+    expect(fixtureRun, isNotNull);
+    final fixtureRejected = await orchestrator.accept(
+      taskId: 'T_NEG_FIXTURE',
+      idempotencyKey: 'neg-fixture-accept',
+    );
+    expect(fixtureRejected.status, 'failed');
+    expect(
+      orchestrator.task('T_NEG_FIXTURE')!.lastFailureCode,
+      OrchestrationFailureCode.verificationRejected,
+    );
+
+    await h!.engine.startTask(
+      acceptanceCriteria: 'lib/foo.dart must contain 3 and npm tests pass',
+      idempotencyKey: 'neg-nonindependent-start',
+      taskId: 'T_NEG_IND',
+      cwd: h!.cwd,
+      checkConflicts: false,
+      launch: (_, _) async {},
+    );
+    File(path).writeAsStringSync('int a() => 3;');
+    _appendTaskEdit(
+      h!,
+      path,
+      'int a() => 2;',
+      'int a() => 3;',
+      id: 'toolu_neg_edit_2',
+    );
+    _appendTaskBash(
+      h!,
+      'npm test',
+      0,
+      'All tests passed',
+      id: 'toolu_neg_test_2',
+    );
+    final nonIndDigest = await verifier.evidenceDigestFor(
+      orchestrator.task('T_NEG_IND')!,
+    );
+    final nonIndRun = HostFactRecorder.recordVerifierRun(
+      session: h!.engine.session,
+      cwd: h!.cwd,
+      runId: 'vrun_neg_nonind',
+      task: h!.engine.deliveryTaskStore.task('T_NEG_IND')!,
+      verdict: const VerifierVerdict(VerdictKind.met, reason: 'non-independent'),
+      report: _cleanVerifierReport,
+      independent: false,
+      fixture: false,
+      evidenceDigest: nonIndDigest,
+    );
+    expect(nonIndRun, isNotNull);
+    final nonIndRejected = await orchestrator.accept(
+      taskId: 'T_NEG_IND',
+      idempotencyKey: 'neg-nonindependent-accept',
+    );
+    expect(nonIndRejected.status, 'failed');
+    expect(
+      orchestrator.task('T_NEG_IND')!.lastFailureCode,
+      OrchestrationFailureCode.verificationRejected,
+    );
   });
 
   test('shared worktree concurrency is rejected by explicit-scope conflict '

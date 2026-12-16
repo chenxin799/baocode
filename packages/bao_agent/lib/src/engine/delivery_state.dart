@@ -376,6 +376,7 @@ class DeliveryBaseline {
   static DeliveryBaseline capture({
     required String cwd,
     required String source,
+    int? startIndex,
   }) {
     final worktree = DeliveryWorktree.resolve(cwd);
     final snapshot = snapshotWorktreeFiles(cwd);
@@ -383,6 +384,7 @@ class DeliveryBaseline {
       worktree: worktree,
       snapshot: snapshot,
       source: source,
+      startIndex: startIndex,
     );
   }
 

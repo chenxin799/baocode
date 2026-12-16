@@ -595,6 +595,7 @@ class TaskOrchestrator {
     DateTime Function()? clock,
     String? defaultOwnerId,
     this.verifier,
+    this.chainLength,
     bool autoRecover = true,
   }) : sessionId = sessionId ?? store.sessionId,
        file = file ?? orchestrationFileFor(store.file),
@@ -620,6 +621,7 @@ class TaskOrchestrator {
     clock: clock,
     defaultOwnerId: session.sessionId,
     verifier: verifier,
+    chainLength: () => session.store.chain.length,
     autoRecover: autoRecover,
   );
 
@@ -632,6 +634,7 @@ class TaskOrchestrator {
     DateTime Function()? clock,
     String? defaultOwnerId,
     TaskVerifier? verifier,
+    int? Function()? chainLength,
     bool autoRecover = true,
   }) => TaskOrchestrator(
     store: store,
@@ -641,6 +644,7 @@ class TaskOrchestrator {
     clock: clock,
     defaultOwnerId: defaultOwnerId,
     verifier: verifier,
+    chainLength: chainLength,
     autoRecover: autoRecover,
   );
 
@@ -650,6 +654,19 @@ class TaskOrchestrator {
   final ResourceBudget budget;
   final DateTime Function() clock;
   final String defaultOwnerId;
+
+  /// Current session chain length when the orchestrator is bound to an agent
+  /// session; captured into a new task baseline so acceptance only audits
+  /// the task's own window (not earlier conversation edits/tests).
+  final int? Function()? chainLength;
+
+  int? _baselineStartIndex() {
+    try {
+      return chainLength?.call();
+    } on Object {
+      return null;
+    }
+  }
 
   /// Trusted verification port; null in production until AC2 plugs in, in
   /// which case acceptance fails closed (`verifier_required`).
@@ -1027,6 +1044,7 @@ class TaskOrchestrator {
               : DeliveryBaseline.capture(
                   cwd: effectiveCwd,
                   source: 'orchestrator',
+                  startIndex: _baselineStartIndex(),
                 ));
       if (effectiveBaseline == null) {
         throw const OrchestrationError(
