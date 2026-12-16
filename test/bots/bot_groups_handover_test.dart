@@ -298,6 +298,72 @@ void main() {
     expect(lastNote(), contains('no longer in the group'));
   });
 
+  test('removed from the group by save(members:): the holder loses it, '
+      'goes to another who is free, and the one who passed it is told — as '
+      'when a bot is deleted', () {
+    final group = groups.save(name: 'g', members: [mia.id, leo.id, ann.id]);
+    groups.send(group.id, text: '@Mia 你先');
+    // Mia passes it to Leo; Leo holds it (not yet answered).
+    groups.turnEnded(group.id, mia.id, '<bot_say>好</bot_say>', next: 'Leo');
+    expect(groups.relay(group.id).holder, leo.id);
+    // The user (or the assistant, by the user's word) takes Leo out.
+    groups.save(id: group.id, name: 'g', members: [mia.id, ann.id]);
+    // The group's conversation goes to Ann, who is free; Leo's delivery is
+    // expired (gone), not missed or queued.
+    expect(groups.relay(group.id).holder, ann.id);
+    expect(of(group.id, 1, leo.id), 'expired');
+    expect(of(group.id, 1, ann.id), 'delivered');
+    expect(
+      lastNote(),
+      contains('Mia passed it to Leo, but Leo is no longer in the group'),
+    );
+    // Mia is told on her next turn: Leo did not take it and it went to Ann.
+    finish(group.id);
+    now = now.add(const Duration(minutes: 1));
+    groups.send(group.id, text: '@Mia 后来呢');
+    expect(
+      lastNote(),
+      contains('You handed the conversation to Leo, but they did not take it'),
+    );
+    expect(lastNote(), contains('it went to Ann instead'));
+    expect(lastNote(), contains('no longer in the group'));
+  });
+
+  test('kept waiting (no one free): told the target could not take it when '
+      'woken later; a plain pass after clears it', () {
+    final group = groups.save(name: 'g', members: [mia.id, leo.id, ann.id]);
+    final other = groups.save(name: '别处', members: [leo.id, mia.id]);
+    final third = groups.save(name: '别处2', members: [ann.id, mia.id]);
+    // Leo at work in 别处, Ann in 别处2; Mia answering g.
+    groups.send(other.id, text: '@Leo 一');
+    groups.send(third.id, text: '@Ann 二');
+    groups.send(group.id, text: '@Mia 你先');
+    groups.turnEnded(group.id, mia.id, '<bot_say>好</bot_say>', next: 'Leo');
+    // Nobody else free (Mia is at work on it here, Ann in 别处2): Leo keeps
+    // it, waiting; the handover is Mia's to be told of.
+    expect(groups.relay(group.id).holder, leo.id);
+    expect(notesTo(mia.id, 'You handed the conversation to Leo'), 0);
+    // Ann finishes in 别处2 (free); then Leo finishes in 别处: _caughtUp
+    // wakes Leo here, and his "handed to you" says it was kept because he
+    // could not take it then, and why.
+    groups.turnEnded(third.id, ann.id, '<bot_say>好</bot_say>');
+    groups.turnEnded(other.id, leo.id, '<bot_say>好</bot_say>');
+    expect(groups.relay(group.id).holder, leo.id);
+    expect(
+      lastNote(),
+      contains(
+        'Mia handed the conversation to you (it could not take it: it is '
+        'busy in "别处")',
+      ),
+    );
+    // Leo answers and hands it on to Ann (free, a plain pass): Leo's line
+    // for it has no stale "could not take it".
+    groups.turnEnded(group.id, leo.id, '<bot_say>嗯</bot_say>', next: 'Ann');
+    expect(groups.relay(group.id).holder, ann.id);
+    expect(lastNote(), contains('Leo handed the conversation to you'));
+    expect(lastNote(), isNot(contains('it could not take it')));
+  });
+
   test('a name not in the group: back to Mia, told who is — unchanged', () {
     final group = groups.save(name: 'g', members: [mia.id, leo.id]);
     groups.send(group.id, text: '@Mia 嗯');

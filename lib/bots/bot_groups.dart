@@ -608,6 +608,25 @@ class BotGroups extends ChangeNotifier {
       ];
       if (had.name != name) renamed = name;
       for (final gone in left) {
+        // It had the group's conversation passed to it, and is taken out
+        // before it took it: the one who passed it is told, and it goes
+        // to another who is free ([_instead]) — as when a bot is deleted
+        // ([_botsChanged]). The group as it is now (without it) is what
+        // _instead hands it on in; its deliveries are expired below
+        // ([_leave]), not marked missed or queued (missed: false).
+        final room = _rooms[group.id];
+        final holderGone =
+            room != null &&
+            room.holder == gone &&
+            (room.by == _By.passed || room.by == _By.instead);
+        if (holderGone) {
+          _instead(
+            group,
+            gone,
+            'is no longer in the group',
+            missed: false,
+          );
+        }
         _leave(group.id, gone);
       }
       if (joined.isNotEmpty) {
@@ -1288,15 +1307,22 @@ class BotGroups extends ChangeNotifier {
   /// - [Delivery.read]: the member answers in a turn told of it, for what
   ///   was shown it ([Delivery.delivered]) or whose conversation was
   ///   taken from it ([Delivery.missed]); never for a message it was only
-  ///   told of, not shown (that stays [Delivery.pending]) ([_answered]);
+  ///   told of, not shown (that stays [Delivery.pending] or
+  ///   [Delivery.queued]) ([_answered]);
   /// - [Delivery.missed]: the turn goes to another (or stops with no
   ///   passes left) before the member answers it, whether it was shown
-  ///   or only pending ([_missed]); a later turn shown it makes it
-  ///   [Delivery.delivered] again;
+  ///   or only pending/queued ([_missed]), or the member is lost (told
+  ///   of a turn and silent past `_lost`, or over [queueLimit]); a later
+  ///   turn shown it makes it [Delivery.delivered] again;
+  /// - [Delivery.queued]: the member was busy (answering a turn, here or
+  ///   elsewhere within `_lost`) when it was written or the turn went to
+  ///   another: it waits in its queue, shown delivered when free and its
+  ///   turn comes ([_wake]), never interrupting it where it is;
   /// - [Delivery.expired]: no turn of the member's was shown it in time
   ///   ([expiry] past its writing, or the member gone from the group), a
-  ///   [Delivery.pending] or [Delivery.delivered] one ([_sweepExpired],
-  ///   run at start, on each move, and as the deliveries are read).
+  ///   waiting one ([_sweepExpired], run at start, on each move, and as
+  ///   the deliveries are read; querying one of [receipts], [receipt],
+  ///   [memberReceipts] sweeps it too).
   ///
   /// Kept in [deliveriesFile] as each move is taken, and read again when
   /// the app starts ([_restoreDeliveries]): not what was only in memory.
@@ -1305,11 +1331,16 @@ class BotGroups extends ChangeNotifier {
   /// recipients, written as it moves; a line that does not read is
   /// skipped, and what it would have said stays as it was.
   ///
-  /// Bounded with [kept]: a message's deliveries are dropped once its
-  /// number is past the latest [kept] messages kept (its file's) and no
-  /// recipient's is still [waiting] (pending or delivered): a message not
-  /// yet shown keeps its [Delivery.pending], one past its time its
-  /// [Delivery.expired], never dropped as pending without an end.
+  /// Bounded with [kept] and [queueLimit]: a message's deliveries are
+  /// dropped once its number is past the latest [kept] messages kept (its
+  /// file's) and no recipient's is still [waiting] (pending, queued or
+  /// delivered): a message not yet shown keeps its [Delivery.pending] or
+  /// [Delivery.queued], one past its time its [Delivery.expired], never
+  /// dropped as pending without an end. What is still unshown it is
+  /// bounded too: past [queueLimit] unshown messages for a member, the
+  /// oldest are [Delivery.missed] for it (so an idle [Delivery.pending]
+  /// is bounded like [Delivery.queued]); past [expiry] the rest is
+  /// [Delivery.expired].
   Map<int, Map<String, DeliveryState>> receipts(String group) {
     _sweepId(group);
     return _deliveriesOf(group).view;
