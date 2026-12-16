@@ -90,7 +90,8 @@ void main() {
   }
 
   test('busy: passed to Leo busy elsewhere, goes to Ann; Mia (who passed '
-      'it) is told on her next turn, and Leo is missed, Ann delivered', () {
+      'it) is told on her next turn, and Leo is queued (away within _lost), '
+      'Ann delivered', () {
     final group = groups.save(name: 'g', members: [mia.id, leo.id, ann.id]);
     final other = groups.save(name: '别处', members: [leo.id, mia.id]);
     leoBusy(other.id);
@@ -103,9 +104,13 @@ void main() {
     // Mia is not told in the same beat (she is not woken with it): the
     // note of the handover waits on her next turn here.
     expect(notesTo(mia.id, 'did not take it'), 0);
-    // Leo did not take it: the messages it was meant for are missed for
-    // him, and Ann has them delivered.
-    expect(of(group.id, 1, leo.id), 'missed');
+    // Leo did not take it. AC2 semantics ruling (需求2/4: busy away within
+    // _lost -> queued, shown when free and its turn comes; only gone past
+    // _lost / stuck / failed / passes out -> missed): Leo was at work in
+    // 别处 within _lost, so it is queued for him (not missed as AC3 on
+    // AC1 assumed), and Ann has them delivered. Under AC1 alone this was
+    // 'missed'; the AC2 ruling is the later contract (see AC2 verdict §2/§3).
+    expect(of(group.id, 1, leo.id), 'queued');
     expect(of(group.id, 1, ann.id), 'delivered');
     // The holder ends its turn; the user speaks again, calling on Mia: her
     // next turn tells her Leo did not take it and it went to Ann.
@@ -125,17 +130,20 @@ void main() {
     expect(notesTo(mia.id, 'You handed the conversation to Leo'), 1);
   });
 
-  test('offline (at work elsewhere is lost): passed to Leo who is gone, '
-      'goes to Ann, Mia is told on her next turn; Leo missed, Ann delivered',
-      () {
+  test('offline (at work elsewhere past _lost): passed to Leo who is gone '
+      'from 别处, goes to Ann, Mia is told on her next turn; Leo missed, Ann '
+      'delivered', () {
     final group = groups.save(name: 'g', members: [mia.id, leo.id, ann.id]);
-    // Leo's turn in 别处 never answered (lost after 30s): it is gone from
-    // 别处, and cannot take 群 g when Mia passes it there.
+    // Leo's turn in 别处 never answered: silent past _lost (30s), so it is
+    // gone from 别处 and cannot take 群 g when Mia passes it there.
     final other = groups.save(name: '别处', members: [leo.id, mia.id]);
     leoBusy(other.id);
+    // Past _lost: its turn in 别处 is lost now, not merely busy (AC2 ruling:
+    // away within _lost is queued; gone past _lost is missed).
+    now = now.add(const Duration(seconds: 31));
     groups.send(group.id, text: '@Mia 你先');
     groups.turnEnded(group.id, mia.id, '<bot_say>好</bot_say>', next: 'Leo');
-    // Leo is busy in 别处 (its turn there is lost): Ann has it.
+    // Leo is lost in 别处 (its turn there is past _lost): Ann has it.
     expect(groups.relay(group.id).holder, ann.id);
     expect(lastNote(), contains('Mia passed it to Leo, but Leo is busy in "别处"'));
     expect(of(group.id, 1, leo.id), 'missed');
@@ -205,7 +213,7 @@ void main() {
     groups.send(group.id, text: '@Mia 你先');
     groups.turnEnded(group.id, mia.id, '<bot_say>好</bot_say>', next: 'Leo');
     // Nobody else free: it comes back to Mia who passed it (not to Leo, who
-    // is busy), and Leo's missed waits for a later turn to be delivered.
+    // is busy), and Leo's unshown waits in his queue.
     expect(groups.relay(group.id).holder, mia.id);
     // Mia is told at once why it is hers, and (the handed-out line) that
     // Leo did not take it and it came back to her.
@@ -219,9 +227,11 @@ void main() {
     );
     expect(lastNote(), contains('it came back to you'));
     expect(notesTo(mia.id, 'You handed the conversation to Leo'), 1);
-    // Leo was meant for it, did not take it: missed for him (pending or
-    // delivered both become missed on the way by).
-    expect(of(group.id, 1, leo.id), 'missed');
+    // Leo was meant for it, did not take it: busy within _lost away in 别处
+    // -> queued for him (AC2 ruling: busy/away -> queued, shown when free
+    // and its turn comes; only gone past _lost or stuck/failed/passes out
+    // -> missed). Under AC1 alone it was 'missed'; AC2 is the later contract.
+    expect(of(group.id, 1, leo.id), 'queued');
   });
 
   test('told once per turn: a failed handover is told once, and her next '
@@ -244,16 +254,18 @@ void main() {
   });
 
   test('the original sender looks the message up: Leo (the target) is '
-      'missed, Ann (who took it) delivered — in AC1\'s receipts', () {
+      'queued (away within _lost), Ann (who took it) delivered — in AC1\'s '
+      'receipts', () {
     final group = groups.save(name: 'g', members: [mia.id, leo.id, ann.id]);
     final other = groups.save(name: '别处', members: [leo.id, mia.id]);
     leoBusy(other.id);
     groups.send(group.id, text: '@Mia 你先');
     groups.turnEnded(group.id, mia.id, '<bot_say>好</bot_say>', next: 'Leo');
-    // AC1's per-recipient states for the user's message #1: missed for
-    // Leo (the target), delivered to Ann (it went to another who has it).
+    // AC1's per-recipient states for the user's message #1: queued for
+    // Leo (the target: busy in 别处 within _lost, AC2 ruling), delivered to
+    // Ann (it went to another who has it).
     final states = groups.receipt(group.id, 1);
-    expect(states[leo.id]!.state, Delivery.missed);
+    expect(states[leo.id]!.state, Delivery.queued);
     expect(states[ann.id]!.state, Delivery.delivered);
     // Mia's own message #2 (her reply) has no delivery for Mia herself.
     expect(groups.receipt(group.id, 2).containsKey(mia.id), isFalse);
