@@ -12,6 +12,7 @@ import '../kernel/prompt_suggestions.dart';
 import '../kernel/transcript.dart';
 import '../platform/native_path.dart';
 import '../remote/remote_location.dart';
+import '../resources/resource_registry.dart';
 import '../swarm/swarm_model.dart';
 import 'auto_keep_changes_setting.dart';
 import 'chat_feed.dart';
@@ -146,9 +147,34 @@ class ChatSession extends ChangeNotifier implements ChatFeed {
     ContextUsage? usage,
     this.quietAfterText = const Duration(seconds: 5),
     ChangeReviewOpener? openReview,
+    ResourceRegistry? resources,
   }) : kernels = kernels ?? KernelRegistry.all,
+       _resources = resources ?? ResourceRegistry.instance,
        _openReview =
            openReview ?? (reviewSupported ? ChangeReview.open : null) {
+    _resourceOwner = _resources.owner(
+      kind: 'session',
+      sessionId: kernelContext.resume?.id,
+      worktree: kernelContext.cwd,
+    );
+    _quietTimer = _resourceOwner.timer('quiet-after-text');
+    _cacheHandle = _resourceOwner.trackCache(
+      name: 'derived-projections',
+      readBytes: () => _derivedCacheBytes,
+      readEntries: () => _cache.length,
+      readMaxBytes: () => _derivedCacheMaxBytes,
+      readMaxEntries: () => _derivedCacheMaxEntries,
+      clear: () {
+        _cache.clear();
+        _derivedCacheBytes = 0;
+      },
+      trimToBytes: (target) {
+        final before = _derivedCacheBytes;
+        if (before <= target) return 0;
+        _invalidateAllDerived();
+        return before - _derivedCacheBytes;
+      },
+    );
     _transcript = Transcript(
       historyCount: historyCount,
       history: historyCount > 0 ? MockConversation.itemAt : null,
@@ -192,8 +218,14 @@ class ChatSession extends ChangeNotifier implements ChatFeed {
   List<String> openAgents = const [];
 
   late AgentKernel _kernel;
-  StreamSubscription<KernelEvent>? _subscription;
   late Transcript _transcript;
+  final ResourceRegistry _resources;
+  late final ResourceOwner _resourceOwner;
+  ResourceHandle? _kernelHandle;
+  ResourceHandle? _subscriptionHandle;
+  ResourceHandle? _cacheHandle;
+  final Map<String, ResourceHandle> _taskHandles = {};
+  late final ResourceTimer _quietTimer;
 
   /// Changes reported at or below this sequence were kept.
   int _keptSeq = -1;
@@ -203,15 +235,39 @@ class ChatSession extends ChangeNotifier implements ChatFeed {
   final Map<String, int> _keptPaths = {};
 
   void _connect(KernelDescriptor descriptor) {
-    _kernel = descriptor.create(kernelContext);
+    final kernel = _kernel = descriptor.create(kernelContext);
+    var kernelDisposed = false;
+    _kernelHandle = _resourceOwner.track(
+      kind: ResourceKind.client,
+      name: 'kernel:${descriptor.id}',
+      onDispose: () {
+        if (kernelDisposed) return;
+        kernelDisposed = true;
+        kernel.dispose();
+      },
+    );
     if ((_kernel, _openReview, kernelContext.cwd) case (
-      final WatchesEdits kernel,
+      final WatchesEdits editKernel,
       _?,
       _?,
     )) {
-      kernel.editWatch = _ReviewWatch(this);
+      editKernel.editWatch = _ReviewWatch(this);
     }
-    _subscription = _kernel.events.listen(_apply);
+    final subscription = kernel.events.listen(_apply);
+    _subscriptionHandle = _resourceOwner.track(
+      kind: ResourceKind.subscription,
+      name: 'kernel-events:${descriptor.id}',
+      onDispose: () => subscription.cancel(),
+    );
+    _syncOwnerIdentity();
+  }
+
+  void _syncOwnerIdentity() {
+    final id = sessionId;
+    if (id != null && _resourceOwner.sessionId != id) {
+      _resourceOwner.sessionId = id;
+    }
+    _resourceOwner.touch();
   }
 
   void _apply(KernelEvent event) {
@@ -223,6 +279,8 @@ class ChatSession extends ChangeNotifier implements ChatFeed {
       return;
     }
     if (event is KernelInfoChanged || _transcript.apply(event)) {
+      _syncOwnerIdentity();
+      if (event is TasksReported) _syncTaskResources();
       if (AutoKeepChangesSetting.current()) {
         _keptSeq = _transcript.lastSeq;
         _keptPaths.clear();
@@ -312,6 +370,17 @@ class ChatSession extends ChangeNotifier implements ChatFeed {
       _review = review
         ..session = sessionId
         ..addListener(_reviewChanged);
+      _resourceOwner.track(
+        kind: ResourceKind.derived,
+        name: 'change-review',
+        readBytes: () => review.changes.length * 128,
+        readEntries: () => review.changes.length,
+        onDispose: () {
+          review.removeListener(_reviewChanged);
+          review.dispose();
+          if (identical(_review, review)) _review = null;
+        },
+      );
       if (AutoKeepChangesSetting.current() && review.changes.isNotEmpty) {
         unawaited(review.keepAll());
       }
@@ -337,17 +406,16 @@ class ChatSession extends ChangeNotifier implements ChatFeed {
     }
   }
 
-  Timer? _quietTimer;
   bool _quiet = false;
 
   /// Times the quiet after the agent's text, anew on every change.
   void _timeQuiet() {
-    _quietTimer?.cancel();
+    _quietTimer.cancel();
     _quiet = false;
     if (!isStreaming || _last is! AssistantTextItem) return;
-    _quietTimer = Timer(quietAfterText, () {
+    _quietTimer.schedule(quietAfterText, () {
       _quiet = true;
-      notifyListeners();
+      if (!_disposed) notifyListeners();
     });
   }
 
@@ -446,6 +514,7 @@ class ChatSession extends ChangeNotifier implements ChatFeed {
       pendingInteraction == null &&
       !canStartPlan &&
       (tasks?.isEmpty ?? true) &&
+      _taskHandles.isEmpty &&
       !hasScheduledJobs &&
       !loadingHistory &&
       !loadingEarlier &&
@@ -492,8 +561,16 @@ class ChatSession extends ChangeNotifier implements ChatFeed {
 
   void setKernel(KernelDescriptor descriptor) {
     if (kernelLocked || descriptor.id == kernel.id) return;
-    unawaited(_subscription?.cancel());
-    _kernel.dispose();
+    final oldSubscription = _subscriptionHandle;
+    final oldKernel = _kernelHandle;
+    _subscriptionHandle = null;
+    _kernelHandle = null;
+    if (oldSubscription != null) unawaited(oldSubscription.close());
+    if (oldKernel != null) unawaited(oldKernel.close());
+    for (final handle in [..._taskHandles.values]) {
+      unawaited(handle.close());
+    }
+    _taskHandles.clear();
     _transcript = Transcript(
       changes: [for (final edit in _transcript.edits) edit.change],
       queuedInPlace: _queuedInPlace,
@@ -1264,6 +1341,9 @@ class ChatSession extends ChangeNotifier implements ChatFeed {
   final Map<Symbol, int> _derivedRevisions = {};
   int _derivedHits = 0;
   int _derivedComputes = 0;
+  int _derivedCacheBytes = 0;
+  static const int _derivedCacheMaxEntries = 16;
+  static const int _derivedCacheMaxBytes = 8 << 20;
 
   @visibleForTesting
   int get debugDerivedHits => _derivedHits;
@@ -1280,8 +1360,14 @@ class ChatSession extends ChangeNotifier implements ChatFeed {
   void _invalidateDerived(Iterable<Symbol> keys) {
     for (final key in keys) {
       _derivedRevisions[key] = (_derivedRevisions[key] ?? 0) + 1;
-      _cache.remove(key);
+      if (_cache.remove(key) case final removed?) {
+        _derivedCacheBytes -= removed.bytes;
+      }
     }
+    _cacheHandle?.update(
+      bytes: _derivedCacheBytes,
+      entries: _cache.length,
+    );
   }
 
   void _invalidateAllDerived() {
@@ -1289,6 +1375,8 @@ class ChatSession extends ChangeNotifier implements ChatFeed {
       _derivedRevisions[key] = (_derivedRevisions[key] ?? 0) + 1;
     }
     _cache.clear();
+    _derivedCacheBytes = 0;
+    _cacheHandle?.update(bytes: 0, entries: 0);
   }
 
   /// The number of the last image in the conversation (0 before any): a
@@ -1320,13 +1408,86 @@ class ChatSession extends ChangeNotifier implements ChatFeed {
         entry.revision == revision &&
         entry.workspace == workspace) {
       _derivedHits++;
+      _cacheHandle?.touch();
       return entry.value as T;
     }
     _derivedComputes++;
     final value = compute();
-    _cache[key] = _DerivedCacheEntry(value, revision, workspace);
+    final bytes = _estimateDerivedBytes(value);
+    if (entry != null) _derivedCacheBytes -= entry.bytes;
+    _cache[key] = _DerivedCacheEntry(value, revision, workspace, bytes);
+    _derivedCacheBytes += bytes;
+    _cacheHandle?.update(
+      bytes: _derivedCacheBytes,
+      entries: _cache.length,
+    );
     return value;
   }
+
+  static int _estimateDerivedBytes(Object? value, [int depth = 0]) {
+    if (depth > 4) return 32;
+    if (value == null) return 8;
+    if (value is String) return 16 + value.length * 2;
+    if (value is num || value is bool) return 8;
+    var bytes = 16;
+    if (value is Iterable) {
+      for (final item in value) {
+        bytes += _estimateDerivedBytes(item, depth + 1);
+      }
+      return bytes;
+    }
+    if (value is Map) {
+      for (final entry in value.entries) {
+        bytes += _estimateDerivedBytes(entry.key, depth + 1);
+        bytes += _estimateDerivedBytes(entry.value, depth + 1);
+      }
+      return bytes;
+    }
+    return 48;
+  }
+
+  /// Keeps background tasks at work visible to the resource registry, and
+  /// stops one when its owner is disposed while it still runs.
+  void _syncTaskResources() {
+    final running = <String, KernelTask>{};
+    for (final task in _transcript.tasks) {
+      if (task.background && task.status == CommandStatus.running) {
+        running[task.id] = task;
+      }
+    }
+    for (final id in [..._taskHandles.keys]) {
+      if (running.containsKey(id)) continue;
+      final handle = _taskHandles.remove(id);
+      if (handle != null) unawaited(handle.close());
+    }
+    for (final MapEntry(key: id, value: task) in running.entries) {
+      if (_taskHandles.containsKey(id)) continue;
+      final taskKernel = switch (_kernel) {
+        final RunsBackgroundTasks kernel => kernel,
+        _ => null,
+      };
+      _taskHandles[id] = _resourceOwner.track(
+        kind: ResourceKind.backgroundTask,
+        name: 'task:$id',
+        onDispose: () {
+          // Only dispose stops a task still running; a finished task's entry
+          // is dropped without asking the kernel to stop it again.
+          final stillRunning = _transcript.tasks.any(
+            (t) =>
+                t.id == task.id &&
+                t.background &&
+                t.status == CommandStatus.running,
+          );
+          if (stillRunning) taskKernel?.stopTask(task.id);
+        },
+      );
+    }
+  }
+
+  /// Resource ownership of this session, for diagnostics and tests.
+  ResourceOwner get resourceOwner => _resourceOwner;
+  OwnerSnapshot? get resourceSnapshot =>
+      _resources.snapshotOf(_resourceOwner);
 
   // --- Commands ---------------------------------------------------------------
 
@@ -1646,26 +1807,32 @@ class ChatSession extends ChangeNotifier implements ChatFeed {
 
   @override
   void dispose() {
+    if (_disposed) return;
     _disposed = true;
-    _cache.clear();
     draft.removeListener(_draftChanged);
     AutoKeepChangesSetting.changes?.removeListener(_autoKeepChanged);
-    _quietTimer?.cancel();
-    _review
-      ?..removeListener(_reviewChanged)
-      ..dispose();
-    unawaited(_subscription?.cancel());
-    _kernel.dispose();
+    // Release everything this conversation owns for real: the kernel event
+    // subscription, the quiet timer, the kernel client, background tasks,
+    // derived/ui caches and the change review.
+    unawaited(_resources.releaseOwner(_resourceOwner));
+    _cacheHandle = null;
+    _taskHandles.clear();
     super.dispose();
   }
 }
 
 class _DerivedCacheEntry {
-  const _DerivedCacheEntry(this.value, this.revision, this.workspace);
+  const _DerivedCacheEntry(
+    this.value,
+    this.revision,
+    this.workspace,
+    this.bytes,
+  );
 
   final Object value;
   final int revision;
   final String? workspace;
+  final int bytes;
 }
 
 /// What [session]'s agent tells of its edits as it makes them, for the

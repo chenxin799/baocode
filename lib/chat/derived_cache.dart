@@ -177,9 +177,14 @@ class ContentAddressedCache<V extends Object> {
   int get misses => _misses;
   int get evictions => _evictions;
 
+  /// Called whenever this cache is looked up or changed, so a resource
+  /// registry can keep its last activity current.
+  void Function()? onAccess;
+
   /// The value kept for [key], touched as most recently used; null when
   /// absent.
   V? get(ContentCacheKey key) {
+    onAccess?.call();
     final entry = _entries.remove(key);
     if (entry == null) {
       _misses++;
@@ -196,6 +201,7 @@ class ContentAddressedCache<V extends Object> {
   /// Keeps [value] for [key]. A value larger than [maxBytes] is not kept;
   /// an existing entry for [key] is replaced either way.
   void put(ContentCacheKey key, V value) {
+    onAccess?.call();
     final previous = _entries.remove(key);
     if (previous != null) _bytes -= previous.bytes;
     final bytes = sizeOf(value);
@@ -228,16 +234,17 @@ class ContentAddressedCache<V extends Object> {
   }
 
   /// Drops every entry derived in [scope]; returns how many went.
-  int invalidateScope(String scope) {
-    final keys = [
-      for (final key in _entries.keys)
-        if (key.scope == scope) key,
-    ];
-    return invalidateWhere(keys.contains);
+  int invalidateScope(String scope) => invalidateScopeWhere((s) => s == scope);
+
+  /// Drops every entry whose scope matches [test]; returns how many went.
+  int invalidateScopeWhere(bool Function(String scope) test) {
+    onAccess?.call();
+    return invalidateWhere((key) => test(key.scope));
   }
 
   /// Drops the entries whose key matches [test]; returns how many went.
   int invalidateWhere(bool Function(ContentCacheKey key) test) {
+    onAccess?.call();
     final keys = [
       for (final key in _entries.keys)
         if (test(key)) key,
@@ -247,6 +254,22 @@ class ContentAddressedCache<V extends Object> {
       _bytes -= removed.bytes;
     }
     return keys.length;
+  }
+
+  /// Evicts least recently used entries until at most [targetBytes] are
+  /// accounted; returns the bytes freed. Used when a shared budget trims
+  /// this cache.
+  int evictToBytes(int targetBytes) {
+    onAccess?.call();
+    final before = _bytes;
+    var target = targetBytes < 0 ? 0 : targetBytes;
+    while (_entries.isNotEmpty && _bytes > target) {
+      final oldest = _entries.keys.first;
+      final removed = _entries.remove(oldest)!;
+      _bytes -= removed.bytes;
+      _evictions++;
+    }
+    return before - _bytes;
   }
 
   void clear() {

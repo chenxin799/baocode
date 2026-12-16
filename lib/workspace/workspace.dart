@@ -8,6 +8,7 @@ import 'package:path/path.dart' as p;
 
 import '../chat/chat_models.dart';
 import '../chat/chat_session.dart';
+import '../chat/ui_cache_registry.dart';
 import '../chat/composer/composer_draft.dart';
 import '../chat/composer/composer_embeds.dart' show composerContentFromOps;
 import '../chat/mock_conversation.dart';
@@ -24,6 +25,7 @@ import '../platform/app_platform.dart';
 import '../theme/workbench_theme.dart' show ColorThemeStorage;
 import '../remote/remote_location.dart';
 import '../remote/ssh_host.dart' show SshHostState, SshHosts;
+import '../resources/resource_registry.dart';
 import 'agent_title.dart';
 import 'chat_grid.dart';
 import 'editor_launcher.dart';
@@ -361,7 +363,9 @@ class Workspace extends ChangeNotifier implements ColorThemeStorage {
     ResumeAfterReset? resumes,
     this.welcome,
     DateTime Function()? clock,
+    ResourceRegistry? resources,
   }) : _projects = [...projects],
+       _resources = resources ?? ResourceRegistry.instance,
        resumes = resumes ?? ResumeAfterReset.current,
        icons = icons ?? IconLibrary(),
        l10n = l10n ?? (() => englishLocalizations),
@@ -370,10 +374,33 @@ class Workspace extends ChangeNotifier implements ColorThemeStorage {
        _store = preferences,
        _draftStore = drafts,
        _clock = clock ?? DateTime.now {
+    ChatUiCaches.register(_resources);
+    _resourceOwner = _resources.owner(kind: 'workspace', label: 'Workspace');
+    _idleTimer = _resourceOwner.timer('idle-close');
+    _draftTimer = _resourceOwner.timer('draft-write');
+    _resourceOwner.track(
+      kind: ResourceKind.subscription,
+      name: 'icon-library',
+      onDispose: () => this.icons.removeListener(notifyListeners),
+    );
     this.icons
       ..onRemoved = _forgetIconImage
       ..addListener(notifyListeners);
   }
+
+  final ResourceRegistry _resources;
+
+  /// The resource registry this workspace and its sessions belong to.
+  @visibleForTesting
+  ResourceRegistry get resources => _resources;
+
+  late final ResourceOwner _resourceOwner;
+
+  /// This workspace's resource owner (timers, session listeners, host waits).
+  ResourceOwner get resourceOwner => _resourceOwner;
+
+  @visibleForTesting
+  OwnerSnapshot? get resourceSnapshot => _resources.snapshotOf(_resourceOwner);
 
   /// The kernels new agents may run on.
   final List<KernelDescriptor> kernels;
@@ -782,9 +809,7 @@ class Workspace extends ChangeNotifier implements ColorThemeStorage {
     // What is typed and not yet saved goes on in the conversation read anew
     // (none where it was never typed in, e.g. followed from the phone).
     if (was.draft.content != null) _draftChanged(thread);
-    if (_listeners.remove(thread) case final listener?) {
-      was.removeListener(listener);
-    }
+    _unlisten(thread);
     thread._session = null;
     thread._goneOnElsewhere = false;
     // Opened anew, and listened to (see [_listen]).
@@ -879,6 +904,7 @@ class Workspace extends ChangeNotifier implements ColorThemeStorage {
   /// The listeners of the hosts that could not be reached to list their
   /// projects' sessions, by project.
   final Map<String, VoidCallback> _unreached = {};
+  final Map<String, ResourceHandle> _unreachedHandles = {};
 
   /// Lists [project]'s sessions once [host] is connected.
   void _listWhenReached(String host, Project project) {
@@ -888,10 +914,23 @@ class Workspace extends ChangeNotifier implements ColorThemeStorage {
       if (ssh.state != SshHostState.connected) return;
       ssh.removeListener(listener);
       _unreached.remove(project.path);
+      final handle = _unreachedHandles.remove(project.path);
+      if (handle != null) unawaited(handle.close());
       if (!_disposed) unawaited(_listKept(project));
     }
 
     _unreached[project.path] = listener;
+    _unreachedHandles[project.path] = _resourceOwner.track(
+      kind: ResourceKind.subscription,
+      name: 'ssh-reach:${project.path}',
+      onDispose: () {
+        ssh.removeListener(listener);
+        if (identical(_unreached[project.path], listener)) {
+          _unreached.remove(project.path);
+        }
+        _unreachedHandles.remove(project.path);
+      },
+    );
     ssh.addListener(listener);
   }
 
@@ -970,6 +1009,7 @@ class Workspace extends ChangeNotifier implements ColorThemeStorage {
           final chat = ChatSession(
             kernel: kernel,
             kernels: kernels,
+            resources: _resources,
             kernelContext: KernelContext(
               cwd: session.cwd,
               resume: session,
@@ -1016,6 +1056,7 @@ class Workspace extends ChangeNotifier implements ColorThemeStorage {
       final session = ChatSession(
         kernel: descriptor,
         kernels: workspace.kernels,
+        resources: workspace._resources,
         kernelContext: KernelContext(cwd: project.path),
         historyCount: history,
         changes: changes,
@@ -2301,17 +2342,17 @@ class Workspace extends ChangeNotifier implements ColorThemeStorage {
   static const deleteDelay = Duration(seconds: 5);
 
   /// What waits to be done ([_later]).
-  final Set<Timer> _waiting = {};
+  final Set<ResourceTimer> _waiting = {};
 
   /// Does [act] once [deleteDelay] is over. What calls it off is given
   /// back, [calledOff] then putting things as they were.
   VoidCallback _later(VoidCallback act, VoidCallback calledOff) {
-    late final Timer timer;
-    timer = Timer(deleteDelay, () {
+    final timer = _resourceOwner.timer('delete-later');
+    _waiting.add(timer);
+    timer.schedule(deleteDelay, () {
       _waiting.remove(timer);
       act();
     });
-    _waiting.add(timer);
     return () {
       if (!_waiting.remove(timer) || _disposed) return;
       timer.cancel();
@@ -2803,8 +2844,7 @@ class Workspace extends ChangeNotifier implements ColorThemeStorage {
   /// session is kept now: nothing of it forgotten, its session closed.
   void _drop(AgentThread thread) {
     _grid.forget(thread);
-    final listener = _listeners.remove(thread);
-    if (listener != null) thread.session.removeListener(listener);
+    _unlisten(thread);
     _snapshots.remove(thread);
     _turnsRun.remove(thread);
     _draftKeys.remove(thread);
@@ -2984,7 +3024,7 @@ class Workspace extends ChangeNotifier implements ColorThemeStorage {
   /// The key each agent's draft was last kept under: a new agent's moves
   /// to its session's.
   final Map<AgentThread, String> _draftKeys = {};
-  Timer? _draftTimer;
+  late final ResourceTimer _draftTimer;
 
   Future<void> _restoreDrafts() async {
     final kept = await _draftStore?.read() ?? const {};
@@ -3055,7 +3095,7 @@ class Workspace extends ChangeNotifier implements ColorThemeStorage {
       kept = true;
     }
     if (!kept) return;
-    _draftTimer?.cancel();
+    _draftTimer.cancel();
     await _writeDraftsNow();
   }
 
@@ -3073,8 +3113,7 @@ class Workspace extends ChangeNotifier implements ColorThemeStorage {
   /// Written a moment after typing stops, not on every key.
   void _saveDrafts() {
     if (_draftStore == null) return;
-    _draftTimer?.cancel();
-    _draftTimer = Timer(const Duration(milliseconds: 500), _writeDrafts);
+    _draftTimer.schedule(const Duration(milliseconds: 500), _writeDrafts);
   }
 
   void _writeDrafts() => unawaited(_writeDraftsNow());
@@ -3088,7 +3127,7 @@ class Workspace extends ChangeNotifier implements ColorThemeStorage {
   /// The pending preference and draft writes, done: the app's exit waits
   /// for this, so `state.json` and `drafts.json` are on the disk first.
   Future<void> flush() async {
-    _draftTimer?.cancel();
+    _draftTimer.cancel();
     await _writeDraftsNow();
     try {
       await _writePreferences();
@@ -3648,7 +3687,18 @@ class Workspace extends ChangeNotifier implements ColorThemeStorage {
   final Set<String> _removed = {};
 
   final Map<AgentThread, VoidCallback> _listeners = {};
+  final Map<AgentThread, ResourceHandle> _listenerHandles = {};
   final Map<AgentThread, _Snapshot> _snapshots = {};
+
+  /// Stops listening to [thread]'s current conversation and releases its
+  /// registry subscription.
+  void _unlisten(AgentThread thread) {
+    final listener = _listeners.remove(thread);
+    final session = thread._session;
+    if (listener != null && session != null) session.removeListener(listener);
+    final handle = _listenerHandles.remove(thread);
+    if (handle != null) unawaited(handle.close());
+  }
 
   void _add(AgentThread thread) {
     _threads.add(thread);
@@ -3662,11 +3712,24 @@ class Workspace extends ChangeNotifier implements ColorThemeStorage {
     // Named while closed: its CLI keeps the name once running.
     if (_names[thread.record?.id] case final name?) thread.session.rename(name);
     _followDraft(thread);
+    // Opening or renaming the session can call back here for a new thread;
+    // the recursive call has already registered its listener and handle.
+    if (_listeners.containsKey(thread)) return;
     thread._quietSince = _clock();
     thread._lastOpenedAt = thread._quietSince;
     void listener() => _sync(thread);
+    final session = thread.session;
     _listeners[thread] = listener;
-    thread.session.addListener(listener);
+    _listenerHandles[thread] = _resourceOwner.track(
+      kind: ResourceKind.subscription,
+      name: 'session-listener:${thread.id ?? thread.project.path}',
+      onDispose: () {
+        session.removeListener(listener);
+        if (identical(_listeners[thread], listener)) _listeners.remove(thread);
+        _listenerHandles.remove(thread);
+      },
+    );
+    session.addListener(listener);
     _snapshots[thread] = thread._snapshot;
     _alignSeenAfterIdleClose(thread);
     _scheduleIdleClose();
@@ -3858,7 +3921,7 @@ class Workspace extends ChangeNotifier implements ColorThemeStorage {
   /// earliest conversation beyond the keep comes due: none while there
   /// is none to close, so an idle app (headless above all) is not woken
   /// on a cadence to check.
-  Timer? _idleTimer;
+  late final ResourceTimer _idleTimer;
 
   /// The session ids a paired phone is following, by source: what
   /// [WorkspaceBridge] registers its opened and followed ids as (see
@@ -3928,9 +3991,7 @@ class Workspace extends ChangeNotifier implements ColorThemeStorage {
     // What is typed and not yet saved is kept, as [reload] keeps it.
     if (was.draft.content != null) _draftChanged(thread);
     thread._wasUnreadOnClose = thread.unread;
-    if (_listeners.remove(thread) case final listener?) {
-      was.removeListener(listener);
-    }
+    _unlisten(thread);
     _snapshots.remove(thread);
     thread._session = null;
     thread._quietSince = null;
@@ -3955,6 +4016,7 @@ class Workspace extends ChangeNotifier implements ColorThemeStorage {
       if (_idleExcluded(thread)) continue;
       _closeIdle(thread);
     }
+    _resources.enforceCacheBudget();
     _scheduleIdleClose(at);
   }
 
@@ -3967,15 +4029,14 @@ class Workspace extends ChangeNotifier implements ColorThemeStorage {
   /// nothing is beyond the keep and due, which is most of an idle
   /// app's life (see [_scheduleIdleClose]).
   @visibleForTesting
-  bool get hasIdleCloseTimer => _idleTimer?.isActive ?? false;
+  bool get hasIdleCloseTimer => _idleTimer.isActive;
 
   /// Sets [_idleTimer] to when the earliest conversation beyond the
   /// keep comes due, from [AgentThread._quietSince]: a single one-shot
   /// wake-up, replaced as conversations open, go quiet or are shown,
   /// and none at all while there is nothing to close.
   void _scheduleIdleClose([DateTime? now]) {
-    _idleTimer?.cancel();
-    _idleTimer = null;
+    _idleTimer.cancel();
     if (_disposed) return;
     final at = now ?? _clock();
     final headless = AppPlatform.isHeadless;
@@ -3991,8 +4052,7 @@ class Workspace extends ChangeNotifier implements ColorThemeStorage {
     }
     if (due == null) return;
     final wait = due.difference(at);
-    _idleTimer = Timer(wait.isNegative ? Duration.zero : wait, () {
-      _idleTimer = null;
+    _idleTimer.schedule(wait.isNegative ? Duration.zero : wait, () {
       _pruneIdleSessions();
     });
   }
@@ -4407,6 +4467,7 @@ class Workspace extends ChangeNotifier implements ColorThemeStorage {
       open: () => ChatSession(
         kernel: kernel,
         kernels: kernels,
+        resources: _resources,
         kernelContext: KernelContext(
           cwd: cwd,
           settings: settings,
@@ -4484,6 +4545,7 @@ class Workspace extends ChangeNotifier implements ColorThemeStorage {
       open: () => ChatSession(
         kernel: kernel,
         kernels: kernels,
+        resources: _resources,
         kernelContext: KernelContext(
           cwd: record.cwd,
           resume: record,
@@ -4762,8 +4824,7 @@ class Workspace extends ChangeNotifier implements ColorThemeStorage {
   /// Takes the untouched [thread] off the list: nothing of it was kept, so
   /// unlike [delete] there is no session to delete.
   void _discard(AgentThread thread) {
-    final listener = _listeners.remove(thread);
-    if (listener != null) thread.session.removeListener(listener);
+    _unlisten(thread);
     _snapshots.remove(thread);
     if (_draftKeys.remove(thread) case final key?) _forgetDraft(key);
     _pendingAsides.remove(thread);
@@ -4832,7 +4893,8 @@ class Workspace extends ChangeNotifier implements ColorThemeStorage {
     }
 
     session.addListener(listener);
-    final timeout = Timer(const Duration(seconds: 30), () {
+    final timeout = _resourceOwner.timer('history-read-timeout');
+    timeout.schedule(const Duration(seconds: 30), () {
       if (!read.isCompleted) read.complete();
     });
     return read.future.whenComplete(() {
@@ -4959,7 +5021,8 @@ class Workspace extends ChangeNotifier implements ColorThemeStorage {
     }
 
     session.addListener(listener);
-    final timeout = Timer(const Duration(seconds: 5), () {
+    final timeout = _resourceOwner.timer('id-timeout');
+    timeout.schedule(const Duration(seconds: 5), () {
       if (!told.isCompleted) told.complete();
     });
     return told.future.whenComplete(() {
@@ -5089,8 +5152,7 @@ class Workspace extends ChangeNotifier implements ColorThemeStorage {
     }
     // The demo's file is the app's, not one the kernel keeps.
     final catalog = id == WelcomeDemo.sessionId ? null : thread.kernel.catalog;
-    final listener = _listeners.remove(thread);
-    if (listener != null) thread.session.removeListener(listener);
+    _unlisten(thread);
     _snapshots.remove(thread);
     _turnsRun.remove(thread);
     if (_draftKeys.remove(thread) case final key?) _forgetDraft(key);
@@ -5235,27 +5297,40 @@ class Workspace extends ChangeNotifier implements ColorThemeStorage {
 
   @override
   void dispose() {
+    if (_disposed) return;
     _disposed = true;
-    _idleTimer?.cancel();
-    _idleTimer = null;
+    _idleTimer.cancel();
     // Not done, then: nothing of them changed (see [_later]).
-    for (final timer in _waiting) {
+    for (final timer in [..._waiting]) {
       timer.cancel();
     }
+    _waiting.clear();
     if (resumes.resume == _resumeAfterReset) resumes.resume = null;
-    icons.removeListener(notifyListeners);
-    for (final MapEntry(key: path, value: listener) in _unreached.entries) {
-      SshHosts.instance[RemoteLocation.hostOf(path)!].removeListener(listener);
-    }
-    if (_draftTimer?.isActive ?? false) {
-      _draftTimer!.cancel();
+    if (_draftTimer.isActive) {
+      _draftTimer.cancel();
       _writeDrafts();
+    } else {
+      _draftTimer.cancel();
     }
-    for (final MapEntry(key: thread, value: listener) in _listeners.entries) {
-      thread.session
-        ..removeListener(listener)
+    // Release this workspace's timers, session listeners and host waits
+    // first, while the sessions they point at are still alive.
+    _listeners.clear();
+    _listenerHandles.clear();
+    _unreached.clear();
+    _unreachedHandles.clear();
+    unawaited(_resources.releaseOwner(_resourceOwner));
+    // Close every open conversation, including any whose listener was
+    // already detached; each releases its own resource owner.
+    for (final thread in [..._threads]) {
+      final session = thread._session;
+      if (session == null) continue;
+      thread._session = null;
+      session
         ..stop()
         ..dispose();
+    }
+    for (final project in _projects) {
+      _resources.invalidateCachePath(project.root);
     }
     super.dispose();
   }

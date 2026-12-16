@@ -655,7 +655,11 @@ abstract final class ChatFileImageCache {
   static const maxBytes = 20 << 20;
 
   /// How many reads are kept at most, whichever their size.
-  static const _maxEntries = 24;
+  static const maxEntries = 24;
+
+  /// Called when a cached read is looked up or changed, for the resource
+  /// registry's last activity.
+  static void Function()? onAccess;
 
   /// Total bytes of loaded images kept at most: headless, the image
   /// cache's own budget ([MemoryBudget.imageCacheBytes]), so the bytes
@@ -670,11 +674,14 @@ abstract final class ChatFileImageCache {
   static int? debugTotalBytesBudget;
 
   /// Bytes of the loaded images kept now, and how many reads.
-  @visibleForTesting
-  static int get debugCachedBytes => _loadedBytes();
+  static int get cachedBytes => _loadedBytes();
+  static int get cachedCount => _read.length;
 
   @visibleForTesting
-  static int get debugCachedCount => _read.length;
+  static int get debugCachedBytes => cachedBytes;
+
+  @visibleForTesting
+  static int get debugCachedCount => cachedCount;
 
   static int _loadedBytes() => _read.values.fold(
     0,
@@ -690,18 +697,43 @@ abstract final class ChatFileImageCache {
   static void _trimToBudget() {
     final budget = totalBytesBudget;
     if (budget <= 0) return;
+    _evictToBytes(budget);
+  }
+
+  /// Drops the oldest loaded reads until the kept image bytes are at most
+  /// [targetBytes]; returns the bytes freed.
+  static int _evictToBytes(int targetBytes) {
+    final target = targetBytes < 0 ? 0 : targetBytes;
     var bytes = _loadedBytes();
-    while (bytes > budget) {
-      ChatFileImageKey? oldest;
-      for (final entry in _read.entries) {
-        if (entry.value.image != null) {
-          oldest = entry.key;
-          break;
-        }
-      }
-      if (oldest == null) return;
-      bytes -= _read.remove(oldest)!.image!.bytes.length;
+    if (bytes <= target) return 0;
+    final before = bytes;
+    for (final key in [..._read.keys]) {
+      if (bytes <= target) break;
+      final image = _read[key]?.image;
+      if (image == null) continue;
+      _read.remove(key);
+      bytes -= image.bytes.length;
     }
+    return before - bytes;
+  }
+
+  /// Evicts loaded reads to fit [targetBytes] in a shared cache budget.
+  static int evictToBytes(int targetBytes) {
+    onAccess?.call();
+    return _evictToBytes(targetBytes);
+  }
+
+  /// Removes cached reads whose file path matches [test]; returns how many.
+  static int invalidatePathWhere(bool Function(String path) test) {
+    onAccess?.call();
+    final keys = [
+      for (final key in _read.keys)
+        if (test(key.$2)) key,
+    ];
+    for (final key in keys) {
+      _read.remove(key);
+    }
+    return keys.length;
   }
 
   /// On hosts without [FileOpenScope.fileStamp] (e.g. remote SSH projects),
@@ -738,6 +770,7 @@ abstract final class ChatFileImageCache {
     String path, {
     bool force = false,
   }) {
+    onAccess?.call();
     final key = keyOf(files, path);
     if (!force) {
       final cached = _read[key];
@@ -753,7 +786,7 @@ abstract final class ChatFileImageCache {
     } else {
       _read.remove(key);
     }
-    if (_read.length >= _maxEntries) _read.remove(_read.keys.first);
+    if (_read.length >= maxEntries) _read.remove(_read.keys.first);
     final read = _read[key] = ChatFileImageRead(
       files,
       path,
@@ -853,6 +886,7 @@ abstract final class ChatFileImageCache {
   /// Records [image] freshly read from [path] (e.g. from preview or copy) so
   /// mounted inline widgets showing an older version update immediately.
   static void update(FileOpenScope files, String path, ImageAttachment image) {
+    onAccess?.call();
     final key = keyOf(files, path);
     final current = _read[key];
     if (current != null &&
@@ -877,7 +911,7 @@ abstract final class ChatFileImageCache {
     required Object? stamp,
   }) {
     _read.remove(key);
-    if (_read.length >= _maxEntries) _read.remove(_read.keys.first);
+    if (_read.length >= maxEntries) _read.remove(_read.keys.first);
     _read[key] = ChatFileImageRead.loaded(image, stamp: stamp);
     _trimToBudget();
     _notify(key);
@@ -889,7 +923,6 @@ abstract final class ChatFileImageCache {
     return listEquals(a, b);
   }
 
-  @visibleForTesting
   static void clear() {
     _read.clear();
     _listeners.clear();

@@ -112,6 +112,9 @@ int _terminalOutputBytes(TerminalOutput output) {
   return bytes;
 }
 
+/// The bounded terminal-output cache, for the resource registry.
+ContentAddressedCache<TerminalOutput> get terminalOutputCache => _terminalCache;
+
 @visibleForTesting
 int get debugTerminalOutputCacheEntries => _terminalCache.length;
 

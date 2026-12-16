@@ -54,9 +54,38 @@ class MermaidCodeBlock extends StatefulWidget {
   /// How long a fence left open is still taken to be being written.
   static const quietFor = Duration(seconds: 3);
 
-  @visibleForTesting
-  static void clearCache() {
+  /// Clears the scene cache.
+  static void clearSceneCache() {
     _MermaidCodeBlockState._sceneCache.clear();
+  }
+
+  @visibleForTesting
+  static void clearCache() => clearSceneCache();
+
+  /// The scene cache's holdings and capacity for the resource registry.
+  static int get sceneCacheEntries =>
+      _MermaidCodeBlockState._sceneCache.length;
+
+  static int get sceneCacheMaxEntries =>
+      _MermaidCodeBlockState._sceneCacheLimit;
+
+  static int get sceneCacheBytes => _MermaidCodeBlockState._sceneCache.entries
+      .fold(0, (sum, entry) => sum + entry.key.$1.length * 2 + 256);
+
+  /// Evicts the oldest scenes until accounted bytes are at most
+  /// [targetBytes]; returns bytes freed.
+  static int evictSceneCacheToBytes(int targetBytes) {
+    final cache = _MermaidCodeBlockState._sceneCache;
+    final before = sceneCacheBytes;
+    var remaining = before;
+    if (remaining <= targetBytes) return 0;
+    for (final key in [...cache.keys]) {
+      if (remaining <= targetBytes) break;
+      final removed = cache.remove(key);
+      if (removed == null) continue;
+      remaining -= key.$1.length * 2 + 256;
+    }
+    return before - remaining;
   }
 
   @override
