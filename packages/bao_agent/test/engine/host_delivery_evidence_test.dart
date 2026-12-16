@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:bao_agent/bao_agent.dart';
+import 'package:bao_agent/src/engine/acceptance_guard.dart';
 import 'package:bao_agent/src/engine/delivery_ledger.dart';
 import 'package:bao_agent/src/engine/goal_state_store.dart';
 import 'package:bao_agent/src/engine/goal_verifier.dart';
@@ -949,6 +950,267 @@ void main() {
       expect(
         _codes(bridge),
         contains('legacy_ticket_task_mismatch'),
+      );
+    });
+  });
+
+  group('execution observation contract and AC3 gate parameters', () {
+    test('legacy execution_change observations are not declarative proposals '
+        'and never become evidence_missing', () async {
+      final h = await Harness.start(files: {'a.txt': 'hello'});
+      addTearDown(h.dispose);
+      h.model.script.add(Reply.text('ready'));
+      await h.turn('boot');
+      final task = h.engine.declareTask(_ac);
+      final store = h.engine.deliveryTaskStore;
+      store.addEvidenceRefs(
+        taskId: task.taskId,
+        actor: DeliveryActor.system,
+        refs: [
+          DeliveryEvidenceRef(
+            id: 'exec_op_1',
+            kind: 'execution_change',
+            ref: jsonEncode({'op': 'op_1', 'changed': ['a.txt']}),
+            actor: DeliveryActor.system,
+            recordedAt: DateTime.now().toUtc().toIso8601String(),
+            taskId: task.taskId,
+          ),
+          DeliveryEvidenceRef(
+            id: 'exec_overflow',
+            kind: 'execution_change_overflow',
+            ref: jsonEncode({'omitted': true, 'digest': 'abc'}),
+            actor: DeliveryActor.system,
+            recordedAt: DateTime.now().toUtc().toIso8601String(),
+            taskId: task.taskId,
+          ),
+        ],
+      );
+      final updated = store.task(task.taskId)!;
+      expect(
+        hostIsExecutionObservationRef(updated.evidenceRefs.first),
+        isTrue,
+      );
+      expect(hostDeclarativeEvidenceRefs(updated.evidenceRefs), isEmpty);
+      expect(HostAcceptanceGate.proposalsFromTask(updated), isEmpty);
+      final gate = HostAcceptanceGate();
+      final adjudicated = gate.adjudicateProposals(
+        session: h.engine.session,
+        task: updated,
+        proposals: HostAcceptanceGate.proposalsFromTask(updated),
+        cwd: h.cwd,
+      );
+      expect(adjudicated.violations, isEmpty);
+      final audit = hostAuditExecutionObservations(
+        task: updated,
+        refs: updated.evidenceRefs,
+        cwd: h.cwd,
+      );
+      expect(audit.violations, isEmpty);
+      expect(audit.legacyRefCount, 2);
+    });
+
+    test('standard execution observation follows kind/ref/id/payload '
+        'contract; valid is audited, tampered, expired and wrong-task fail '
+        'closed', () async {
+      final h = await Harness.start(
+        files: {'a.txt': 'hello', 'b.txt': '2'},
+      );
+      addTearDown(h.dispose);
+      h.model.script.add(Reply.text('ready'));
+      await h.turn('boot');
+      final task = h.engine.declareTask(_ac);
+      final store = h.engine.deliveryTaskStore;
+      final obs = HostExecutionObservation.create(
+        id: 'obs_1',
+        kind: hostExecutionObservationKind,
+        taskId: task.taskId,
+        worktreeRoot: p.normalize(h.cwd),
+        worktreeVersion: task.worktree.version,
+        baselineDigest: task.baseline.manifestDigest!,
+        sourceId: 'op_1',
+        facts: const {'changed': ['a.txt'], 'complete': true},
+      );
+      expect(obs.digestValid, isTrue);
+      store.addEvidenceRefs(
+        taskId: task.taskId,
+        actor: DeliveryActor.system,
+        refs: [obs.toDeliveryRef()],
+      );
+      final updated = store.task(task.taskId)!;
+      expect(HostAcceptanceGate.proposalsFromTask(updated), isEmpty);
+      final audit = hostAuditExecutionObservations(
+        task: updated,
+        refs: updated.evidenceRefs,
+        cwd: h.cwd,
+      );
+      expect(audit.violations, isEmpty);
+      expect(audit.observations.single.id, 'obs_1');
+      expect(audit.legacyRefCount, 0);
+
+      // Expired observation fails closed.
+      final expired = HostExecutionObservation.create(
+        id: 'obs_expired',
+        kind: hostExecutionObservationKind,
+        taskId: task.taskId,
+        worktreeRoot: p.normalize(h.cwd),
+        worktreeVersion: task.worktree.version,
+        baselineDigest: task.baseline.manifestDigest!,
+        sourceId: 'op_2',
+        facts: const {'changed': ['a.txt']},
+        recordedAt: DateTime.now().toUtc().subtract(
+          const Duration(hours: 2),
+        ),
+      );
+      expect(
+        _codes(
+          hostAuditExecutionObservations(
+            task: updated,
+            refs: [expired.toDeliveryRef()],
+            cwd: h.cwd,
+          ).violations,
+        ),
+        contains('execution_observation_expired'),
+      );
+
+      // Tampered payload digest fails closed.
+      final tamperedRef = obs.toDeliveryRef();
+      final payload = jsonDecode(tamperedRef.ref) as Map<String, Object?>;
+      payload['facts'] = const {'changed': ['test/fake_test.dart']};
+      final tampered = DeliveryEvidenceRef(
+        id: tamperedRef.id,
+        kind: tamperedRef.kind,
+        ref: jsonEncode(payload),
+        actor: DeliveryActor.system,
+        recordedAt: tamperedRef.recordedAt,
+        taskId: tamperedRef.taskId,
+      );
+      expect(
+        _codes(
+          hostAuditExecutionObservations(
+            task: updated,
+            refs: [tampered],
+            cwd: h.cwd,
+          ).violations,
+        ),
+        contains('execution_observation_malformed'),
+      );
+
+      // A standard observation for another task/ticket is rejected.
+      final other = h.engine.declareTask('b.txt must contain 3');
+      expect(
+        _codes(
+          hostAuditExecutionObservations(
+            task: other,
+            refs: [obs.toDeliveryRef()],
+            cwd: h.cwd,
+          ).violations,
+        ),
+        contains('execution_observation_task_mismatch'),
+      );
+    });
+
+    test('HostAcceptanceGate.assess forwards transient, unknown and '
+        'incomplete execution tracking to #19 assessment and fails closed',
+        () async {
+      final h = await Harness.start(files: {'a.txt': 'hello'});
+      addTearDown(h.dispose);
+      h.model.script.add(Reply.text('ready'));
+      await h.turn('boot');
+      final gate = HostAcceptanceGate();
+      final snapshot = AcceptanceSnapshot.fromCondition(_ac);
+      final changedTest = p.join(h.cwd, 'test', 'counter_test.dart');
+      final transient = gate.assess(
+        snapshot: snapshot,
+        entries: h.engine.session.store.chain,
+        cwd: h.cwd,
+        transientWorktreePaths: [changedTest],
+        worktreeSnapshotVerified: true,
+      );
+      expect(
+        transient.violations.map((v) => v.code),
+        contains('test_tampering'),
+      );
+
+      final unknown = gate.assess(
+        snapshot: snapshot,
+        entries: h.engine.session.store.chain,
+        cwd: h.cwd,
+        unknownWorktreePaths: [p.join(h.cwd, 'external.txt')],
+        worktreeSnapshotVerified: true,
+      );
+      expect(
+        unknown.violations.map((v) => v.code),
+        contains('workspace_change_unknown'),
+      );
+
+      final incomplete = gate.assess(
+        snapshot: snapshot,
+        entries: h.engine.session.store.chain,
+        cwd: h.cwd,
+        executionTrackingIncomplete: true,
+        executionTrackingIssues: const ['execution_change_history_truncated'],
+        worktreeSnapshotVerified: true,
+      );
+      final incompleteViolation = incomplete.violations.firstWhere(
+        (v) => v.code == 'execution_tracking_incomplete',
+      );
+      expect(
+        incompleteViolation.detail,
+        contains('execution_change_history_truncated'),
+      );
+    });
+
+    test('a valid standard observation ref does not block goal acceptance; '
+        'declarative host facts remain adjudicated', () async {
+      final h = await Harness.start(
+        files: {'a.txt': 'hello', 'package.json': _packageJson},
+        goalVerifier: _MetVerifier(),
+      );
+      addTearDown(h.dispose);
+      h.model.script.add(Reply.text('ready'));
+      await h.turn('boot');
+      h.engine.setGoal(_ac);
+      final task = h.engine.currentDeliveryTask!;
+      final obs = HostExecutionObservation.create(
+        id: 'obs_goal_1',
+        kind: hostExecutionObservationKind,
+        taskId: task.taskId,
+        worktreeRoot: p.normalize(h.cwd),
+        worktreeVersion: task.worktree.version,
+        baselineDigest: task.baseline.manifestDigest!,
+        sourceId: 'op_goal_1',
+        facts: const {
+          'tool': 'Edit',
+          'changed': ['a.txt'],
+          'complete': true,
+        },
+      );
+      h.engine.deliveryTaskStore.addEvidenceRefs(
+        taskId: task.taskId,
+        actor: DeliveryActor.system,
+        refs: [obs.toDeliveryRef()],
+      );
+      final path = p.join(h.cwd, 'a.txt');
+      h.model.script.addAll([
+        Reply.tool('Read', {'file_path': path}, id: 'toolu_read'),
+        Reply.tool('Edit', {
+          'file_path': path,
+          'old_string': 'hello',
+          'new_string': 'world',
+          'evidence': _pack(path),
+        }, id: 'toolu_edit'),
+        Reply.tool('Bash', {
+          'command': 'npm test',
+          'description': 'run tests',
+        }, id: 'toolu_test'),
+        Reply.text('done'),
+      ]);
+      await h.turn('edit');
+      final accepted = h.engine.deliveryTaskStore.task(task.taskId)!;
+      expect(accepted.phase, DeliveryPhase.accepted);
+      expect(
+        accepted.evidenceRefs.any((ref) => ref.kind == 'verifier_run'),
+        isTrue,
       );
     });
   });

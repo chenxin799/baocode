@@ -27,6 +27,7 @@ import 'goal_state_store.dart';
 import 'goal_verifier.dart';
 import 'host_authorization.dart';
 import 'host_evidence.dart';
+import 'host_execution_observation.dart';
 import 'risk_test_matrix.dart';
 import 'session.dart';
 
@@ -88,6 +89,10 @@ class HostAcceptanceGate {
     DeliveryLedger? deliveryLedger,
     List<String>? claimedDelivered,
     List<String> worktreeChangedPaths = const [],
+    List<String> transientWorktreePaths = const [],
+    List<String> unknownWorktreePaths = const [],
+    bool executionTrackingIncomplete = false,
+    List<String> executionTrackingIssues = const [],
     bool worktreeSnapshotTruncated = false,
     bool worktreeSnapshotVerified = false,
     bool worktreeSnapshotUnavailable = false,
@@ -104,6 +109,10 @@ class HostAcceptanceGate {
     deliveryLedger: deliveryLedger,
     claimedDelivered: claimedDelivered,
     worktreeChangedPaths: worktreeChangedPaths,
+    transientWorktreePaths: transientWorktreePaths,
+    unknownWorktreePaths: unknownWorktreePaths,
+    executionTrackingIncomplete: executionTrackingIncomplete,
+    executionTrackingIssues: executionTrackingIssues,
     worktreeSnapshotTruncated: worktreeSnapshotTruncated,
     worktreeSnapshotVerified: worktreeSnapshotVerified,
     worktreeSnapshotUnavailable: worktreeSnapshotUnavailable,
@@ -190,7 +199,7 @@ class HostAcceptanceGate {
   /// handled by their own binding checks; every other ref is treated as an
   /// untrusted claim that must resolve to a real host fact.
   static List<HostEvidenceProposal> proposalsFromTask(DeliveryTask task) => [
-    for (final ref in task.evidenceRefs)
+    for (final ref in hostDeclarativeEvidenceRefs(task.evidenceRefs))
       if (ref.kind != 'delivery_ledger' && ref.kind != 'goal_state')
         HostEvidenceProposal.fromDeliveryRef(ref),
   ];
@@ -423,6 +432,13 @@ class HostAcceptanceGate {
         now: at,
       );
       hostViolations.addAll(adjudication.violations);
+      final observationAudit = hostAuditExecutionObservations(
+        task: task,
+        refs: task.evidenceRefs,
+        now: at,
+        cwd: cwd,
+      );
+      hostViolations.addAll(observationAudit.violations);
       if (authorizationProposal != null) {
         authorization = HostAuthorizationGate(
           now: at,

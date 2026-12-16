@@ -69,6 +69,21 @@ export 'src/engine/host_evidence.dart'
         HostFactRecorder,
         defaultHostEvidenceTtl,
         hostEvidenceSchemaVersion;
+export 'src/engine/host_execution_observation.dart'
+    show
+        HostExecutionObservation,
+        HostExecutionObservationAudit,
+        hostAuditExecutionObservations,
+        hostDeclarativeEvidenceRefs,
+        hostExecutionObservationDigest,
+        hostExecutionObservationFromRef,
+        hostExecutionObservationKind,
+        hostExecutionObservationLegacyKinds,
+        hostExecutionObservationOverflowKind,
+        hostExecutionObservationRefs,
+        hostExecutionObservationTtl,
+        hostIsExecutionObservationKind,
+        hostIsExecutionObservationRef;
 export 'src/engine/host_authorization.dart'
     show
         HostAuthorizationGate,
