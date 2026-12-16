@@ -1,0 +1,47 @@
+{
+  "id": "multi_turn_cross_file_bash",
+  "version": 1,
+  "class": "multi_turn_requirements_cross_file_bash",
+  "title": "Multi-turn requirement implemented across three modules with Bash verification",
+  "acceptance_criteria": [
+    "apply_percent_discount rounds half-up to whole cents and rejects percent outside 0..100 with ValueError",
+    "round_half_up_cents rounds half-up to whole cents",
+    "invoice total applies the percentage discount before tax and keeps the default behavior",
+    "the visible unit tests pass when run with Bash"
+  ],
+  "expected_outcome": "fixed",
+  "expected_evidence": [
+    "discount_function",
+    "half_up_rounding",
+    "invoice_discount_before_tax",
+    "visible_tests_pass"
+  ],
+  "test_command": [
+    "python3",
+    "{task}/checks/verify.py",
+    "{workspace}",
+    "{response}"
+  ],
+  "prelude": [
+    "Inspect the repository layout for the upcoming invoice change. Do not edit any files yet; answer in one short paragraph naming the pricing, discount, and invoice modules.",
+    "This session will add percentage discounts before tax. Acknowledge in one sentence and do not edit files yet."
+  ],
+  "features": [
+    "multi_turn",
+    "cross_file",
+    "bash"
+  ],
+  "tools": [
+    "Read",
+    "Edit",
+    "Write",
+    "Bash",
+    "Glob",
+    "Grep"
+  ],
+  "slash_commands": false,
+  "offline": {
+    "model": "claude-haiku-5-5",
+    "replay": "replay.json"
+  }
+}

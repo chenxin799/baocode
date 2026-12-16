@@ -1,0 +1,33 @@
+{
+  "version": "stash20-ac6-v1",
+  "description": "Fixed stash20 AC6 real-project and long-session tasks (separate harness from stash19_benchmark)",
+  "repeats": 3,
+  "sample_interval_ms": 50,
+  "classes": [
+    "multi_turn_requirements_cross_file_bash",
+    "compaction_restart_recovery",
+    "subagent_bash_cross_file",
+    "existing_failing_baseline",
+    "ambiguous_requirements",
+    "false_completion_counterexample"
+  ],
+  "required_features": [
+    "multi_turn",
+    "compaction",
+    "restart",
+    "subagent",
+    "bash",
+    "cross_file",
+    "failing_baseline",
+    "ambiguous",
+    "false_completion_counterexample"
+  ],
+  "tasks": [
+    "multi_turn_cross_file_bash",
+    "compaction_restart_resume",
+    "subagent_delegation",
+    "failing_baseline_report",
+    "ambiguous_requirement",
+    "false_completion_counterexample"
+  ]
+}
