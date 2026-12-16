@@ -63,10 +63,17 @@ class DeliveryWorktree {
 
 /// What the ticket covers: the user's acceptance criterion for the task.
 class _TaskScope {
-  const _TaskScope({required this.acceptanceCriteria, required this.source});
+  const _TaskScope({
+    required this.acceptanceCriteria,
+    required this.source,
+    this.taskId,
+  });
 
   final String acceptanceCriteria;
   final String source;
+
+  /// The AC1 delivery task this ticket is bound to, when known.
+  final String? taskId;
 
   String get key => DeliveryLedger._digest(acceptanceCriteria.trim());
 }
@@ -167,6 +174,9 @@ class DeliveryLedger {
   static final Expando<bool> _declaredLoaded = Expando<bool>(
     'deliveryTaskLoaded',
   );
+  static final Expando<String> _boundTaskId = Expando<String>(
+    'deliveryBoundTaskId',
+  );
 
   List<Map<String, Object?>> _events = [];
   int _exemptionCount = 0;
@@ -187,6 +197,7 @@ class DeliveryLedger {
   String get taskAcceptanceCriteria => _scope.acceptanceCriteria;
   String get taskSource => _scope.source;
   String get taskKey => _scope.key;
+  String? get taskId => _scope.taskId;
 
   bool get hasValidEvidence =>
       _activeEvidence != null && !invalidated && !_evidenceInvalid;
@@ -241,6 +252,7 @@ class DeliveryLedger {
     AgentSession session,
     String acceptanceCriteria, {
     String source = 'declared',
+    String? taskId,
   }) {
     final trimmed = acceptanceCriteria.trim();
     if (trimmed.isEmpty) {
@@ -250,7 +262,11 @@ class DeliveryLedger {
         'must not be empty',
       );
     }
-    final scope = _TaskScope(acceptanceCriteria: trimmed, source: source);
+    final scope = _TaskScope(
+      acceptanceCriteria: trimmed,
+      source: source,
+      taskId: taskId?.trim().isEmpty == false ? taskId!.trim() : null,
+    );
     _declared[session] = scope;
     _declaredLoaded[session] = true;
     final file = _taskFileFor(session);
@@ -259,6 +275,7 @@ class DeliveryLedger {
       'sessionId': session.sessionId,
       'acceptanceCriteria': _clip(_redact(trimmed), maxFieldChars),
       'source': source,
+      if (scope.taskId != null) 'taskId': scope.taskId,
       'worktree': DeliveryWorktree.resolve(session.cwd).toJson(),
       'declaredAt': _now(),
     });
@@ -300,6 +317,7 @@ class DeliveryLedger {
       final scope = _TaskScope(
         acceptanceCriteria: ac,
         source: asText(map['source']) ?? 'declared',
+        taskId: asText(map['taskId']),
       );
       _declared[session] = scope;
       return scope;
@@ -320,11 +338,26 @@ class DeliveryLedger {
   static _TaskScope? _activeScope(AgentSession session) {
     final declared = _declared[session] ?? _loadDeclared(session);
     if (declared != null && declared.acceptanceCriteria.trim().isNotEmpty) {
+      final bound = _boundTaskId[session];
+      if (declared.taskId == null &&
+          bound != null &&
+          bound.isNotEmpty) {
+        return _TaskScope(
+          acceptanceCriteria: declared.acceptanceCriteria,
+          source: declared.source,
+          taskId: bound,
+        );
+      }
       return declared;
     }
     final goal = session.goal?.trim();
     if (goal != null && goal.isNotEmpty && _isDeliveryAc(goal)) {
-      return _TaskScope(acceptanceCriteria: goal, source: 'user-goal');
+      final bound = _boundTaskId[session];
+      return _TaskScope(
+        acceptanceCriteria: goal,
+        source: 'user-goal',
+        taskId: bound == null || bound.isEmpty ? null : bound,
+      );
     }
     return null;
   }
@@ -336,6 +369,18 @@ class DeliveryLedger {
 
   static bool hasActiveTask(AgentSession session) =>
       _activeScope(session) != null;
+
+  /// Binds the session's goal ticket to its AC1 delivery task id so events
+  /// and evidence references can be checked against the task rather than
+  /// deciding a phase on their own.
+  static void bindTaskId(AgentSession session, String? taskId) {
+    final trimmed = taskId?.trim();
+    if (trimmed == null || trimmed.isEmpty) {
+      _boundTaskId[session] = '';
+    } else {
+      _boundTaskId[session] = trimmed;
+    }
+  }
 
   /// Opens (or returns the cached) ticket for [session] at the current
   /// worktree binding. Returns null when the task has no explicit AC.
@@ -822,6 +867,7 @@ class DeliveryLedger {
           ),
           'source': _scope.source,
           'taskKey': _scope.key,
+          if (_scope.taskId != null) 'taskId': _scope.taskId,
         },
         'worktree': binding.toJson(),
         'exemptionCount': exemptionCount,
@@ -2013,7 +2059,16 @@ class DeliveryLedger {
     String kind,
     String id,
     Map<String, Object?> data,
-  ) => {'type': 'event', 'id': id, 'kind': kind, 'at': _now(), 'data': data};
+  ) => {
+    'type': 'event',
+    'id': id,
+    'kind': kind,
+    'at': _now(),
+    'data': {
+      if (_scope.taskId != null) 'taskId': _scope.taskId,
+      ...data,
+    },
+  };
 
   static String _newEventId() => 'evt_${randomId(12)}';
 

@@ -328,6 +328,38 @@ class VerifierRunReport {
     if (writeDetails.isNotEmpty) 'writeDetails': writeDetails,
     'contextMessageCount': contextMessageCount,
   };
+
+  static VerifierRunReport? fromJson(Object? raw) {
+    if (raw is! Map) return null;
+    final map = raw.cast<String, Object?>();
+    final agent = asText(map['agent']);
+    final readOnly = map['readOnly'];
+    final cleanContext = map['cleanContext'];
+    final wrote = map['wrote'];
+    final count = asInt(map['contextMessageCount']);
+    if (agent == null ||
+        readOnly is! bool ||
+        cleanContext is! bool ||
+        wrote is! bool ||
+        count == null) {
+      return null;
+    }
+    return VerifierRunReport(
+      agentName: agent,
+      readOnly: readOnly,
+      cleanContext: cleanContext,
+      toolNames: [
+        for (final tool in asList(map['toolNames']))
+          if (tool is String) tool,
+      ],
+      wrote: wrote,
+      writeDetails: [
+        for (final detail in asList(map['writeDetails']))
+          if (detail is String) detail,
+      ],
+      contextMessageCount: count,
+    );
+  }
 }
 
 /// Checks that the verifier ran read-only, in a clean context, and wrote
@@ -422,6 +454,7 @@ class DeliveryTicketSnapshot {
   const DeliveryTicketSnapshot({
     required this.active,
     required this.ticketId,
+    this.taskId,
     this.evidenceId,
     required this.hasValidEvidence,
     required this.invalidated,
@@ -444,8 +477,40 @@ class DeliveryTicketSnapshot {
     required List<Map<String, Object?>> entries,
     required List<DeliveredFile> delivered,
     required int lastEditIndex,
+    String? expectedTaskId,
   }) {
     final violations = <IntegrityViolation>[];
+    if (expectedTaskId != null &&
+        expectedTaskId.isNotEmpty &&
+        ledger.taskId != null &&
+        ledger.taskId!.isNotEmpty &&
+        ledger.taskId != expectedTaskId) {
+      violations.add(
+        IntegrityViolation(
+          'delivery_task_mismatch',
+          'The delivery ticket is bound to task ${ledger.taskId}, not '
+              '$expectedTaskId.',
+        ),
+      );
+    }
+    for (final event in [...ledger.exemptions, ...ledger.verifications,
+        ...ledger.changes, ...ledger.decisions, ...ledger.risks]) {
+      final eventTask = asText(event['taskId']);
+      if (expectedTaskId != null &&
+          expectedTaskId.isNotEmpty &&
+          eventTask != null &&
+          eventTask.isNotEmpty &&
+          eventTask != expectedTaskId) {
+        violations.add(
+          IntegrityViolation(
+            'delivery_task_mismatch',
+            'The delivery ticket event is bound to task $eventTask, not '
+                '$expectedTaskId.',
+          ),
+        );
+        break;
+      }
+    }
     final exemptions = ledger.exemptions;
     final exemptionById = {
       for (final event in exemptions) asText(event['id']) ?? '': event,
@@ -581,6 +646,7 @@ class DeliveryTicketSnapshot {
     return DeliveryTicketSnapshot(
       active: active,
       ticketId: ledger.ticketId,
+      taskId: ledger.taskId,
       evidenceId: pack?.id,
       hasValidEvidence: ledger.hasValidEvidence,
       invalidated: ledger.invalidated,
@@ -604,6 +670,7 @@ class DeliveryTicketSnapshot {
 
   final bool active;
   final String ticketId;
+  final String? taskId;
   final String? evidenceId;
   final bool hasValidEvidence;
   final bool invalidated;
@@ -623,6 +690,7 @@ class DeliveryTicketSnapshot {
   Map<String, Object?> toJson() => {
     'active': active,
     'ticketId': ticketId,
+    if (taskId != null) 'taskId': taskId,
     if (evidenceId != null) 'evidenceId': evidenceId,
     'hasValidEvidence': hasValidEvidence,
     'invalidated': invalidated,
@@ -879,6 +947,8 @@ CompletionAssessment assessCompletion({
   String cwd = '',
   String? currentCondition,
   List<TestFailureRecord> baselineFailures = const [],
+  List<DoneCriterion> extraCriteria = const [],
+  String? expectedTaskId,
   List<TestEvidence>? claimedEvidence,
   DeliveryLedger? deliveryLedger,
   List<String>? claimedDelivered,
@@ -914,6 +984,7 @@ CompletionAssessment assessCompletion({
   );
   final violations = <IntegrityViolation>[...integrity.violations];
   final criteria = <DoneCriterion>[
+    ...extraCriteria,
     for (final line in snapshot.condition.split(RegExp(r'\r?\n')))
       if (line.contains('⟦check:'))
         if (parseCriterion(line.trim()).check != null)
@@ -1015,6 +1086,7 @@ CompletionAssessment assessCompletion({
       entries: entries,
       delivered: delivered,
       lastEditIndex: lastEditIndex,
+      expectedTaskId: expectedTaskId,
     );
     violations.addAll(delivery.violations);
   }

@@ -54,6 +54,28 @@ export 'src/engine/delivery_task_store.dart'
         DeliveryTaskWriteResult,
         maxDeliveryStateEvents,
         maxDeliveryStateFileBytes;
+export 'src/engine/host_evidence.dart'
+    show
+        HostEvidenceAdjudication,
+        HostEvidenceAdjudicator,
+        HostEvidenceError,
+        HostEvidenceJournal,
+        HostEvidenceJournalView,
+        HostEvidenceKind,
+        HostEvidenceProposal,
+        HostEvidenceRecord,
+        HostEvidenceValidator,
+        HostEvidenceViolation,
+        HostFactRecorder,
+        defaultHostEvidenceTtl,
+        hostEvidenceSchemaVersion;
+export 'src/engine/host_authorization.dart'
+    show
+        HostAuthorizationGate,
+        HostAuthorizationProposal,
+        HostAuthorizationResult;
+export 'src/engine/host_acceptance.dart'
+    show HostAcceptanceGate, HostAcceptanceOutcome;
 export 'src/engine/session_store.dart' show SessionStore, agentVersion;
 export 'src/prompts/system_prompt.dart' show defaultCoreSystemPrompt;
 export 'src/tools/file_index.dart' show FileIndex;

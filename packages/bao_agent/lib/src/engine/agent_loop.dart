@@ -5,6 +5,7 @@ import '../api/model_catalog.dart';
 import '../api/model_client.dart';
 import '../config/settings.dart';
 import '../hooks/hooks.dart';
+import 'host_evidence.dart';
 import '../permissions/decision.dart';
 import '../prompts/system_prompt.dart';
 import '../prompts/task_prompts.dart';
@@ -1342,6 +1343,37 @@ class AgentLoop {
       'toolUseResult': ?output.result,
       if (!isMain) ...{'agentId': run.agentId, 'isSidechain': true},
     });
+    try {
+      final resultUuid = asText(entry['uuid']);
+      HostFactRecorder.recordToolResult(
+        session: session,
+        cwd: run.cwd,
+        toolName: call.name,
+        toolUseId: call.id,
+        input: call.input,
+        isError: output.isError,
+        result: output.result,
+        resultEntryUuid: resultUuid,
+        isMain: isMain,
+      );
+      if (!output.isError &&
+          (call.name == 'Edit' ||
+              call.name == 'Write' ||
+              call.name == 'NotebookEdit')) {
+        HostFactRecorder.recordFileDiff(
+          session: session,
+          cwd: run.cwd,
+          toolName: call.name,
+          toolUseId: call.id,
+          input: call.input,
+          result: output.result,
+          resultEntryUuid: resultUuid,
+          isMain: isMain,
+        );
+      }
+    } on Object {
+      // Missing host facts fail closed at acceptance, not at tool result.
+    }
     if (emitResult) {
       _emit({
         'type': 'user',
@@ -1526,6 +1558,21 @@ class AgentLoop {
               case PermissionAllow(:final updatedInput):
                 input = updatedInput ?? input;
                 call.input = input;
+                final allowReason = verdict.reason ?? '';
+                if (allowReason == 'user' ||
+                    allowReason == 'hook' ||
+                    allowReason == 'classifier') {
+                  _recordPermissionFact(
+                    call: call,
+                    toolName: tool.name,
+                    input: input,
+                    decision: 'allow',
+                    origin: allowReason,
+                    reasonType: allowReason,
+                    message: null,
+                    context: context,
+                  );
+                }
                 if (ticket != null && sharedAllow != null) {
                   final key = singleFlightKey(
                     sessionId: session.sessionId,
@@ -1550,6 +1597,16 @@ class AgentLoop {
                 }
               case PermissionDeny(:final message, :final interrupt):
                 ticket?.abandon();
+                _recordPermissionFact(
+                  call: call,
+                  toolName: tool.name,
+                  input: input,
+                  decision: 'deny',
+                  origin: verdict.reasonType ?? 'policy',
+                  reasonType: verdict.reasonType,
+                  message: message,
+                  context: context,
+                );
                 denials.add({
                   'tool_name': tool.name,
                   'tool_use_id': call.id,
@@ -1609,6 +1666,36 @@ class AgentLoop {
     );
     if (reminder != null) _appendUser(reminder, meta: true);
     return stop;
+  }
+
+  void _recordPermissionFact({
+    required _Call call,
+    required String toolName,
+    required Map<String, Object?> input,
+    required String decision,
+    required String origin,
+    required String? reasonType,
+    required String? message,
+    required ToolContext context,
+  }) {
+    try {
+      HostFactRecorder.recordPermissionDecision(
+        session: session,
+        cwd: context.cwd,
+        toolName: toolName,
+        toolUseId: call.id,
+        input: input,
+        decision: decision,
+        origin: origin,
+        reasonType: reasonType,
+        isMain: isMain,
+        agentId: isMain ? null : run.agentId,
+        message: message,
+      );
+    } on Object {
+      // Host fact recording is best-effort; a missing fact fails closed at
+      // acceptance instead of blocking the tool result itself.
+    }
   }
 
   /// Whether [tool] explicitly opted in to in-flight sharing for [input],
