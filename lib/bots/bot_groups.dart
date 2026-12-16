@@ -17,6 +17,8 @@ import '../chat/chat_session.dart';
 import '../link/chat_codec.dart';
 import '../workspace/workspace.dart';
 import 'bot.dart';
+import 'bot_deliveries.dart';
+import 'bot_delivery.dart';
 import 'bot_folders_io.dart' show DataBotFolders;
 import 'bot_group_prompt.dart';
 import 'bot_life.dart';
@@ -73,6 +75,10 @@ class BotGroups extends ChangeNotifier {
   /// How long one may take over its turn before it goes to another.
   Duration stuck = const Duration(minutes: 3);
 
+  /// How long a message a member has not been shown, nor received, waits
+  /// in its deliveries before it is [Delivery.expired]: none, it never is.
+  Duration expiry = const Duration(days: 7);
+
   Workspace get _workspace => bots.workspace;
 
   /// The folder of the groups', in the bots'.
@@ -102,6 +108,14 @@ class BotGroups extends ChangeNotifier {
 
   /// The members' conversations followed.
   final Map<ChatSession, VoidCallback> _followed = {};
+
+  /// Each group's deliveries, read from its [deliveriesFile] when it is
+  /// started or first asked, kept in it as they move ([Deliveries]).
+  final Map<String, Deliveries> _deliveries = {};
+
+  /// How many of [group]'s messages have a delivery kept (any member's).
+  @visibleForTesting
+  int groupDeliveries(String group) => _deliveries[group]?.length ?? 0;
 
   /// How many conversations are followed now: under test, for the
   /// closed ones [_follow] drops.
@@ -139,6 +153,12 @@ class BotGroups extends ChangeNotifier {
   /// Where [group]'s chat is, as its bots read it.
   String chatFile(String group) => p.join(_folderOf(group), 'chat.md');
 
+  /// Where [group]'s deliveries are kept, a line each: {"seq": its
+  /// message's number, "member": whose it is, "state": its [Delivery.name],
+  /// "at": when it moved, in ms}, for each delivery written or moved.
+  String deliveriesFile(String group) =>
+      p.join(_folderOf(group), 'deliveries.jsonl');
+
   /// Where [bot] had a conversation of [group]'s, before its groups came
   /// to its one conversation: gone as the app starts.
   static String memberFolder(Bot bot, String group) =>
@@ -167,13 +187,13 @@ class BotGroups extends ChangeNotifier {
         _chatIndex[group.id] = index;
       }
       _trim(group.id);
-      final room = _room(group.id);
-      // What came before this run, theirs to read: not told again.
-      for (final member in group.members) {
-        room.told[member] = lastSeq;
-      }
+      // What came before this run, theirs to read: not told again. Its
+      // deliveries as they are, not the numbers it was told: those kept
+      // are read from the file, and its messages not yet expired looked
+      // at once it is started.
       _seen[group.id] = lastSeq;
       _unreadCount[group.id] = 0;
+      _restoreDeliveries(group, all);
     }
     // The conversations each bot had of its groups, before: its one now.
     for (final group in _groups) {
@@ -267,19 +287,23 @@ class BotGroups extends ChangeNotifier {
   }
 
   /// [group]'s messages in memory down to the latest [kept], with their
-  /// places in its chat: the rest are only in its file.
+  /// places in its chat: the rest are only in its file. Its deliveries
+  /// follow them ([_pruneDeliveries]).
   void _trim(String group) {
     final messages = _messages[group];
     final keep = kept < 0 ? 0 : kept;
-    if (messages == null || messages.length <= keep) return;
-    final gone = messages.sublist(0, messages.length - keep);
-    messages.removeRange(0, gone.length);
-    final lines = _chatIndex[group]?.lines;
-    if (lines != null) {
-      for (final message in gone) {
-        lines.remove(message.seq);
+    if (messages == null) return;
+    if (messages.length > keep) {
+      final gone = messages.sublist(0, messages.length - keep);
+      messages.removeRange(0, gone.length);
+      final lines = _chatIndex[group]?.lines;
+      if (lines != null) {
+        for (final message in gone) {
+          lines.remove(message.seq);
+        }
       }
     }
+    _pruneDeliveries(group);
   }
 
   /// [group]'s index against [all] its messages: it, if its chat on disk
@@ -649,18 +673,27 @@ class BotGroups extends ChangeNotifier {
     _lastSeq.remove(id);
     _unreadCount.remove(id);
     _chatIndex.remove(id);
+    _deliveries.remove(id);
     bots.folders.delete(_folderOf(id));
     _saveGroups();
     _writeWorld();
     notifyListeners();
   }
 
-  /// [member] out of [group]: not told of it any more.
+  /// [member] out of [group]: not told of it any more; what it was not
+  /// shown yet of it expires with it ([Delivery.expired]).
   void _leave(String group, String member) {
     // Its turn here will not end as one: its pictures for it go with it.
     if (_answering.containsKey((member, group))) _webPictures.remove(member);
     _rooms[group]?.forget(member);
     _answering.remove((member, group));
+    if (byId(group) != null) {
+      final deliveries = _deliveriesOf(group);
+      for (final seq in deliveries.seqs.toList()) {
+        deliveries.move(seq, member, Delivery.expired, bots.now);
+      }
+      _pruneDeliveries(group);
+    }
     final bot = bots.byId(member);
     if (bot != null) _dropOld(bot, group);
   }
@@ -713,9 +746,15 @@ class BotGroups extends ChangeNotifier {
       );
       for (final gone in group.members.where((m) => !kept.contains(m))) {
         _rooms[group.id]?.forget(gone);
-        // Gone altogether: its pictures for a turn here go with it.
+        // Gone altogether: its pictures for a turn here go with it, and
+        // what it was not shown of the group it is no longer told.
         _webPictures.remove(gone);
+        final deliveries = _deliveriesOf(group.id);
+        for (final seq in deliveries.seqs.toList()) {
+          deliveries.move(seq, gone, Delivery.expired, bots.now);
+        }
       }
+      _pruneDeliveries(group.id);
       changed = true;
     }
     if (!changed) return;
@@ -1088,6 +1127,7 @@ class BotGroups extends ChangeNotifier {
       _unreadCount[group.id] = (_unreadCount[group.id] ?? 0) + 1;
     }
     _appendMessage(group, message);
+    _born(group, message);
     _trim(group.id);
     _live(group, message);
     notifyListeners();
@@ -1150,6 +1190,235 @@ class BotGroups extends ChangeNotifier {
     _wake(group.id, member);
   }
 
+  // --- Its deliveries ------------------------------------------------------
+
+  /// [group]'s messages as far as each of its members has them: each
+  /// message's number, its [DeliveryState] for every member it is not the
+  /// sender of, by the member's id ([receipts]); for one member alone,
+  /// [memberReceipts].
+  ///
+  /// Every member of the group but a message's sender is a recipient of
+  /// it: its [Delivery] for it starts [Delivery.pending] when the message
+  /// is written ([_born]), and moves only as [DeliveryState.canMoveTo]
+  /// says, never back:
+  /// - [Delivery.delivered]: a turn of the member's is shown the message
+  ///   in its context ([_shown]);
+  /// - [Delivery.read]: the member answers in a turn told of it
+  ///   ([_answered]);
+  /// - [Delivery.missed]: the conversation goes to another before the
+  ///   member answers what it was shown ([_missed]);
+  /// - [Delivery.expired]: no turn of the member's was shown it in time
+  ///   ([expiry] past its writing, or the member gone from the group), a
+  ///   [Delivery.pending] or [Delivery.delivered] one ([_sweepExpired]).
+  ///
+  /// Kept in [deliveriesFile] as each move is taken, and read again when
+  /// the app starts ([_restoreDeliveries]): not what was only in memory.
+  /// A file that does not read (none there, or no line that does) is
+  /// taken as none, and each message starts [Delivery.pending] for its
+  /// recipients, written as it moves; a line that does not read is
+  /// skipped, and what it would have said stays as it was.
+  ///
+  /// Bounded with [kept]: a message's deliveries are dropped once its
+  /// number is past the latest [kept] messages kept (its file's) and no
+  /// recipient's is still [waiting] (pending or delivered): a message not
+  /// yet shown keeps its [Delivery.pending], one past its time its
+  /// [Delivery.expired], never dropped as pending without an end.
+  Map<int, Map<String, DeliveryState>> receipts(String group) =>
+      _deliveriesOf(group).view;
+
+  /// [group]'s [seq], for each member it has a [DeliveryState] for: none
+  /// for one it has none.
+  Map<String, DeliveryState> receipt(String group, int seq) =>
+      Map.unmodifiable(_deliveriesOf(group).of(seq) ?? const {});
+
+  /// [group]'s messages as far as [member], one of its members, has them:
+  /// each message's number ([seq]), its [Delivery] ([delivery]) and when
+  /// it last moved ([at]), for those from [since]'s number on and up to
+  /// [before]'s (all, none given).
+  List<({int seq, Delivery delivery, DateTime? at})> memberReceipts(
+    String group,
+    String member, {
+    int? since,
+    int? before,
+  }) {
+    final out = <({int seq, Delivery delivery, DateTime? at})>[];
+    for (final MapEntry(key: seq, value: states)
+        in _deliveriesOf(group).view.entries) {
+      if (since != null && seq < since) continue;
+      if (before != null && seq > before) continue;
+      if (states[member] case final state?) {
+        out.add((seq: seq, delivery: state.state, at: state.at));
+      }
+    }
+    return out..sort((a, b) => a.seq.compareTo(b.seq));
+  }
+
+  /// [group]'s deliveries, as kept this run, or read from its file.
+  Deliveries _deliveriesOf(String group) => _deliveries.putIfAbsent(
+    group,
+    () => _readDeliveries(group),
+  );
+
+  /// [group]'s deliveries as its [deliveriesFile] has them, a line each,
+  /// a later line for the same one moving it on; each move taken after is
+  /// appended.
+  Deliveries _readDeliveries(String group) {
+    final deliveries = Deliveries(
+      (line) => _append(
+        deliveriesFile(group),
+        Uint8List.fromList(utf8.encode('${jsonEncode(line)}\n')),
+      ),
+    );
+    for (final line in _readText(deliveriesFile(group)).split('\n')) {
+      if (line.trim().isEmpty) continue;
+      final Object? json;
+      try {
+        json = jsonDecode(line);
+      } on FormatException {
+        continue;
+      }
+      if (json is! Map<String, Object?>) continue;
+      final seq = switch (json['seq']) {
+        final num n => n.toInt(),
+        _ => null,
+      };
+      final member = json['member'];
+      final state = deliveryOf(json['state']);
+      if (seq == null || seq < 1 || member is! String || member.isEmpty) {
+        continue;
+      }
+      if (state == null) continue;
+      final at = switch (json['at']) {
+        final num ms => DateTime.fromMillisecondsSinceEpoch(ms.toInt()),
+        _ => null,
+      };
+      deliveries.set(seq, member, DeliveryState(state, at));
+    }
+    return deliveries;
+  }
+
+  /// [group]'s deliveries when it starts: for each of its messages, in
+  /// memory and in its file, each member it is not the sender of has its
+  /// kept [DeliveryState] if it has one, else [Delivery.pending] at the
+  /// message's time (a message before deliveries were kept too); its
+  /// expired ones found, its past ones dropped.
+  void _restoreDeliveries(BotGroup group, List<LinkGroupMessage> all) {
+    final deliveries = _deliveriesOf(group.id);
+    for (final message in all) {
+      for (final member in group.members) {
+        if (member == message.from) continue;
+        if (deliveries.state(message.seq, member) != null) continue;
+        deliveries.set(
+          message.seq,
+          member,
+          DeliveryState(Delivery.pending, message.at),
+        );
+      }
+    }
+    _sweepExpired(group);
+    _pruneDeliveries(group.id);
+  }
+
+  /// [message] kept in [group]: each member it is not the sender of has it
+  /// [Delivery.pending] at its time, kept.
+  void _born(BotGroup group, LinkGroupMessage message) {
+    final deliveries = _deliveriesOf(group.id);
+    for (final member in group.members) {
+      if (member == message.from) continue;
+      deliveries.open(message.seq, member, message.at);
+    }
+  }
+
+  /// [member], shown [group]'s [seqs] in a turn of it (its own left out):
+  /// each of its [Delivery.pending] among them is [Delivery.delivered]
+  /// now, kept.
+  void _shown(BotGroup group, String member, Iterable<int> seqs) {
+    final deliveries = _deliveriesOf(group.id);
+    for (final seq in seqs) {
+      deliveries.move(seq, member, Delivery.delivered, bots.now);
+    }
+  }
+
+  /// [member] answered in a turn told of [group]: each message of it it
+  /// had not read (pending, delivered or missed; its own left out) is
+  /// [Delivery.read] now, kept. One it expired on stays so; one read as
+  /// is.
+  void _answered(BotGroup group, String member) {
+    final deliveries = _deliveriesOf(group.id);
+    for (final seq in deliveries.seqs.toList()) {
+      deliveries.move(seq, member, Delivery.read, bots.now);
+    }
+  }
+
+  /// [member], from whom [group]'s conversation went before it answered
+  /// what it was shown: each message it was delivered ([Delivery.delivered])
+  /// and had not read is [Delivery.missed] for it, kept. One it was only
+  /// pending for (never shown it) stays pending: it may still be told.
+  void _missed(String group, String member) {
+    final deliveries = _deliveriesOf(group);
+    for (final seq in deliveries.seqs.toList()) {
+      deliveries.move(seq, member, Delivery.missed, bots.now);
+    }
+  }
+
+  /// Finds [group]'s messages expired, when it starts and after its
+  /// deliveries change: for each message it has, past [expiry] from its
+  /// writing ([bots.now] more than [expiry] after its time), or for a
+  /// recipient the group no longer has, each recipient still
+  /// [Delivery.pending] or [Delivery.delivered] is [Delivery.expired] now,
+  /// kept. Read stays read; missed stays missed.
+  void _sweepExpired(BotGroup group) {
+    final deliveries = _deliveriesOf(group.id);
+    if (deliveries.length == 0) return;
+    final members = {for (final member in group.members) member};
+    final bySeq = <int, LinkGroupMessage>{
+      for (final message in _diskMessages(group.id)) message.seq: message,
+      for (final message in _messages[group.id] ?? const <LinkGroupMessage>[])
+        message.seq: message,
+    };
+    for (final seq in deliveries.seqs.toList()) {
+      final message = bySeq[seq];
+      if (message == null) continue;
+      final past =
+          expiry > Duration.zero && bots.now.difference(message.at) > expiry;
+      for (final member in (deliveries.of(seq) ?? const {}).keys.toList()) {
+        final state = deliveries.state(seq, member)!.state;
+        if (!waiting(state)) continue;
+        if (!past && members.contains(member)) continue;
+        deliveries.move(seq, member, Delivery.expired, bots.now);
+      }
+    }
+  }
+
+  /// [group]'s deliveries down to what is bounded ([kept]): a message
+  /// keeps its deliveries while its number is among the latest [kept]
+  /// messages (its file's) or while any recipient's is still [waiting]
+  /// (pending or delivered). Once both are past (every recipient
+  /// concluded read, missed or expired, and its number past what is
+  /// kept), its deliveries are dropped.
+  void _pruneDeliveries(String group) {
+    final deliveries = _deliveries[group];
+    if (deliveries == null || deliveries.length == 0) return;
+    final keep = kept < 0 ? 0 : kept;
+    final bySeq = <int, LinkGroupMessage>{
+      for (final message in _diskMessages(group)) message.seq: message,
+      for (final message in _messages[group] ?? const <LinkGroupMessage>[])
+        message.seq: message,
+    };
+    final numbers = bySeq.keys.toList()..sort();
+    final within = keep == 0
+        ? const <int>{}
+        : numbers
+              .skip(numbers.length > keep ? numbers.length - keep : 0)
+              .toSet();
+    for (final seq in deliveries.seqs.toList()) {
+      if (within.contains(seq)) continue;
+      final states = deliveries.of(seq)!;
+      if (states.values.any((s) => waiting(s.state))) continue;
+      deliveries.drop(seq);
+    }
+  }
+
   /// [member], who has [group]'s conversation, told of it: the latest
   /// messages, whose turn it is. Later, if it is at work.
   void _wake(String group, String member) {
@@ -1178,6 +1447,13 @@ class BotGroups extends ChangeNotifier {
     final looked = room.looked[member];
     room.told[member] = _lastSeq[group] ?? 0;
     room.looked[member] = bots.now;
+    // Shown it: each of the messages it is shown, not its own, is
+    // [Delivery.delivered] for it if it was [Delivery.pending].
+    _shown(
+      found,
+      member,
+      [for (final message in shown) if (message.from != member) message.seq],
+    );
     _answering[(member, group)] = bots.now;
     room.stuck?.cancel();
     room.stuck = Timer(stuck, () {
@@ -1314,6 +1590,8 @@ class BotGroups extends ChangeNotifier {
             '$meant, but $who $why; no one else is free, so $who keeps it';
       return notifyListeners();
     }
+    // The conversation gone to another, before it answered: what it was
+    // told and has not read is [Delivery.missed] for it.
     room
       ..holder = null
       ..stuck?.cancel()
@@ -1321,6 +1599,7 @@ class BotGroups extends ChangeNotifier {
     room
       ..left -= 1
       ..instead = '$meant, but $who $why';
+    _missed(group.id, member);
     _give(
       group,
       pick[random.nextInt(pick.length)],
@@ -1403,6 +1682,9 @@ class BotGroups extends ChangeNotifier {
       room.stuck = null;
     }
     _answering.remove((member, group));
+    // It answered the group: what it was told of it, and had not read,
+    // is [Delivery.read] for it, as is anything new since it was told.
+    _answered(found, member);
     // With those it sent from files or the web meanwhile.
     images = [...images, ...?_webPictures.remove(member)];
     reply = ChatCodec.sanitizeBotReply(reply, finalReply: true);
