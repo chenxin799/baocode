@@ -5332,6 +5332,13 @@ class Workspace extends ChangeNotifier implements ColorThemeStorage {
     for (final project in _projects) {
       _resources.invalidateCachePath(project.root);
     }
+    // The UI caches belong to the app's workspace: when the last workspace
+    // on this registry goes, release that owner too instead of leaving an
+    // unowned cache registration behind.
+    if (_resources.ownersFor(kind: 'workspace').isEmpty) {
+      final ui = _resources.ownerById(ChatUiCaches.ownerId);
+      if (ui != null) unawaited(_resources.releaseOwner(ui));
+    }
     super.dispose();
   }
 }

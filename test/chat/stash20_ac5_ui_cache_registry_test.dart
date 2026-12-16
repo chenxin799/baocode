@@ -26,7 +26,10 @@ void _clearAll() {
   debugClearTerminalOutputCache();
   debugClearParsedMarkdown();
   ChatFileImageCache.onAccess = null;
+  ChatFileImageCache.onChanged = null;
+  ChatFileImageCache.activateOwner();
   ChatFileImageCache.clear();
+  MermaidCodeBlock.setSceneCacheHooks();
   MermaidCodeBlock.clearCache();
 }
 

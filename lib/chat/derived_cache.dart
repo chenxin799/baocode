@@ -177,9 +177,13 @@ class ContentAddressedCache<V extends Object> {
   int get misses => _misses;
   int get evictions => _evictions;
 
-  /// Called whenever this cache is looked up or changed, so a resource
-  /// registry can keep its last activity current.
+  /// Called whenever this cache is looked up, so a resource registry can
+  /// keep its last activity current.
   void Function()? onAccess;
+
+  /// Called after this cache is mutated (a write or invalidation), so a
+  /// resource registry can immediately enforce its shared budget.
+  void Function()? onMutated;
 
   /// The value kept for [key], touched as most recently used; null when
   /// absent.
@@ -207,11 +211,13 @@ class ContentAddressedCache<V extends Object> {
     final bytes = sizeOf(value);
     if (bytes > maxBytes || maxEntries == 0) {
       if (previous != null) _evictions++;
+      onMutated?.call();
       return;
     }
     _entries[key] = _CacheEntry(value, bytes);
     _bytes += bytes;
     trim();
+    onMutated?.call();
   }
 
   /// Sets both limits at once, trimming to them afterwards even when the
@@ -260,7 +266,6 @@ class ContentAddressedCache<V extends Object> {
   /// accounted; returns the bytes freed. Used when a shared budget trims
   /// this cache.
   int evictToBytes(int targetBytes) {
-    onAccess?.call();
     final before = _bytes;
     var target = targetBytes < 0 ? 0 : targetBytes;
     while (_entries.isNotEmpty && _bytes > target) {

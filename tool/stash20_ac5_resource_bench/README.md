@@ -17,6 +17,10 @@ RSS/PSS/thread/FD/CPU samples) and test logs.
 - `test/chat/stash20_ac5_ui_cache_registry_test.dart`: all chat UI caches
   registered under one owner, path-scope invalidation, shared budget trim,
   owner release clearing.
+- `test/chat/stash20_ac5_counterexamples_test.dart`: immediate shared-budget
+  enforcement on sync/async writes and registration, desktop image byte
+  budget, owner-release races with in-flight image reads/stamp updates, and
+  stale-generation rejection after reactivation.
 - `test/chat/stash20_ac5_resource_bench_test.dart`: long session, normal Q&A
   overhead, multi-session idle reclamation, 10k-line log/diff first screen
   versus complete expansion, ANSI/copy/tail/follow-end checks.

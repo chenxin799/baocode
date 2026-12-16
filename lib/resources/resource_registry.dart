@@ -146,12 +146,24 @@ class ResourceHandle {
     _entry.touch(at ?? _registry.now());
   }
 
-  /// Updates a non-dynamic resource's accounted size.
+  /// Updates a non-dynamic resource's accounted size and enforces the shared
+  /// cache budget immediately when this is a cache.
   void update({int? bytes, int? entries}) {
     if (_entry.closed) return;
     if (bytes != null) _entry.bytes = bytes < 0 ? 0 : bytes;
     if (entries != null) _entry.entries = entries < 0 ? 0 : entries;
+    changed();
+  }
+
+  /// Reports that the resource's contents changed (e.g. a cache write or an
+  /// async load completed): updates its last activity and, for a cache,
+  /// immediately enforces the registry's shared cache budget.
+  void changed() {
+    if (_entry.closed) return;
     touch();
+    if (_entry.kind == ResourceKind.cache) {
+      _registry.enforceCacheBudget();
+    }
   }
 
   Future<void> close() => _registry._closeEntry(_entry);
@@ -513,6 +525,7 @@ class ResourceRegistry {
     _byId[entry.id] = entry;
     owned.add(entry);
     owner.touch(at);
+    if (kind == ResourceKind.cache) enforceCacheBudget();
     return ResourceHandle._(this, entry);
   }
 
@@ -543,6 +556,9 @@ class ResourceRegistry {
       ..invalidateScope = invalidateScope
       ..invalidateScopeWhere = invalidateScopeWhere
       ..trimToBytes = trimToBytes;
+    // A cache registered with existing content must already fit the shared
+    // budget; do not wait for a later access or idle prune.
+    enforceCacheBudget();
     return handle;
   }
 

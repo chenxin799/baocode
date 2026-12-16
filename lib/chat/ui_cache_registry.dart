@@ -38,17 +38,18 @@ abstract final class ChatUiCaches {
         readMaxBytes: maxBytes,
         readMaxEntries: maxEntries,
         clear: () {
-          cache.onAccess = null;
+          cache
+            ..onAccess = null
+            ..onMutated = null;
           clear();
         },
         invalidateScope: cache.invalidateScope,
         invalidateScopeWhere: cache.invalidateScopeWhere,
         trimToBytes: cache.evictToBytes,
       );
-      cache.onAccess = () {
-        handle.touch();
-        registry.enforceCacheBudget();
-      };
+      cache
+        ..onAccess = handle.touch
+        ..onMutated = handle.changed;
     }
 
     trackContentCache(
@@ -75,17 +76,17 @@ abstract final class ChatUiCaches {
       readMaxEntries: () => markdownParseCacheMaxEntries,
       clear: () {
         setMarkdownParseCacheOnAccess(null);
+        setMarkdownParseCacheOnMutated(null);
         clearMarkdownParseCache();
       },
       invalidateScope: markdownParseCacheInvalidateScope,
       invalidateScopeWhere: markdownParseCacheInvalidateScopeWhere,
       trimToBytes: markdownParseCacheEvictToBytes,
     );
-    setMarkdownParseCacheOnAccess(() {
-      markdownHandle.touch();
-      registry.enforceCacheBudget();
-    });
+    setMarkdownParseCacheOnAccess(markdownHandle.touch);
+    setMarkdownParseCacheOnMutated(markdownHandle.changed);
 
+    ChatFileImageCache.activateOwner();
     late ResourceHandle imageHandle;
     imageHandle = owner.trackCache(
       name: 'chat-file-images',
@@ -95,7 +96,8 @@ abstract final class ChatUiCaches {
       readMaxEntries: () => ChatFileImageCache.maxEntries,
       clear: () {
         ChatFileImageCache.onAccess = null;
-        ChatFileImageCache.clear();
+        ChatFileImageCache.onChanged = null;
+        ChatFileImageCache.releaseOwner();
       },
       invalidateScopeWhere: (test) => ChatFileImageCache.invalidatePathWhere(
         // A file's path belongs to the scope whose root contains it.
@@ -103,18 +105,24 @@ abstract final class ChatUiCaches {
       ),
       trimToBytes: ChatFileImageCache.evictToBytes,
     );
-    ChatFileImageCache.onAccess = () {
-      imageHandle.touch();
-      registry.enforceCacheBudget();
-    };
+    ChatFileImageCache.onAccess = imageHandle.touch;
+    ChatFileImageCache.onChanged = imageHandle.changed;
 
-    owner.trackCache(
+    late ResourceHandle mermaidHandle;
+    mermaidHandle = owner.trackCache(
       name: 'mermaid-scenes',
       readBytes: () => MermaidCodeBlock.sceneCacheBytes,
       readEntries: () => MermaidCodeBlock.sceneCacheEntries,
       readMaxEntries: () => MermaidCodeBlock.sceneCacheMaxEntries,
-      clear: MermaidCodeBlock.clearSceneCache,
+      clear: () {
+        MermaidCodeBlock.setSceneCacheHooks();
+        MermaidCodeBlock.clearSceneCache();
+      },
       trimToBytes: MermaidCodeBlock.evictSceneCacheToBytes,
+    );
+    MermaidCodeBlock.setSceneCacheHooks(
+      onAccess: mermaidHandle.touch,
+      onMutated: mermaidHandle.changed,
     );
     return owner;
   }

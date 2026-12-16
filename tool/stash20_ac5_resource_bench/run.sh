@@ -42,6 +42,7 @@ run_commands() {
     test/resources/resource_registry_test.dart \
     test/chat/stash20_ac5_resource_lifecycle_test.dart \
     test/chat/stash20_ac5_ui_cache_registry_test.dart \
+    test/chat/stash20_ac5_counterexamples_test.dart \
     --reporter expanded
   echo "--- AC5 benchmark ---"
   flutter test --no-pub \

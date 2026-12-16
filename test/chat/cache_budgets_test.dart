@@ -74,13 +74,14 @@ void main() {
       return read;
     }
 
-    test('the total budget is the engine image cache’s headless, none on '
-        'the desktop', () {
+    test('the total budget is the engine image cache’s, headless or '
+        'desktop', () {
       AppPlatform.debugHeadless = true;
       expect(ChatFileImageCache.totalBytesBudget, MemoryBudget.imageCacheBytes);
       expect(MemoryBudget.imageCacheBytes, 8 << 20);
       AppPlatform.debugHeadless = false;
-      expect(ChatFileImageCache.totalBytesBudget, 0);
+      expect(ChatFileImageCache.totalBytesBudget, MemoryBudget.imageCacheBytes);
+      expect(MemoryBudget.imageCacheBytes, 48 << 20);
     });
 
     test('over the headless budget the oldest is dropped and read again', () async {
@@ -156,11 +157,11 @@ void main() {
         final read = await load('/p/d$i.png');
         first ??= read;
       }
-      expect(ChatFileImageCache.totalBytesBudget, 0);
+      expect(ChatFileImageCache.totalBytesBudget, 48 << 20);
       expect(
         ChatFileImageCache.debugCachedBytes,
         10 * mb,
-        reason: 'past the headless budget, kept on the desktop',
+        reason: '10MB stays within the desktop 48MB total budget',
       );
       expect(identical(ChatFileImageCache.readOf(files, '/p/d0.png'), first), isTrue);
     });

@@ -484,6 +484,8 @@ int markdownParseCacheEvictToBytes(int targetBytes) =>
     _MarkdownViewState._parseCache.evictToBytes(targetBytes);
 void setMarkdownParseCacheOnAccess(void Function()? onAccess) =>
     _MarkdownViewState._parseCache.onAccess = onAccess;
+void setMarkdownParseCacheOnMutated(void Function()? onMutated) =>
+    _MarkdownViewState._parseCache.onMutated = onMutated;
 void clearMarkdownParseCache() {
   _MarkdownViewState._parseCache
     ..clear()

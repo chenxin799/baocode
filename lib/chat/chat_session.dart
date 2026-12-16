@@ -1476,7 +1476,8 @@ class ChatSession extends ChangeNotifier implements ChatFeed {
             (t) =>
                 t.id == task.id &&
                 t.background &&
-                t.status == CommandStatus.running,
+                t.status == CommandStatus.running &&
+                t.stoppable,
           );
           if (stillRunning) taskKernel?.stopTask(task.id);
         },

@@ -54,6 +54,16 @@ class MermaidCodeBlock extends StatefulWidget {
   /// How long a fence left open is still taken to be being written.
   static const quietFor = Duration(seconds: 3);
 
+  /// Sets the scene cache's activity/mutation hooks for the resource
+  /// registry (null on owner release).
+  static void setSceneCacheHooks({
+    void Function()? onAccess,
+    void Function()? onMutated,
+  }) {
+    _MermaidCodeBlockState._sceneCacheOnAccess = onAccess;
+    _MermaidCodeBlockState._sceneCacheOnMutated = onMutated;
+  }
+
   /// Clears the scene cache.
   static void clearSceneCache() {
     _MermaidCodeBlockState._sceneCache.clear();
@@ -186,6 +196,8 @@ class _MermaidCodeBlockState extends State<MermaidCodeBlock> {
 
   static const _sceneCacheLimit = 32;
   static final Map<_MermaidCacheKey, _MermaidCachedScene> _sceneCache = {};
+  static void Function()? _sceneCacheOnAccess;
+  static void Function()? _sceneCacheOnMutated;
   static final LinkedHashSet<_MermaidCodeBlockState> _renderQueue =
       LinkedHashSet<_MermaidCodeBlockState>.identity();
   static bool _drainScheduled = false;
@@ -225,6 +237,7 @@ class _MermaidCodeBlockState extends State<MermaidCodeBlock> {
       if (next._renderedKey == key) continue;
       if (_sceneCache.remove(key) case final cached?) {
         _sceneCache[key] = cached;
+        _sceneCacheOnAccess?.call();
         next._applyResolved(key, cached.scene, cached.across);
         continue;
       }
@@ -256,6 +269,7 @@ class _MermaidCodeBlockState extends State<MermaidCodeBlock> {
       if (_sceneCache.length > _sceneCacheLimit) {
         _sceneCache.remove(_sceneCache.keys.first);
       }
+      _sceneCacheOnMutated?.call();
     }
     _applyResolved(key, scene, across);
   }
@@ -464,6 +478,7 @@ class _MermaidCodeBlockState extends State<MermaidCodeBlock> {
     if (!(_pending?.isActive ?? false) && _renderedKey != cacheKey) {
       if (_sceneCache.remove(cacheKey) case final cached?) {
         _sceneCache[cacheKey] = cached;
+        _sceneCacheOnAccess?.call();
         _cancelQueued();
         _renderedKey = cacheKey;
         _scene = cached.scene;
