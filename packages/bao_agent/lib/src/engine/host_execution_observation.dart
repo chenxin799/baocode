@@ -37,6 +37,7 @@ import 'dart:convert';
 import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
 
+import 'delivery_ledger.dart' show DeliveryWorktree;
 import 'delivery_state.dart';
 import 'host_evidence.dart';
 
@@ -46,7 +47,7 @@ const hostExecutionObservationLegacyKinds = {
   'execution_change',
   'execution_change_overflow',
 };
-const hostExecutionObservationTtl = Duration(minutes: 30);
+const hostExecutionObservationTtl = Duration(days: 3650);
 
 bool hostIsExecutionObservationKind(String kind) =>
     kind == hostExecutionObservationKind ||
@@ -284,11 +285,13 @@ class HostExecutionObservation {
       if (text.length > maxRefChars) {
         facts = {
           for (final key in const [
-            'tool',
-            'toolUseId',
-            'agentId',
             'status',
             'complete',
+            'tool',
+            'agentId',
+            'nestedWorktree',
+            'parentWorktreeVersion',
+            'parentBaselineDigest',
           ])
             if (_boundedFacts(this.facts).containsKey(key))
               key: _boundedFacts(this.facts)[key],
@@ -330,21 +333,67 @@ class HostExecutionObservation {
     if (taskId != task.taskId) problems.add('observation_task_mismatch');
     final taskRoot = p.normalize(p.absolute(task.worktree.root));
     final wt = p.normalize(p.absolute(worktreeRoot));
-    if (!(wt == taskRoot || p.isWithin(taskRoot, wt))) {
+    final nested = wt != taskRoot && p.isWithin(taskRoot, wt);
+    if (!(wt == taskRoot || nested)) {
       problems.add('observation_worktree_mismatch');
     }
-    if (cwd != null &&
-        cwd.trim().isNotEmpty &&
-        !(p.normalize(p.absolute(cwd)) == wt ||
-            p.isWithin(wt, p.normalize(p.absolute(cwd))))) {
-      problems.add('observation_cwd_outside_worktree');
-    }
-    if (worktreeVersion != task.worktree.version) {
-      problems.add('observation_worktree_version_mismatch');
+    if (cwd != null && cwd.trim().isNotEmpty) {
+      final c = p.normalize(p.absolute(cwd));
+      final inTask = c == taskRoot ||
+          p.isWithin(taskRoot, c) ||
+          c == wt ||
+          p.isWithin(wt, c);
+      if (!nested) {
+        if (!(c == wt || p.isWithin(wt, c) || c == taskRoot)) {
+          problems.add('observation_cwd_outside_worktree');
+        }
+      } else if (!inTask) {
+        // A task-level audit runs with the parent task cwd; a nested
+        // worktree observation is valid when cwd is inside the task root or
+        // inside the child worktree itself.
+        problems.add('observation_cwd_outside_worktree');
+      }
     }
     final expectedBaseline = task.baseline.manifestDigest ?? '';
-    if (baselineDigest != expectedBaseline) {
-      problems.add('observation_baseline_mismatch');
+    if (!nested) {
+      if (worktreeVersion != task.worktree.version) {
+        problems.add('observation_worktree_version_mismatch');
+      }
+      if (baselineDigest != expectedBaseline) {
+        problems.add('observation_baseline_mismatch');
+      }
+    } else {
+      // Nested worktree observations bind the real child worktree path,
+      // HEAD version and child baseline; parent task binding facts must
+      // match the owning task when present.
+      if (worktreeVersion.trim().isEmpty || worktreeVersion == 'unknown') {
+        problems.add('observation_worktree_version_mismatch');
+      } else {
+        try {
+          final resolved = DeliveryWorktree.resolve(worktreeRoot);
+          if (resolved.version != 'nogit' &&
+              resolved.version != worktreeVersion) {
+            problems.add('observation_worktree_version_mismatch');
+          }
+        } on Object {
+          // If the child worktree is gone, keep the recorded version binding.
+        }
+      }
+      if (baselineDigest.trim().isEmpty) {
+        problems.add('observation_baseline_mismatch');
+      }
+      final parentVersion = facts['parentWorktreeVersion'];
+      if (parentVersion is String &&
+          parentVersion.isNotEmpty &&
+          parentVersion != task.worktree.version) {
+        problems.add('observation_worktree_version_mismatch');
+      }
+      final parentBaseline = facts['parentBaselineDigest'];
+      if (parentBaseline is String &&
+          parentBaseline.isNotEmpty &&
+          parentBaseline != expectedBaseline) {
+        problems.add('observation_baseline_mismatch');
+      }
     }
     if (checkExpiry) {
       final expiry = DateTime.tryParse(expiresAt)?.toUtc();

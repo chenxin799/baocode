@@ -1265,6 +1265,7 @@ void main() {
         recordedAt: DateTime.now().toUtc().subtract(
           const Duration(hours: 2),
         ),
+        ttl: const Duration(minutes: 1),
       );
       expect(
         _codes(
@@ -1389,6 +1390,70 @@ void main() {
           cwd: h.cwd,
         ).violations,
         isEmpty,
+      );
+    });
+
+    test('nested worktree observation binds child path/version/baseline and '
+        'parent task facts, and historical TTL does not veto', () async {
+      final h = await Harness.start(files: {'a.txt': 'hello'});
+      addTearDown(h.dispose);
+      h.model.script.add(Reply.text('ready'));
+      await h.turn('boot');
+      final task = h.engine.declareTask(_ac);
+      final child = p.join(h.cwd, '.claude', 'worktrees', 'child-1');
+      Directory(child).createSync(recursive: true);
+      final nested = HostExecutionObservation.create(
+        id: 'obs_nested',
+        kind: hostExecutionObservationKind,
+        taskId: task.taskId,
+        worktreeRoot: p.normalize(child),
+        worktreeVersion: 'git:child-head',
+        baselineDigest: 'child-baseline-digest',
+        sourceId: 'op_nested',
+        facts: {
+          'tool': 'Bash',
+          'nestedWorktree': true,
+          'parentWorktreeVersion': task.worktree.version,
+          'parentBaselineDigest': task.baseline.manifestDigest!,
+          'complete': true,
+        },
+        recordedAt: DateTime.now().toUtc().subtract(const Duration(hours: 2)),
+        ttl: const Duration(minutes: 1),
+      );
+      final ref = nested.toDeliveryRef();
+      expect(ref.ref.length, lessThanOrEqualTo(800));
+      final audit = hostAuditExecutionObservations(
+        task: task,
+        refs: [ref],
+        cwd: h.cwd,
+      );
+      expect(audit.violations, isEmpty);
+      expect(audit.observations.single.id, 'obs_nested');
+
+      final badParent = HostExecutionObservation.create(
+        id: 'obs_nested_bad',
+        kind: hostExecutionObservationKind,
+        taskId: task.taskId,
+        worktreeRoot: p.normalize(child),
+        worktreeVersion: 'git:child-head',
+        baselineDigest: 'child-baseline-digest',
+        sourceId: 'op_nested_bad',
+        facts: {
+          'nestedWorktree': true,
+          'parentWorktreeVersion': task.worktree.version,
+          'parentBaselineDigest': 'wrong-parent-baseline',
+          'complete': true,
+        },
+      );
+      expect(
+        _codes(
+          hostAuditExecutionObservations(
+            task: task,
+            refs: [badParent.toDeliveryRef()],
+            cwd: h.cwd,
+          ).violations,
+        ),
+        contains('execution_observation_baseline_mismatch'),
       );
     });
 
@@ -1778,6 +1843,18 @@ void main() {
         sourceId: 'op_old',
         facts: const {'changed': ['a.txt'], 'complete': true},
         recordedAt: DateTime.now().toUtc().subtract(const Duration(hours: 2)),
+        ttl: const Duration(minutes: 1),
+      );
+      expect(
+        _codes(
+          hostAuditExecutionObservations(
+            task: task,
+            refs: [oldObservation.toDeliveryRef()],
+            cwd: h.cwd,
+            checkExpiry: true,
+          ).violations,
+        ),
+        contains('execution_observation_expired'),
       );
       h.engine.deliveryTaskStore.addEvidenceRefs(
         taskId: task.taskId,
