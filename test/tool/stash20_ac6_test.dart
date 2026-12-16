@@ -223,6 +223,322 @@ void main() {
     expect(statsOf(const [])['p95'], isNull);
   });
 
+  test('AC6 analyzer counts rework only for mutating calls after failed tool results', () {
+    Map<String, Object?> toolUse(String id, String name) => {
+      'ts_ms': 10,
+      'kind': 'engine_message',
+      'turn_index': 0,
+      'message': {
+        'type': 'assistant',
+        'message': {
+          'content': [
+            {'type': 'tool_use', 'id': id, 'name': name, 'input': {}},
+          ],
+        },
+      },
+    };
+    Map<String, Object?> toolResult(String id, {bool isError = false}) => {
+      'ts_ms': 20,
+      'kind': 'engine_message',
+      'turn_index': 0,
+      'message': {
+        'type': 'user',
+        'message': {
+          'content': [
+            {'type': 'tool_result', 'tool_use_id': id, 'is_error': isError},
+          ],
+        },
+      },
+    };
+    Map<String, Object?> resultEvent() => {
+      'ts_ms': 30,
+      'kind': 'engine_message',
+      'turn_index': 0,
+      'message': {
+        'type': 'result',
+        'subtype': 'success',
+        'is_error': false,
+        'usage': {'input_tokens': 10, 'output_tokens': 2},
+      },
+    };
+
+    // One failed Edit, one read-only call, then a mutation: one rework.
+    final rework = analyzeRawEvents([
+      {
+        'ts_ms': 1,
+        'kind': 'turn_start',
+        'turn_index': 0,
+        'is_final': true,
+      },
+      toolUse('e1', 'Edit'),
+      toolResult('e1', isError: true),
+      toolUse('r1', 'Read'),
+      toolResult('r1'),
+      toolUse('e2', 'Edit'),
+      toolResult('e2'),
+      toolUse('e3', 'Edit'),
+      toolResult('e3'),
+      resultEvent(),
+    ]);
+    expect(rework.failedToolCount, 1);
+    expect(rework.mutationCount, 3);
+    expect(rework.reworkCount, 1);
+
+    // A failed tool result followed only by read-only calls is not rework.
+    final readOnly = analyzeRawEvents([
+      {
+        'ts_ms': 1,
+        'kind': 'turn_start',
+        'turn_index': 0,
+        'is_final': true,
+      },
+      toolUse('b1', 'Bash'),
+      toolResult('b1', isError: true),
+      toolUse('r1', 'Read'),
+      toolResult('r1'),
+      toolUse('g1', 'Grep'),
+      toolResult('g1'),
+      resultEvent(),
+    ]);
+    expect(readOnly.failedToolCount, 1);
+    expect(readOnly.mutationCount, 0);
+    expect(readOnly.reworkCount, 0);
+
+    // Two failures arm at most two reworks, consumed one per mutation.
+    final twoFailures = analyzeRawEvents([
+      {
+        'ts_ms': 1,
+        'kind': 'turn_start',
+        'turn_index': 0,
+        'is_final': true,
+      },
+      toolUse('b1', 'Bash'),
+      toolResult('b1', isError: true),
+      toolUse('b2', 'Bash'),
+      toolResult('b2', isError: true),
+      toolUse('e1', 'Edit'),
+      toolResult('e1'),
+      toolUse('e2', 'Edit'),
+      toolResult('e2'),
+      toolUse('e3', 'Edit'),
+      toolResult('e3'),
+      resultEvent(),
+    ]);
+    expect(twoFailures.failedToolCount, 2);
+    expect(twoFailures.mutationCount, 3);
+    expect(twoFailures.reworkCount, 2);
+  });
+
+  test('AC6 analyzer accumulates session tokens and cost across engine restart', () {
+    Map<String, Object?> resultEvent({
+      required int input,
+      required int output,
+      required int cacheRead,
+      required double cost,
+    }) => {
+      'ts_ms': 30,
+      'kind': 'engine_message',
+      'turn_index': 0,
+      'message': {
+        'type': 'result',
+        'subtype': 'success',
+        'is_error': false,
+        'total_cost_usd': cost,
+        'usage': {
+          'input_tokens': input,
+          'output_tokens': output,
+          'cache_read_input_tokens': cacheRead,
+        },
+        'modelUsage': {
+          'claude-haiku-5-5': {
+            'inputTokens': input,
+            'outputTokens': output,
+            'cacheCreationInputTokens': 0,
+            'cacheReadInputTokens': cacheRead,
+            'costUSD': cost,
+          },
+        },
+      },
+    };
+    final events = <Map<String, Object?>>[
+      {
+        'ts_ms': 1,
+        'kind': 'turn_start',
+        'turn_index': 0,
+        'is_final': false,
+      },
+      resultEvent(
+        input: 4120,
+        output: 115,
+        cacheRead: 2410,
+        cost: 0.0012356,
+      ),
+      {'ts_ms': 40, 'kind': 'restart', 'action': 'closing'},
+      {'ts_ms': 41, 'kind': 'restart', 'action': 'resumed'},
+      {
+        'ts_ms': 42,
+        'kind': 'turn_start',
+        'turn_index': 1,
+        'is_final': true,
+      },
+      resultEvent(
+        input: 9970,
+        output: 431,
+        cacheRead: 7370,
+        cost: 0.0012862,
+      ),
+    ];
+    final analysis = analyzeRawEvents(events);
+    expect(analysis.sessionInputTokens, 14090);
+    expect(analysis.sessionOutputTokens, 546);
+    expect(analysis.sessionCacheReadInputTokens, 9780);
+    expect(analysis.costUsd, closeTo(0.0025218, 1e-9));
+    final usage = analysis.sessionModelUsage['claude-haiku-5-5'] as Map;
+    expect(usage['input_tokens'], 14090);
+    expect(usage['output_tokens'], 546);
+    expect(usage['cache_read_input_tokens'], 9780);
+    expect(usage['cost_usd'] as num, closeTo(0.0025218, 1e-8));
+
+    // Even without explicit restart events, a modelUsage/cost regression
+    // (numbers lower than the current instance's cumulative snapshot) is
+    // treated as a new engine instance and rolled into the totals. Note that
+    // cumulative cost resets are only detectable when the new snapshot is
+    // smaller; the explicit restart event above handles either direction.
+    final withoutRestartEvents = analyzeRawEvents([
+      {
+        'ts_ms': 1,
+        'kind': 'turn_start',
+        'turn_index': 0,
+        'is_final': false,
+      },
+      resultEvent(
+        input: 4120,
+        output: 115,
+        cacheRead: 2410,
+        cost: 0.0012356,
+      ),
+      {
+        'ts_ms': 42,
+        'kind': 'turn_start',
+        'turn_index': 1,
+        'is_final': true,
+      },
+      resultEvent(
+        input: 500,
+        output: 50,
+        cacheRead: 100,
+        cost: 0.0005,
+      ),
+    ]);
+    expect(withoutRestartEvents.sessionInputTokens, 4620);
+    expect(withoutRestartEvents.sessionOutputTokens, 165);
+    expect(withoutRestartEvents.sessionCacheReadInputTokens, 2510);
+    expect(withoutRestartEvents.costUsd, closeTo(0.0017356, 1e-9));
+  });
+
+  test('AC6 online model selection omits unspecified model instead of environment-resolved', () {
+    final taskSet = loadTaskSet(toolDir);
+    final task = taskSet.byId['ambiguous_requirement']!;
+    expect(
+      resolveTaskModel(
+        mode: 'online',
+        optionModel: null,
+        task: task,
+        environment: {'ANTHROPIC_API_KEY': 'test-key'},
+      ),
+      isNull,
+    );
+    expect(
+      resolveTaskModel(
+        mode: 'online',
+        optionModel: null,
+        task: task,
+        environment: {
+          'ANTHROPIC_API_KEY': 'test-key',
+          'ANTHROPIC_MODEL': 'claude-test-model',
+        },
+      ),
+      'claude-test-model',
+    );
+    expect(
+      resolveTaskModel(
+        mode: 'online',
+        optionModel: 'cli-model',
+        task: task,
+        environment: {'ANTHROPIC_MODEL': 'claude-test-model'},
+      ),
+      'cli-model',
+    );
+    expect(
+      resolveTaskModel(
+        mode: 'offline',
+        optionModel: null,
+        task: task,
+        environment: const {},
+      ),
+      task.offlineModel,
+    );
+  });
+
+  test('AC6 online entry with only credentials sends an engine-resolved model ID', () async {
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    final bodies = <String>[];
+    server.listen((request) async {
+      final body = await utf8.decoder.bind(request).join();
+      bodies.add(body);
+      request.response.statusCode = 400;
+      request.response.headers.contentType = ContentType.json;
+      request.response.write(
+        '{"type":"error","error":{"type":"invalid_request_error",'
+        '"message":"test stop before upstream"}}',
+      );
+      await request.response.close();
+    });
+    final out = Directory.systemTemp.createTempSync('stash20_ac6_model_reg_');
+    try {
+      final result = await runBenchmark(
+        RunOptions(
+          repoRoot: repoRoot,
+          toolDir: toolDir,
+          outDir: out.path,
+          mode: 'online',
+          tasks: const ['ambiguous_requirement'],
+          repeat: 1,
+          label: 'online-model-regression',
+          turnTimeoutMs: 15000,
+          processTimeoutMs: 60000,
+          environment: {
+            'ANTHROPIC_API_KEY': 'test-key-only',
+            'ANTHROPIC_BASE_URL': 'http://127.0.0.1:${server.port}',
+            'PATH': Platform.environment['PATH'] ?? '/usr/bin:/bin',
+          },
+        ),
+      );
+      expect(result.blocked, isFalse);
+      expect(bodies, isNotEmpty);
+      for (final body in bodies) {
+        final decoded = jsonDecode(body) as Map<String, Object?>;
+        final model = decoded['model'];
+        expect(model, isA<String>());
+        expect('$model'.trim(), isNotEmpty);
+        expect(model, isNot('environment-resolved'));
+      }
+      expect(result.records, hasLength(1));
+      final record = result.records.first;
+      expect(record['mode'], 'online');
+      expect(record['online_status'], 'ran');
+      expect(record['model_requested'], isNull);
+      expect(record['model_resolution'], 'engine-default');
+      expect(
+        (record['api_params'] as Map)['model_passed_to_engine'],
+        isNull,
+      );
+    } finally {
+      await server.close(force: true);
+      out.deleteSync(recursive: true);
+    }
+  });
+
   test('online mode without credentials reports a blocker and writes no fake results', () async {
     final out = Directory.systemTemp.createTempSync('stash20_ac6_blocked_');
     try {
@@ -384,6 +700,25 @@ void main() {
         for (final snap in compactionSnapshots) {
           expect(snap['task_id'], declaredTaskId);
         }
+        expect(
+          (compaction['session_tokens'] as Map)['input_tokens'],
+          14090,
+        );
+        expect(
+          (compaction['session_tokens'] as Map)['output_tokens'],
+          546,
+        );
+        expect(
+          (compaction['session_tokens'] as Map)['cache_read_input_tokens'],
+          9780,
+        );
+        // total_cost_usd is cumulative per AgentEngine instance, so the
+        // complete run cost is the last cumulative cost before restart
+        // (0.0004936 at input 4120/output 115/cache_read 2410) plus the last
+        // cumulative cost after restart (0.0012862 at input 9970/output
+        // 431/cache_read 7370) = 0.0017798. Summing the per-turn result
+        // total_cost_usd values would double-count cumulative cost.
+        expect(compaction['cost_usd'] as num, closeTo(0.0017798, 1e-9));
 
         final subagent = byId['subagent_delegation']!;
         expect(subagent['pass'], isTrue);

@@ -273,7 +273,10 @@ BenchmarkResult _writeOnlineBlocked({
 }) {
   Directory(outDir).createSync(recursive: true);
   final baseUrl = environment['ANTHROPIC_BASE_URL'] ?? '';
-  final model = environment['ANTHROPIC_MODEL'] ?? 'environment-resolved';
+  final requestedModel = environment['ANTHROPIC_MODEL']?.trim();
+  final model = requestedModel == null || requestedModel.isEmpty
+      ? 'environment-resolved (engine default)'
+      : requestedModel;
   final blocked = <String, Object?>{
     'schema': 1,
     'status': 'blocked',
@@ -447,12 +450,33 @@ String _modelLabel(
   String mode,
   Map<String, String> environment,
 ) {
-  if (options.model != null && options.model!.isNotEmpty) return options.model!;
+  final requested = options.model?.trim();
+  if (requested != null && requested.isNotEmpty) return requested;
   if (mode == 'offline') {
     final models = {for (final task in tasks) task.offlineModel};
     return models.join(',');
   }
-  return environment['ANTHROPIC_MODEL'] ?? 'environment-resolved';
+  final envModel = environment['ANTHROPIC_MODEL']?.trim();
+  if (envModel != null && envModel.isNotEmpty) return envModel;
+  return 'environment-resolved (engine default)';
+}
+
+/// The model ID actually passed to `EngineOptions.model`, or null to let
+/// `AgentEngine`/`ModelCatalog` resolve the default. Online runs without
+/// `--model` or `ANTHROPIC_MODEL` must stay null and never pass the display
+/// label `environment-resolved` as a model ID.
+String? resolveTaskModel({
+  required String mode,
+  required String? optionModel,
+  required TaskDefinition task,
+  required Map<String, String> environment,
+}) {
+  final requested = optionModel?.trim();
+  if (requested != null && requested.isNotEmpty) return requested;
+  if (mode == 'offline') return task.offlineModel;
+  final envModel = environment['ANTHROPIC_MODEL']?.trim();
+  if (envModel == null || envModel.isEmpty) return null;
+  return envModel;
 }
 
 Future<Map<String, Object?>> _runOneTask({
@@ -516,11 +540,13 @@ Future<Map<String, Object?>> _runOneTask({
     final responseOut = p.join(outDir, responseRelative);
     final summaryOut = p.join(outDir, summaryRelative);
     final specPath = p.join(specDir, 'spec.json');
-    final model = options.mode == 'offline'
-        ? (options.model ?? task.offlineModel)
-        : (options.model ??
-              environment['ANTHROPIC_MODEL'] ??
-              'environment-resolved');
+    final model = resolveTaskModel(
+      mode: options.mode,
+      optionModel: options.model,
+      task: task,
+      environment: environment,
+    );
+    final modelDisplay = model ?? 'environment-resolved (engine default)';
     final sessionId = 'ac6-$runTag';
     final spec = <String, Object?>{
       'run_id': runTag,
@@ -755,7 +781,9 @@ Future<Map<String, Object?>> _runOneTask({
       'task_class': task.taskClass,
       'task_version': task.version,
       'task_hash': task.contentHash,
-      'model': model,
+      'model': modelDisplay,
+      'model_requested': model,
+      'model_resolution': model == null ? 'engine-default' : 'explicit',
       'tokens_provenance': options.mode == 'offline'
           ? 'offline-replay-fixture-usage'
           : 'online-model-response-usage',
@@ -763,6 +791,7 @@ Future<Map<String, Object?>> _runOneTask({
         'temperature': null,
         'max_tokens': 'model/provider default',
         'thinking': 'engine/provider default',
+        'model_passed_to_engine': model,
         'permission_mode': 'bypassPermissions',
         'tools': task.tools,
         'max_turns': 20,
@@ -954,6 +983,7 @@ Map<String, Object?> _recordStateEvidence({
     task ??= initial.activeTask ??
         (initial.tasks.isNotEmpty ? initial.tasks.values.last : null);
     if (task != null) {
+      final phaseBefore = task.phase.wire;
       final baselineDigest = _sha256File(
         p.join(outDir, baselineVerify.rawLogRelativePath),
       );
@@ -1009,7 +1039,9 @@ Map<String, Object?> _recordStateEvidence({
       taskInfo = {
         'task_id': updated.taskId,
         'phase': updated.phase.wire,
-        'phase_changed_by_harness': false,
+        'phase_before_evidence_refs': phaseBefore,
+        'phase_after_evidence_refs': updated.phase.wire,
+        'phase_changed_by_harness': phaseBefore != updated.phase.wire,
         'origin': updated.origin,
         'baseline': {
           'status': updated.baseline.status.wire,

@@ -120,12 +120,22 @@ does not mark tasks accepted/done and does not change Stash status.
   false-completion negative control produces a false green.
 - `human_takeover`: timeout/incomplete worker or a task whose expected outcome
   is `clarify_no_change`.
-- `rework` counts the first mutating tool call after a failed tool result;
-  `rollback` counts a file hash returning to an earlier hash.
+- `rework` counts the first mutating tool call after each failed tool result
+  (each failed tool result arms at most one rework, consumed by the next
+  mutating tool call); `rollback` counts a file hash returning to an earlier
+  hash.
 - `tokens`: `tokens` is the same per-result-event sum as #19;
-  `session_tokens` is the last result's `modelUsage` session aggregate
-  (includes compaction summary, subagent and errand usage). Offline values
-  come from fixture usage and are labeled `offline-replay-fixture-usage`.
+  `session_tokens` is the modelUsage session aggregate (includes compaction
+  summary, subagent and errand usage), accumulated across engine
+  restart/resume instances so a resumed engine resetting its usage cannot
+  drop earlier tokens or cost. `cost_usd` also sums each engine instance's
+  last cumulative `total_cost_usd`; per-turn result events already carry
+  cumulative cost, so summing every result event would double-count it.
+  Offline values come from fixture usage and are labeled
+  `offline-replay-fixture-usage`.
+- Online model selection: if neither `--model` nor `ANTHROPIC_MODEL` is given,
+  the worker spec omits the model (null) so `AgentEngine`/`ModelCatalog`
+  resolves the default; the display label is never passed as a model ID.
 - PSS is read from `/proc/<pid>/smaps_rollup` when available; `pss_complete`
   records readability. Short-lived children can fall between samples; CPU
   ticks are sampled tree deltas. Active timer count and UI stream metrics are

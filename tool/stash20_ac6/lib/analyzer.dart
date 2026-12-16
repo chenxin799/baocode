@@ -149,7 +149,7 @@ RunAnalysis analyzeRawEvents(List<Map<String, Object?>> events) {
   var reworkCount = 0;
   var mutationCount = 0;
   var failedToolCount = 0;
-  var lastFailedResultTs = -1;
+  var pendingFailedResults = 0;
 
   final seenFileHashes = <String, Set<String>>{};
   final previousFileHash = <String, String>{};
@@ -160,12 +160,68 @@ RunAnalysis analyzeRawEvents(List<Map<String, Object?>> events) {
   var outputTokens = 0;
   var cacheCreation = 0;
   var cacheRead = 0;
-  var sessionInputTokens = 0;
-  var sessionOutputTokens = 0;
-  var sessionCacheCreation = 0;
-  var sessionCacheRead = 0;
-  var costUsd = 0.0;
-  Map<String, Object?> sessionModelUsage = const {};
+  var accumulatedSessionInput = 0;
+  var accumulatedSessionOutput = 0;
+  var accumulatedSessionCacheCreation = 0;
+  var accumulatedSessionCacheRead = 0;
+  var accumulatedCostUsd = 0.0;
+  final accumulatedModelUsage = <String, Map<String, Object?>>{};
+  var instanceInput = 0;
+  var instanceOutput = 0;
+  var instanceCacheCreation = 0;
+  var instanceCacheRead = 0;
+  var instanceHasUsage = false;
+  var instanceModelUsageCost = 0.0;
+  var instanceReportedCost = 0.0;
+  var instanceHasReportedCost = false;
+  var instanceModelUsage = <String, Map<String, Object?>>{};
+
+  void mergeModelUsage(Map<String, Map<String, Object?>> snapshot) {
+    for (final entry in snapshot.entries) {
+      final raw = entry.value;
+      final current =
+          accumulatedModelUsage[entry.key] ?? <String, Object?>{};
+      final input = (_intOf(current['input_tokens']) ?? 0) +
+          (_intOf(raw['input_tokens']) ?? 0);
+      final output = (_intOf(current['output_tokens']) ?? 0) +
+          (_intOf(raw['output_tokens']) ?? 0);
+      final cacheWrite =
+          (_intOf(current['cache_creation_input_tokens']) ?? 0) +
+          (_intOf(raw['cache_creation_input_tokens']) ?? 0);
+      final cacheReadTokens =
+          (_intOf(current['cache_read_input_tokens']) ?? 0) +
+          (_intOf(raw['cache_read_input_tokens']) ?? 0);
+      final cost = (_doubleOf(current['cost_usd']) ?? 0.0) +
+          (_doubleOf(raw['cost_usd']) ?? 0.0);
+      accumulatedModelUsage[entry.key] = {
+        'input_tokens': input,
+        'output_tokens': output,
+        'cache_creation_input_tokens': cacheWrite,
+        'cache_read_input_tokens': cacheReadTokens,
+        'cost_usd': double.parse(cost.toStringAsFixed(8)),
+      };
+    }
+  }
+
+  void finalizeInstance() {
+    accumulatedSessionInput += instanceInput;
+    accumulatedSessionOutput += instanceOutput;
+    accumulatedSessionCacheCreation += instanceCacheCreation;
+    accumulatedSessionCacheRead += instanceCacheRead;
+    accumulatedCostUsd +=
+        instanceHasReportedCost ? instanceReportedCost : instanceModelUsageCost;
+    if (instanceModelUsage.isNotEmpty) mergeModelUsage(instanceModelUsage);
+    instanceInput = 0;
+    instanceOutput = 0;
+    instanceCacheCreation = 0;
+    instanceCacheRead = 0;
+    instanceHasUsage = false;
+    instanceModelUsageCost = 0.0;
+    instanceReportedCost = 0.0;
+    instanceHasReportedCost = false;
+    instanceModelUsage = <String, Map<String, Object?>>{};
+  }
+
   String? lastResultSubtype;
   var lastResultIsError = false;
   var compactionCount = 0;
@@ -196,6 +252,10 @@ RunAnalysis analyzeRawEvents(List<Map<String, Object?>> events) {
       if (event['action'] == 'resumed' || event['action'] == null) {
         restartCount++;
       }
+      // A new AgentEngine instance starts its session usage/cost from zero.
+      // Roll the finished instance into the run totals before its successor
+      // reports its own cumulative numbers.
+      finalizeInstance();
       continue;
     }
     if (kind == 'file_state') {
@@ -254,6 +314,12 @@ RunAnalysis analyzeRawEvents(List<Map<String, Object?>> events) {
             callOrder.add(call);
             if (mutatingToolNames.contains(name)) {
               mutationCount++;
+              // A failed tool result arms at most one rework; the next
+              // mutating tool call consumes it.
+              if (pendingFailedResults > 0) {
+                reworkCount++;
+                pendingFailedResults--;
+              }
             }
           }
         }
@@ -274,7 +340,7 @@ RunAnalysis analyzeRawEvents(List<Map<String, Object?>> events) {
           }
           if (isError) {
             failedToolCount++;
-            lastFailedResultTs = ts;
+            pendingFailedResults++;
           }
         }
       }
@@ -290,14 +356,17 @@ RunAnalysis analyzeRawEvents(List<Map<String, Object?>> events) {
         cacheCreation += _intOf(usage['cache_creation_input_tokens']) ?? 0;
         cacheRead += _intOf(usage['cache_read_input_tokens']) ?? 0;
       }
+      final cost = message['total_cost_usd'];
+      final costNum = cost is num ? cost.toDouble() : null;
       final modelUsage = message['modelUsage'];
+      var hasModelUsage = false;
+      var si = 0;
+      var so = 0;
+      var scw = 0;
+      var scr = 0;
+      var scost = 0.0;
+      final sanitized = <String, Map<String, Object?>>{};
       if (modelUsage is Map) {
-        var si = 0;
-        var so = 0;
-        var scw = 0;
-        var scr = 0;
-        var scost = 0.0;
-        final sanitized = <String, Object?>{};
         for (final entry in modelUsage.entries) {
           final raw = entry.value;
           if (raw is! Map) continue;
@@ -319,17 +388,36 @@ RunAnalysis analyzeRawEvents(List<Map<String, Object?>> events) {
             'cost_usd': double.parse(c.toStringAsFixed(8)),
           };
         }
-        if (sanitized.isNotEmpty) {
-          sessionInputTokens = si;
-          sessionOutputTokens = so;
-          sessionCacheCreation = scw;
-          sessionCacheRead = scr;
-          sessionModelUsage = sanitized;
-          if (costUsd == 0.0) costUsd = scost;
-        }
       }
-      final cost = message['total_cost_usd'];
-      if (cost is num) costUsd = cost.toDouble();
+      if (sanitized.isNotEmpty) hasModelUsage = true;
+      // A resumed AgentEngine resets its session usage/cost to zero. Also
+      // treat any decrease as an instance boundary so a missing restart event
+      // cannot silently drop accumulated cost/tokens.
+      final usageRegressed =
+          hasModelUsage &&
+          instanceHasUsage &&
+          (si < instanceInput ||
+              so < instanceOutput ||
+              scw < instanceCacheCreation ||
+              scr < instanceCacheRead);
+      final costRegressed =
+          costNum != null &&
+          instanceHasReportedCost &&
+          costNum < instanceReportedCost;
+      if (usageRegressed || costRegressed) finalizeInstance();
+      if (hasModelUsage) {
+        instanceInput = si;
+        instanceOutput = so;
+        instanceCacheCreation = scw;
+        instanceCacheRead = scr;
+        instanceModelUsageCost = scost;
+        instanceModelUsage = sanitized;
+        instanceHasUsage = true;
+      }
+      if (costNum != null) {
+        instanceReportedCost = costNum;
+        instanceHasReportedCost = true;
+      }
       lastResultSubtype = message['subtype']?.toString();
       lastResultIsError = message['is_error'] == true;
     }
@@ -350,17 +438,32 @@ RunAnalysis analyzeRawEvents(List<Map<String, Object?>> events) {
     final lastResult = turnResults.values.reduce((a, b) => a > b ? a : b);
     if (lastResult >= firstStart) sessionE2e = lastResult - firstStart;
   }
+  finalizeInstance();
+  var sessionInputTokens = accumulatedSessionInput;
+  var sessionOutputTokens = accumulatedSessionOutput;
+  var sessionCacheCreation = accumulatedSessionCacheCreation;
+  var sessionCacheRead = accumulatedSessionCacheRead;
+  var costUsd = accumulatedCostUsd;
+  final sessionModelUsage = <String, Object?>{
+    for (final entry in accumulatedModelUsage.entries)
+      entry.key: Map<String, Object?>.of(entry.value),
+  };
   if (sessionInputTokens == 0 &&
       sessionOutputTokens == 0 &&
+      sessionCacheCreation == 0 &&
+      sessionCacheRead == 0 &&
       sessionModelUsage.isEmpty) {
     sessionInputTokens = inputTokens;
     sessionOutputTokens = outputTokens;
     sessionCacheCreation = cacheCreation;
     sessionCacheRead = cacheRead;
+  } else if (costUsd == 0.0 && sessionModelUsage.isNotEmpty) {
+    var modelCost = 0.0;
+    for (final entry in sessionModelUsage.values) {
+      if (entry is Map) modelCost += _doubleOf(entry['cost_usd']) ?? 0.0;
+    }
+    costUsd = modelCost;
   }
-  // Suppress unused warning for lastFailedResultTs while keeping the field
-  // available to callers that want the timestamp in future schema versions.
-  assert(lastFailedResultTs >= -1);
 
   return RunAnalysis(
     finalTurnIndex: finalTurnIndex,
