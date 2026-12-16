@@ -27,6 +27,7 @@ import 'dart:convert';
 import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
 
+import 'delivery_ledger.dart' show DeliveryWorktree;
 import 'delivery_state.dart';
 
 const executionObservationKind = 'execution_observation';
@@ -35,7 +36,11 @@ const executionObservationLegacyKinds = {
   'execution_change',
   'execution_change_overflow',
 };
-const executionObservationTtl = Duration(minutes: 30);
+/// Historical observation audit horizon. Execution observations are
+/// audit records, not authorization tokens: expiry must not permanently
+/// invalidate old history and block a later current task gate. The live
+/// gate state is ExecutionChangeReport, not observation expiry.
+const executionObservationTtl = Duration(days: 3650);
 const maxExecutionObservationRefChars = 760;
 
 String canonicalExecutionJson(Object? value) {
@@ -254,7 +259,15 @@ class ExecutionObservation {
     }
     if (text.length > maxExecutionObservationRefChars) {
       facts = {
-        for (final key in const ['status', 'complete', 'tool', 'agentId'])
+        for (final key in const [
+          'status',
+          'complete',
+          'tool',
+          'agentId',
+          'nestedWorktree',
+          'parentWorktreeVersion',
+          'parentBaselineDigest',
+        ])
           if (facts.containsKey(key)) key: facts[key],
         'clipped': true,
       };
@@ -289,21 +302,68 @@ class ExecutionObservation {
     if (taskId != task.taskId) problems.add('observation_task_mismatch');
     final taskRoot = p.normalize(p.absolute(task.worktree.root));
     final wt = p.normalize(p.absolute(worktreeRoot));
-    if (!(wt == taskRoot || p.isWithin(taskRoot, wt))) {
+    final nested = wt != taskRoot && p.isWithin(taskRoot, wt);
+    if (!(wt == taskRoot || nested)) {
       problems.add('observation_worktree_mismatch');
     }
-    if (cwd != null &&
-        cwd.trim().isNotEmpty &&
-        !(p.normalize(p.absolute(cwd)) == wt ||
-            p.isWithin(wt, p.normalize(p.absolute(cwd))))) {
-      problems.add('observation_cwd_outside_worktree');
-    }
-    if (worktreeVersion != task.worktree.version) {
-      problems.add('observation_worktree_version_mismatch');
+    if (cwd != null && cwd.trim().isNotEmpty) {
+      final c = p.normalize(p.absolute(cwd));
+      final inTask = c == taskRoot ||
+          p.isWithin(taskRoot, c) ||
+          c == wt ||
+          p.isWithin(wt, c);
+      if (!nested) {
+        if (!(c == wt || p.isWithin(wt, c) || c == taskRoot)) {
+          problems.add('observation_cwd_outside_worktree');
+        }
+      } else if (!inTask) {
+        // A task-level audit runs with the parent task cwd; a nested
+        // worktree observation is still valid when cwd is inside the task
+        // root or inside the child worktree itself.
+        problems.add('observation_cwd_outside_worktree');
+      }
     }
     final expectedBaseline = task.baseline.manifestDigest ?? '';
-    if (baselineDigest != expectedBaseline) {
-      problems.add('observation_baseline_mismatch');
+    if (!nested) {
+      if (worktreeVersion != task.worktree.version) {
+        problems.add('observation_worktree_version_mismatch');
+      }
+      if (baselineDigest != expectedBaseline) {
+        problems.add('observation_baseline_mismatch');
+      }
+    } else {
+      // Nested worktree observations bind the real child worktree path,
+      // HEAD version and child baseline; when present, the parent task
+      // binding facts must match the owning task.
+      if (worktreeVersion.trim().isEmpty ||
+          worktreeVersion == 'unknown') {
+        problems.add('observation_worktree_version_mismatch');
+      } else {
+        try {
+          final resolved = DeliveryWorktree.resolve(worktreeRoot);
+          if (resolved.version != 'nogit' &&
+              resolved.version != worktreeVersion) {
+            problems.add('observation_worktree_version_mismatch');
+          }
+        } on Object {
+          // If the child worktree is gone, keep the recorded version binding.
+        }
+      }
+      if (baselineDigest.trim().isEmpty) {
+        problems.add('observation_baseline_mismatch');
+      }
+      final parentVersion = facts['parentWorktreeVersion'];
+      if (parentVersion is String &&
+          parentVersion.isNotEmpty &&
+          parentVersion != task.worktree.version) {
+        problems.add('observation_worktree_version_mismatch');
+      }
+      final parentBaseline = facts['parentBaselineDigest'];
+      if (parentBaseline is String &&
+          parentBaseline.isNotEmpty &&
+          parentBaseline != expectedBaseline) {
+        problems.add('observation_baseline_mismatch');
+      }
     }
     if (checkExpiry) {
       final expiry = DateTime.tryParse(expiresAt)?.toUtc();
@@ -391,6 +451,27 @@ List<ExecutionObservation> executionObservationsFromTask(
       return !verifyDigest || obs.digestValid;
     }())
       executionObservationFromRef(ref)!,
+];
+
+/// Audits all standard execution observations on [task] with the AC3
+/// contract (real nested worktree path/version/baseline, parent task
+/// binding facts, historical TTL, canonical digest). AC2 may delegate to
+/// this instead of applying its own exact parent-only worktree checks.
+List<String> auditExecutionObservationsForTask(
+  DeliveryTask task, {
+  DateTime? now,
+  String? cwd,
+  bool checkExpiry = true,
+}) => [
+  for (final observation in executionObservationsFromTask(task))
+    ...observation
+        .validateForTask(
+          task,
+          now: now,
+          cwd: cwd,
+          checkExpiry: checkExpiry,
+        )
+        .map((problem) => '${observation.id}:$problem'),
 ];
 
 /// Parameters AC2's HostAcceptanceGate.assess must forward to #19

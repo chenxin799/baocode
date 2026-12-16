@@ -67,6 +67,7 @@ export 'src/engine/execution_observation.dart'
     show
         ExecutionGateParameters,
         ExecutionObservation,
+        auditExecutionObservationsForTask,
         declarativeEvidenceRefs,
         executionObservationFromRef,
         executionObservationKind,

@@ -1100,6 +1100,11 @@ List<String> bashWriteTargets(String command) {
         }
         break;
       case 'mv':
+        // A rename removes every source path and creates the destination.
+        for (final arg in args) {
+          if (!arg.startsWith('-')) add(arg);
+        }
+        break;
       case 'cp':
       case 'install':
         final positional = [
@@ -1140,6 +1145,104 @@ List<String> bashWriteTargets(String command) {
   return targets.toList();
 }
 
+/// Resolves the paths a Bash [command] may write under [root], tracking
+/// `cd`/subshell working directories, rename sources and `mkdir` parents.
+/// Used for AC3 scope attribution (not for trusting the command string).
+List<String> bashCommandWriteTargets(
+  String command, {
+  required String root,
+}) {
+  final baseRoot = p.normalize(p.absolute(root));
+  var current = baseRoot;
+  final stack = <String>[];
+  final targets = <String>{};
+
+  void addResolved(String raw) {
+    var path = raw.trim();
+    if (path.length >= 2 &&
+        ((path.startsWith('"') && path.endsWith('"')) ||
+            (path.startsWith("'") && path.endsWith("'")))) {
+      path = path.substring(1, path.length - 1);
+    }
+    if (path.isEmpty ||
+        path.startsWith('-') ||
+        path == '/dev/null' ||
+        path.startsWith('/dev/')) {
+      return;
+    }
+    targets.add(
+      p.normalize(p.isAbsolute(path) ? path : p.join(current, path)),
+    );
+  }
+
+  if (command.contains('<<')) {
+    // Heredoc scripts span multiple lines; resolve their quoted targets as a
+    // whole command rather than per newline segment.
+    for (final raw in bashWriteTargets(command)) {
+      addResolved(raw);
+    }
+    final sorted = targets.toList()..sort();
+    return sorted;
+  }
+  for (final rawSegment in _commandSegments(command)) {
+    var segment = rawSegment.trim();
+    if (segment.isEmpty) continue;
+    var leadingOpen = 0;
+    while (segment.startsWith('(')) {
+      leadingOpen++;
+      segment = segment.substring(1).trimLeft();
+    }
+    for (var i = 0; i < leadingOpen; i++) {
+      stack.add(current);
+    }
+    var trailingClose = 0;
+    while (segment.endsWith(')')) {
+      trailingClose++;
+      segment = segment.substring(0, segment.length - 1).trimRight();
+    }
+    final tokens = _shellTokens(segment);
+    if (tokens.isNotEmpty) {
+      final head = tokens.first.split('/').last;
+      final args = tokens.skip(1).toList();
+      if (head == 'cd' || head == 'pushd') {
+        final positional = [
+          for (final arg in args)
+            if (!arg.startsWith('-')) arg,
+        ];
+        if (positional.isNotEmpty && positional.first != '-') {
+          final next = positional.first;
+          if (!next.contains(r'$')) {
+            current = p.normalize(
+              p.isAbsolute(next) ? next : p.join(current, next),
+            );
+          }
+        }
+      } else {
+        for (final raw in bashWriteTargets(segment)) {
+          addResolved(raw);
+        }
+        if (head == 'mkdir') {
+          for (final arg in args) {
+            if (!arg.startsWith('-')) addResolved(arg);
+          }
+        }
+        if (head == 'mv') {
+          for (final arg in args) {
+            if (!arg.startsWith('-')) addResolved(arg);
+          }
+        }
+      }
+    }
+    for (var i = 0; i < trailingClose; i++) {
+      if (stack.isNotEmpty) {
+        current = stack.removeLast();
+      }
+    }
+  }
+  final sorted = targets.toList()..sort();
+  return sorted;
+}
+
 /// Successful Bash calls that appear to modify files under [cwd].
 List<BashWorkspaceMutation> extractBashWorkspaceMutations(
   List<Map<String, Object?>> entries, {
@@ -1156,7 +1259,7 @@ List<BashWorkspaceMutation> extractBashWorkspaceMutations(
     if (beforeIndex != null && call.resultEntryIndex >= beforeIndex) continue;
     final command = call.command.trim();
     if (command.isEmpty) continue;
-    final targets = bashWriteTargets(command);
+    final targets = bashCommandWriteTargets(command, root: root);
     final provablyReadOnly =
         _commandSegments(command).every(_provablyReadOnlySegment);
     final awkTargetsUntrusted = _commandSegments(command).any((segment) {
@@ -1182,9 +1285,7 @@ List<BashWorkspaceMutation> extractBashWorkspaceMutations(
       continue;
     }
     for (final raw in targets) {
-      final resolved = p.normalize(
-        p.isAbsolute(raw) ? raw : p.join(root, raw),
-      );
+      final resolved = p.normalize(raw);
       if (cwd.isNotEmpty &&
           !p.equals(resolved, root) &&
           !p.isWithin(root, resolved)) {

@@ -41,12 +41,14 @@ import 'risk_test_matrix.dart';
 import 'session.dart';
 import 'tasks.dart';
 
-const executionChangeSchemaVersion = 1;
+const executionChangeSchemaVersion = 2;
 const maxExecutionChangeOperations = 120;
 const maxExecutionChangeSummaries = 48;
 const maxExecutionChangeFileBytes = 512 * 1024;
 const maxExecutionEvidenceRefs = 180;
 const maxSummaryPathEntries = 64;
+const maxExecutionRiskIndexes = 256;
+const maxRiskPathEntries = 32;
 const _maxOperationPathEntries = 200;
 const _maxOperationIssues = 32;
 
@@ -61,6 +63,40 @@ const defaultExecutionWatchDrain = Duration(milliseconds: 12);
 /// Tools that can change files (or run arbitrary commands); other tools are
 /// not bracketed by full worktree snapshots.
 const trackedExecutionTools = {'Edit', 'Write', 'NotebookEdit', 'Bash'};
+
+/// Built-in tools that do not write workspace files and are therefore never
+/// bracketed by worktree snapshots. Unknown/custom tools (including MCP
+/// tools) with `isReadOnly(input) == false` ARE tracked so mutable MCP/custom
+/// file writers cannot bypass execution tracking.
+const nonFileExecutionToolNames = {
+  'Agent',
+  'AskUserQuestion',
+  'CronCreate',
+  'CronDelete',
+  'CronList',
+  'EnterPlanMode',
+  'EnterWorktree',
+  'ExitPlanMode',
+  'ExitWorktree',
+  'ListAgents',
+  'ListMcpResourcesTool',
+  'Read',
+  'ReadMcpResourceTool',
+  'ReportFindings',
+  'ScheduleWakeup',
+  'SendMessage',
+  'Skill',
+  'TaskStop',
+  'WebFetch',
+  'WebSearch',
+  'record_decision',
+  'record_risk',
+  'update_goal',
+};
+
+bool isTrackedExecutionTool(String toolName) =>
+    trackedExecutionTools.contains(toolName) ||
+    !nonFileExecutionToolNames.contains(toolName);
 
 enum ExecutionOperationStatus {
   pending,
@@ -150,8 +186,8 @@ class ExecutionOperation {
   final String toolName;
   final String toolUseId;
   final String worktreeRoot;
-  final String worktreeVersion;
-  final String baselineDigest;
+  String worktreeVersion;
+  String baselineDigest;
   final List<String> declaredPaths;
   final String startedAt;
   String? endedAt;
@@ -264,6 +300,7 @@ class ExecutionTaskSummary {
     this.unknownCount = 0,
     this.maxSeq = 0,
     this.overflow = false,
+    this.epoch = 0,
     List<String> changedPaths = const [],
     List<String> transientPaths = const [],
     List<String> unknownPaths = const [],
@@ -287,13 +324,14 @@ class ExecutionTaskSummary {
   int unknownCount;
   int maxSeq;
   bool overflow;
+  int epoch;
   final List<String> changedPaths;
   final List<String> transientPaths;
   final List<String> unknownPaths;
   final List<String> issues;
   String updatedAt;
 
-  String get key => '$taskId\u0000$worktreeRoot\u0000$agentId';
+  String get key => '$taskId\u0000$worktreeRoot\u0000$agentId\u0000$epoch';
 
   void add(
     Iterable<String> changed,
@@ -339,6 +377,7 @@ class ExecutionTaskSummary {
     'unknownCount': unknownCount,
     'maxSeq': maxSeq,
     'overflow': overflow,
+    'epoch': epoch,
     'changedPaths': changedPaths,
     'transientPaths': transientPaths,
     'unknownPaths': unknownPaths,
@@ -370,6 +409,176 @@ class ExecutionTaskSummary {
       incomplete: asInt(map['incomplete']) ?? 0,
       unknownCount: asInt(map['unknownCount']) ?? 0,
       maxSeq: asInt(map['maxSeq']) ?? 0,
+      overflow: map['overflow'] == true,
+      epoch: asInt(map['epoch']) ?? 0,
+      changedPaths: strings(map['changedPaths']),
+      transientPaths: strings(map['transientPaths']),
+      unknownPaths: strings(map['unknownPaths']),
+      issues: strings(map['issues']),
+      updatedAt: asText(map['updatedAt']) ?? '',
+    );
+  }
+}
+
+/// Fail-closed risk index kept when bounded history trimming drops a task
+/// summary. It preserves incomplete/unknown/transient/change paths and
+/// issues for that task/worktree/agent at that recovery epoch so trimming
+/// can never make an incomplete task look clean.
+class ExecutionRiskIndex {
+  ExecutionRiskIndex({
+    required this.taskId,
+    required this.worktreeRoot,
+    required this.agentId,
+    this.agentType,
+    this.epoch = 0,
+    this.maxSeq = 0,
+    this.operations = 0,
+    this.incomplete = false,
+    this.overflow = false,
+    List<String> changedPaths = const [],
+    List<String> transientPaths = const [],
+    List<String> unknownPaths = const [],
+    List<String> issues = const [],
+    this.updatedAt = '',
+  }) : changedPaths = changedPaths.toList(),
+       transientPaths = transientPaths.toList(),
+       unknownPaths = unknownPaths.toList(),
+       issues = issues.toList();
+
+  final String taskId;
+  final String worktreeRoot;
+  final String agentId;
+  final String? agentType;
+  int epoch;
+  int maxSeq;
+  int operations;
+  bool incomplete;
+  bool overflow;
+  final List<String> changedPaths;
+  final List<String> transientPaths;
+  final List<String> unknownPaths;
+  final List<String> issues;
+  String updatedAt;
+
+  String get key => '$taskId\u0000$worktreeRoot\u0000$agentId\u0000$epoch';
+
+  void add({
+    required int opCount,
+    required int seq,
+    required bool risky,
+    required bool didOverflow,
+    required Iterable<String> changed,
+    required Iterable<String> transient,
+    required Iterable<String> unknown,
+    required Iterable<String> newIssues,
+  }) {
+    operations += opCount;
+    if (seq > maxSeq) maxSeq = seq;
+    if (risky) incomplete = true;
+    if (didOverflow) overflow = true;
+    void merge(List<String> into, Iterable<String> source) {
+      for (final raw in source) {
+        final path = p.normalize(raw);
+        if (into.contains(path)) continue;
+        if (into.length >= maxRiskPathEntries) {
+          overflow = true;
+          incomplete = true;
+          if (issues.length < _maxOperationIssues &&
+              !issues.contains('risk_index_path_limit_exceeded')) {
+            issues.add('risk_index_path_limit_exceeded');
+          }
+          continue;
+        }
+        into.add(path);
+      }
+    }
+
+    merge(changedPaths, changed);
+    merge(transientPaths, transient);
+    merge(unknownPaths, unknown);
+    for (final issue in newIssues) {
+      if (issues.length >= _maxOperationIssues) {
+        incomplete = true;
+        if (!issues.contains('risk_index_issue_limit_exceeded')) {
+          issues.add('risk_index_issue_limit_exceeded');
+        }
+        break;
+      }
+      if (!issues.contains(issue)) issues.add(issue);
+    }
+  }
+
+  void compactForStorage() {
+    if (changedPaths.length > 8) {
+      changedPaths.removeRange(8, changedPaths.length);
+      overflow = true;
+      incomplete = true;
+      if (!issues.contains('risk_index_paths_truncated')) {
+        issues.add('risk_index_paths_truncated');
+      }
+    }
+    if (transientPaths.length > 8) {
+      transientPaths.removeRange(8, transientPaths.length);
+      overflow = true;
+      incomplete = true;
+      if (!issues.contains('risk_index_paths_truncated')) {
+        issues.add('risk_index_paths_truncated');
+      }
+    }
+    if (unknownPaths.length > 8) {
+      unknownPaths.removeRange(8, unknownPaths.length);
+      overflow = true;
+      incomplete = true;
+      if (!issues.contains('risk_index_paths_truncated')) {
+        issues.add('risk_index_paths_truncated');
+      }
+    }
+    if (issues.length > 8) {
+      issues.removeRange(8, issues.length);
+      incomplete = true;
+      if (!issues.contains('risk_index_paths_truncated')) {
+        issues.add('risk_index_paths_truncated');
+      }
+    }
+  }
+
+  Map<String, Object?> toJson() => {
+    'taskId': taskId,
+    'worktreeRoot': worktreeRoot,
+    'agentId': agentId,
+    if (agentType != null) 'agentType': agentType,
+    'epoch': epoch,
+    'maxSeq': maxSeq,
+    'operations': operations,
+    'incomplete': incomplete,
+    'overflow': overflow,
+    'changedPaths': changedPaths,
+    'transientPaths': transientPaths,
+    'unknownPaths': unknownPaths,
+    'issues': issues,
+    'updatedAt': updatedAt,
+  };
+
+  static ExecutionRiskIndex? fromJson(Object? raw) {
+    if (raw is! Map) return null;
+    final map = raw.cast<String, Object?>();
+    final taskId = asText(map['taskId']);
+    final root = asText(map['worktreeRoot']);
+    final agentId = asText(map['agentId']);
+    if (taskId == null || root == null || agentId == null) return null;
+    List<String> strings(Object? value) => [
+      for (final item in asList(value))
+        if (item is String) item,
+    ];
+    return ExecutionRiskIndex(
+      taskId: taskId,
+      worktreeRoot: root,
+      agentId: agentId,
+      agentType: asText(map['agentType']),
+      epoch: asInt(map['epoch']) ?? 0,
+      maxSeq: asInt(map['maxSeq']) ?? 0,
+      operations: asInt(map['operations']) ?? 0,
+      incomplete: map['incomplete'] == true,
       overflow: map['overflow'] == true,
       changedPaths: strings(map['changedPaths']),
       transientPaths: strings(map['transientPaths']),
@@ -918,6 +1127,7 @@ class ExecutionOperationHandle {
     this._driftUnknown,
     this._bashScope,
     this._exactDeclaredScope,
+    this._observedScope,
   );
 
   final ExecutionChangeTracker _tracker;
@@ -928,6 +1138,7 @@ class ExecutionOperationHandle {
   final Set<String> _driftUnknown;
   final _BashScope? _bashScope;
   final bool _exactDeclaredScope;
+  final bool _observedScope;
   var _finished = false;
 
   /// Marks that the host actually started running the tool. Direct tracker
@@ -1064,7 +1275,9 @@ class ExecutionChangeTracker {
 
   final List<ExecutionOperation> _operations = [];
   final Map<String, ExecutionTaskSummary> _summaries = {};
+  final Map<String, ExecutionRiskIndex> _riskIndexes = {};
   final List<ExecutionRecovery> _recoveries = [];
+  final Map<String, String> _rootBaselines = {};
   final Map<String, Set<String>> _activeByRoot = {};
   final Map<String, Set<String>> _overlapsByOp = {};
   final Map<String, WorktreeFileSnapshot> _lastSettled = {};
@@ -1077,21 +1290,27 @@ class ExecutionChangeTracker {
   var _seq = 0;
   var _disposed = false;
   var _summariesDropped = false;
+  var _legacyHistoryTruncated = false;
   bool degraded = false;
   final List<String> issues = [];
 
-  /// Reserved for compatibility: normal per-task summarization never sets
-  /// this; only a corrupt/oversized sidecar or dropped summaries do.
-  bool get historyTruncated => _summariesDropped || degraded;
+  bool get historyTruncated => _summariesDropped || degraded || _legacyHistoryTruncated;
 
   int get operationCount => _operations.length;
   int get summaryCount => _summaries.length;
+  int get riskIndexCount => _riskIndexes.length;
 
   List<ExecutionOperation> get operations => [for (final op in _operations) op];
+
+  bool _rootMatches(String? root, String opRoot) =>
+      root == null ||
+      _withinOrSame(root, opRoot) ||
+      _withinOrSame(opRoot, root);
 
   // --- Persistence ---------------------------------------------------------------
 
   void _load() {
+    var migrated = false;
     try {
       final f = File(file);
       if (!f.existsSync()) return;
@@ -1106,11 +1325,13 @@ class ExecutionChangeTracker {
         issues.add('execution_changes_corrupt');
         return;
       }
-      if (decoded['version'] != executionChangeSchemaVersion) {
+      final version = asInt(decoded['version']);
+      if (version != 1 && version != executionChangeSchemaVersion) {
         degraded = true;
         issues.add('execution_changes_version');
         return;
       }
+      if (version == 1) migrated = true;
       final rawOps = decoded['ops'];
       if (rawOps is! List) {
         degraded = true;
@@ -1124,11 +1345,41 @@ class ExecutionChangeTracker {
         _operations.add(op);
         if (op.seq > _seq) _seq = op.seq;
       }
+      // Legacy v1 sidecars predate seq ordering: assign non-zero seq values
+      // (after any already-numbered ops) so reportFor never filters them out.
+      var maxExisting = _seq;
+      for (var i = 0; i < _operations.length; i++) {
+        final op = _operations[i];
+        if (op.seq <= 0) {
+          final next = ++maxExisting;
+          // ExecutionOperation.seq is final; rebuild via JSON round-trip.
+          final map = op.toJson()..['seq'] = next;
+          final migratedOp = ExecutionOperation.fromJson(map);
+          if (migratedOp != null) _operations[i] = migratedOp;
+          migrated = true;
+        }
+      }
+      _seq = maxExisting;
       final rawSummaries = decoded['summaries'];
       if (rawSummaries is List) {
         for (final raw in rawSummaries) {
           final summary = ExecutionTaskSummary.fromJson(raw);
           if (summary != null) _summaries[summary.key] = summary;
+        }
+      }
+      final rawRisks = decoded['riskIndexes'];
+      if (rawRisks is List) {
+        for (final raw in rawRisks) {
+          final risk = ExecutionRiskIndex.fromJson(raw);
+          if (risk != null) _riskIndexes[risk.key] = risk;
+        }
+      }
+      final rawBaselines = decoded['rootBaselines'];
+      if (rawBaselines is Map) {
+        for (final entry in rawBaselines.entries) {
+          if (entry.key is String && entry.value is String) {
+            _rootBaselines['${entry.key}'] = '${entry.value}';
+          }
         }
       }
       final rawRecoveries = decoded['recoveries'];
@@ -1137,6 +1388,11 @@ class ExecutionChangeTracker {
           final recovery = ExecutionRecovery.fromJson(raw);
           if (recovery != null) _recoveries.add(recovery);
         }
+      }
+      if (decoded['legacyHistoryTruncated'] == true ||
+          (version == 1 && decoded['historyTruncated'] == true)) {
+        _legacyHistoryTruncated = true;
+        migrated = true;
       }
     } on FormatException {
       degraded = true;
@@ -1147,6 +1403,17 @@ class ExecutionChangeTracker {
     }
     var recovered = false;
     final now = _now();
+    for (var i = 0; i < _operations.length; i++) {
+      final op = _operations[i];
+      if (op.seq <= 0) {
+        final map = op.toJson()..['seq'] = ++_seq;
+        final migratedOp = ExecutionOperation.fromJson(map);
+        if (migratedOp != null) {
+          _operations[i] = migratedOp;
+          migrated = true;
+        }
+      }
+    }
     for (final op in _operations) {
       if (op.status != ExecutionOperationStatus.pending) continue;
       op
@@ -1161,15 +1428,36 @@ class ExecutionChangeTracker {
       _releaseLease(op.worktreeRoot, op.id);
       _emitEvidence(op);
     }
-    if (recovered) _persist();
+    if (recovered || migrated) _persist();
   }
 
-  String _summaryKey(String taskId, String root, String agentId) =>
-      '$taskId\u0000$root\u0000$agentId';
+  /// Recovery epoch of an operation: latest recovery strictly before the
+  /// operation's sequence (0 when none). Operations already present when a
+  /// recovery is recorded keep their earlier epoch even if they are folded
+  /// into a summary later, so recovered tasks cannot reappear dirty.
+  int _epochForOperation(ExecutionOperation op) {
+    var epoch = 0;
+    for (final recovery in _recoveries) {
+      if (recovery.taskId != op.taskId) continue;
+      if (!_rootMatches(recovery.worktreeRoot, op.worktreeRoot)) continue;
+      if (recovery.seq < op.seq && recovery.seq > epoch) {
+        epoch = recovery.seq;
+      }
+    }
+    return epoch;
+  }
+
+  String _summaryKey(
+    String taskId,
+    String root,
+    String agentId, [
+    int epoch = 0,
+  ]) => '$taskId\u0000$root\u0000$agentId\u0000$epoch';
 
   void _foldOperation(ExecutionOperation op) {
     if (!op.settled) return;
-    final key = _summaryKey(op.taskId, op.worktreeRoot, op.agentId);
+    final epoch = _epochForOperation(op);
+    final key = _summaryKey(op.taskId, op.worktreeRoot, op.agentId, epoch);
     final summary = _summaries.putIfAbsent(
       key,
       () => ExecutionTaskSummary(
@@ -1177,6 +1465,7 @@ class ExecutionChangeTracker {
         worktreeRoot: op.worktreeRoot,
         agentId: op.agentId,
         agentType: op.agentType,
+        epoch: epoch,
       ),
     );
     summary.operations++;
@@ -1197,8 +1486,7 @@ class ExecutionChangeTracker {
     final incompleteOp =
         !op.complete ||
         op.status == ExecutionOperationStatus.interrupted ||
-        op.unknownPaths.isNotEmpty ||
-        op.transientPaths.isNotEmpty && !op.complete;
+        op.unknownPaths.isNotEmpty;
     if (incompleteOp) summary.incomplete++;
     summary.unknownCount += op.unknownPaths.length;
     summary.add(
@@ -1209,6 +1497,50 @@ class ExecutionChangeTracker {
     );
   }
 
+  void _foldSummaryIntoRisk(ExecutionTaskSummary summary) {
+    final key = _summaryKey(
+      summary.taskId,
+      summary.worktreeRoot,
+      summary.agentId,
+      summary.epoch,
+    );
+    final risk = _riskIndexes.putIfAbsent(
+      key,
+      () => ExecutionRiskIndex(
+        taskId: summary.taskId,
+        worktreeRoot: summary.worktreeRoot,
+        agentId: summary.agentId,
+        agentType: summary.agentType,
+        epoch: summary.epoch,
+      ),
+    );
+    risk.add(
+      opCount: summary.operations,
+      seq: summary.maxSeq,
+      risky: summary.incomplete > 0 || summary.overflow,
+      didOverflow: summary.overflow,
+      changed: summary.changedPaths,
+      transient: summary.transientPaths,
+      unknown: summary.unknownPaths,
+      newIssues: summary.issues,
+    );
+    risk.updatedAt = summary.updatedAt;
+  }
+
+  bool _dropOldestSummary() {
+    if (_summaries.isEmpty) return false;
+    final oldest = _summaries.values.toList()
+      ..sort((a, b) {
+        final bySeq = a.maxSeq.compareTo(b.maxSeq);
+        return bySeq != 0 ? bySeq : a.epoch.compareTo(b.epoch);
+      });
+    final victim = oldest.first;
+    _foldSummaryIntoRisk(victim);
+    _summaries.remove(victim.key);
+    _summariesDropped = true;
+    return true;
+  }
+
   void _persist() {
     try {
       Map<String, Object?> payload() => {
@@ -1216,8 +1548,11 @@ class ExecutionChangeTracker {
         'sessionId': session.sessionId,
         'updatedAt': _now(),
         'nextSeq': _seq,
+        'legacyHistoryTruncated': _legacyHistoryTruncated,
         'ops': [for (final op in _operations) op.toJson()],
         'summaries': [for (final s in _summaries.values) s.toJson()],
+        'riskIndexes': [for (final r in _riskIndexes.values) r.toJson()],
+        'rootBaselines': _rootBaselines,
         'recoveries': [for (final r in _recoveries) r.toJson()],
       };
 
@@ -1232,24 +1567,47 @@ class ExecutionChangeTracker {
         if (!foldOne()) break;
       }
       while (_summaries.length > maxExecutionChangeSummaries) {
-        final oldest = _summaries.values.toList()
-          ..sort((a, b) => a.maxSeq.compareTo(b.maxSeq));
-        _summaries.remove(oldest.first.key);
-        _summariesDropped = true;
+        if (!_dropOldestSummary()) break;
+      }
+      if (_riskIndexes.length > maxExecutionRiskIndexes) {
+        degraded = true;
+        if (!issues.contains('execution_risk_index_limit')) {
+          issues.add('execution_risk_index_limit');
+        }
+        return;
       }
       var text = jsonEncode(payload());
       while (utf8.encode(text).length > maxExecutionChangeFileBytes) {
-        if (!foldOne()) {
-          if (_summaries.length > 1) {
-            final oldest = _summaries.values.toList()
-              ..sort((a, b) => a.maxSeq.compareTo(b.maxSeq));
-            _summaries.remove(oldest.first.key);
-            _summariesDropped = true;
-          } else {
+        if (foldOne()) {
+          while (_summaries.length > maxExecutionChangeSummaries) {
+            if (!_dropOldestSummary()) break;
+          }
+          while (_riskIndexes.length > maxExecutionRiskIndexes) {
+            degraded = true;
+            if (!issues.contains('execution_risk_index_limit')) {
+              issues.add('execution_risk_index_limit');
+            }
             break;
           }
+          if (degraded) return;
+          text = jsonEncode(payload());
+          continue;
         }
-        text = jsonEncode(payload());
+        if (_dropOldestSummary()) {
+          text = jsonEncode(payload());
+          continue;
+        }
+        var compacted = false;
+        for (final risk in _riskIndexes.values) {
+          final before = jsonEncode(risk.toJson());
+          risk.compactForStorage();
+          if (jsonEncode(risk.toJson()) != before) compacted = true;
+        }
+        if (compacted) {
+          text = jsonEncode(payload());
+          continue;
+        }
+        break;
       }
       if (utf8.encode(text).length > maxExecutionChangeFileBytes) {
         degraded = true;
@@ -1283,10 +1641,15 @@ class ExecutionChangeTracker {
   String _relativePath(String root, String path) =>
       p.relative(path, from: root).replaceAll(r'\', '/');
 
-  Map<String, Object?> _observationFacts(ExecutionOperation op) {
+  Map<String, Object?> _observationFacts(
+    ExecutionOperation op,
+    DeliveryTask task,
+  ) {
     List<String> relativeList(Iterable<String> paths) => [
       for (final path in paths) _relativePath(op.worktreeRoot, path),
     ];
+    final taskRoot = _normRoot(task.worktree.root);
+    final nested = !p.equals(_normRoot(op.worktreeRoot), taskRoot);
     return {
       'tool': op.toolName,
       'toolUseId': op.toolUseId,
@@ -1305,6 +1668,11 @@ class ExecutionChangeTracker {
       if (op.issues.isNotEmpty) 'issues': op.issues.take(8).toList(),
       if (op.error != null) 'error': op.error.toString().split('\n').first,
       'seq': op.seq,
+      if (nested) ...{
+        'nestedWorktree': true,
+        'parentWorktreeVersion': task.worktree.version,
+        'parentBaselineDigest': task.baseline.manifestDigest ?? '',
+      },
     };
   }
 
@@ -1318,20 +1686,34 @@ class ExecutionChangeTracker {
       if (task.evidenceRefs.any((ref) => ref.id == refId)) return;
       if (task.evidenceRefs.length >= maxExecutionEvidenceRefs) {
         if (_emittedOverflowTasks.add(op.taskId)) {
+          final taskOps = _operations.where(
+            (o) =>
+                o.taskId == op.taskId &&
+                o.status != ExecutionOperationStatus.pending,
+          );
+          final taskSummaries = _summaries.values.where(
+            (s) => s.taskId == op.taskId,
+          );
+          final taskRisks = _riskIndexes.values.where(
+            (r) => r.taskId == op.taskId,
+          );
+          final digestLines = <String>[
+            for (final o in taskOps)
+              'op:${o.id}:${o.seq}:${o.status.name}:${o.complete}',
+            for (final s in taskSummaries)
+              'summary:${s.worktreeRoot}:${s.agentId}:${s.epoch}:'
+                  '${s.operations}:${s.maxSeq}:${s.incomplete}:${s.overflow}',
+            for (final r in taskRisks)
+              'risk:${r.worktreeRoot}:${r.agentId}:${r.epoch}:'
+                  '${r.operations}:${r.maxSeq}:${r.incomplete}:${r.overflow}',
+          ]..sort();
           final digest = sha256
-              .convert(
-                utf8.encode(
-                  _operations
-                      .where(
-                        (o) =>
-                            o.taskId == op.taskId &&
-                            o.status != ExecutionOperationStatus.pending,
-                      )
-                      .map((o) => '${o.id}:${o.status.name}:${o.complete}')
-                      .join('\n'),
-                ),
-              )
+              .convert(utf8.encode(digestLines.join('\n')))
               .toString();
+          final summarizedOperations = taskSummaries.fold<int>(
+            0,
+            (sum, s) => sum + s.operations,
+          );
           final overflow = ExecutionObservation.create(
             id: 'obs_overflow_${op.taskId}',
             kind: executionObservationOverflowKind,
@@ -1344,7 +1726,10 @@ class ExecutionChangeTracker {
               'omitted': true,
               'taskId': op.taskId,
               'digest': digest,
-              'operations': _operations.length,
+              'operations': taskOps.length,
+              'summaries': taskSummaries.length,
+              'summarizedOperations': summarizedOperations,
+              'riskIndexes': taskRisks.length,
             },
           );
           _addRefs(store, op.taskId, [overflow.toDeliveryRef()]);
@@ -1359,7 +1744,7 @@ class ExecutionChangeTracker {
         worktreeVersion: op.worktreeVersion,
         baselineDigest: op.baselineDigest,
         sourceId: op.id,
-        facts: _observationFacts(op),
+        facts: _observationFacts(op, task),
         recordedAt: DateTime.now().toUtc(),
       );
       _addRefs(store, op.taskId, [observation.toDeliveryRef()]);
@@ -1418,33 +1803,35 @@ class ExecutionChangeTracker {
     String toolName,
     Map<String, Object?> input,
     String root,
+    String cwd,
   ) {
     final paths = <String>[];
+    final base = _normRoot(cwd);
     if (toolName == 'Edit' ||
         toolName == 'Write' ||
         toolName == 'NotebookEdit') {
       final raw = asText(input['file_path'] ?? input['notebook_path']);
       if (raw != null && raw.trim().isNotEmpty) {
-        final abs = p.isAbsolute(raw) ? raw : p.join(session.cwd, raw);
+        // Relative tool paths resolve against the calling agent's cwd
+        // (which is the isolated worktree for a worktree subagent).
+        final abs = p.isAbsolute(raw) ? raw : p.join(base, raw);
         paths.add(p.normalize(abs));
       }
     } else if (toolName == 'Bash') {
       final command = asText(input['command']) ?? '';
-      for (final raw in bashWriteTargets(command)) {
-        final abs = p.isAbsolute(raw) ? raw : p.join(root, raw);
-        paths.add(p.normalize(abs));
-      }
+      paths.addAll(bashCommandWriteTargets(command, root: base));
     }
     return _boundedPaths(paths);
   }
 
-  _BashScope? _bashScope(String root, Map<String, Object?> input) {
+  _BashScope? _bashScope(
+    String root,
+    Map<String, Object?> input,
+    String cwd,
+  ) {
     final command = asText(input['command']) ?? '';
-    final targets = <String>[];
-    for (final raw in bashWriteTargets(command)) {
-      final abs = p.isAbsolute(raw) ? raw : p.join(root, raw);
-      targets.add(p.normalize(abs));
-    }
+    final base = _normRoot(cwd);
+    final targets = bashCommandWriteTargets(command, root: base);
     final opaqueWrite = bashHasOpaqueWrite(command);
     final provablyReadOnly = bashCommandProvablyReadOnly(command);
     final opaque = opaqueWrite || (!provablyReadOnly && targets.isEmpty);
@@ -1469,10 +1856,15 @@ class ExecutionChangeTracker {
   }) async {
     if (_disposed) return null;
     if (isReadOnly) return null;
-    if (!trackedExecutionTools.contains(toolName)) return null;
+    if (!isTrackedExecutionTool(toolName)) return null;
     final task = _activeTask();
     if (task == null) return null;
+    final taskRoot = _normRoot(task.worktree.root);
     final root = _resolveRoot(cwd, task);
+    final isNestedRoot = !p.equals(root, taskRoot);
+    final worktreeVersion = isNestedRoot
+        ? DeliveryWorktree.resolve(root).version
+        : task.worktree.version;
     final effectiveAgent = agentId ?? 'main';
     final op = ExecutionOperation(
       id: newDeliveryId('op'),
@@ -1484,9 +1876,11 @@ class ExecutionChangeTracker {
       toolName: toolName,
       toolUseId: toolUseId,
       worktreeRoot: root,
-      worktreeVersion: task.worktree.version,
-      baselineDigest: task.baseline.manifestDigest ?? '',
-      declaredPaths: _declaredPaths(toolName, input, root),
+      worktreeVersion: worktreeVersion,
+      baselineDigest: isNestedRoot
+          ? (_rootBaselines[root] ?? '')
+          : (task.baseline.manifestDigest ?? ''),
+      declaredPaths: _declaredPaths(toolName, input, root, cwd),
       startedAt: _now(),
       status: ExecutionOperationStatus.pending,
       complete: false,
@@ -1546,6 +1940,10 @@ class ExecutionChangeTracker {
       rethrow;
     }
     if (!before.complete) cache.clear();
+    if (isNestedRoot && op.baselineDigest.isEmpty) {
+      op.baselineDigest = manifestDigestFor(before.files);
+      _rootBaselines[root] = op.baselineDigest;
+    }
     final beforeFiles = {
       for (final key in before.files.keys) key,
     };
@@ -1590,8 +1988,10 @@ class ExecutionChangeTracker {
       token,
       overlapping,
       drifted,
-      toolName == 'Bash' ? _bashScope(root, input) : null,
-      toolName != 'Bash',
+      toolName == 'Bash' ? _bashScope(root, input, cwd) : null,
+      const {'Edit', 'Write', 'NotebookEdit'}.contains(toolName),
+      toolName != 'Bash' &&
+          !const {'Edit', 'Write', 'NotebookEdit'}.contains(toolName),
     );
   }
 
@@ -1647,6 +2047,7 @@ class ExecutionChangeTracker {
         (declared) => p.equals(declared, path),
       );
     }
+    if (handle._observedScope) return true;
     return false;
   }
 
@@ -1906,14 +2307,10 @@ class ExecutionChangeTracker {
     String? agentId,
   }) {
     final root = worktreeRoot == null ? null : _normRoot(worktreeRoot);
-    bool rootMatches(String opRoot) =>
-        root == null ||
-        _withinOrSame(root, opRoot) ||
-        _withinOrSame(opRoot, root);
     var recoverySeq = 0;
     for (final recovery in _recoveries) {
       if (recovery.taskId != taskId) continue;
-      if (!rootMatches(recovery.worktreeRoot)) continue;
+      if (!_rootMatches(root, recovery.worktreeRoot)) continue;
       if (recovery.seq > recoverySeq) recoverySeq = recovery.seq;
     }
     final ops = <ExecutionOperation>[];
@@ -1925,11 +2322,39 @@ class ExecutionChangeTracker {
     var pendingCount = 0;
     var summarized = 0;
     if (degraded) reportIssues.addAll(issues);
+    if (_legacyHistoryTruncated) {
+      incomplete = true;
+      reportIssues.add('legacy_history_truncated');
+    }
 
+    for (final risk in _riskIndexes.values) {
+      if (risk.taskId != taskId) continue;
+      if (!_rootMatches(root, risk.worktreeRoot)) continue;
+      if (risk.epoch < recoverySeq || risk.maxSeq <= recoverySeq) continue;
+      final ownAgent = agentId == null || risk.agentId == agentId;
+      summarized += risk.operations;
+      if (ownAgent) {
+        changed.addAll(risk.changedPaths);
+        transient.addAll(risk.transientPaths);
+      }
+      unknown.addAll(risk.unknownPaths);
+      if (risk.incomplete ||
+          risk.overflow ||
+          risk.unknownPaths.isNotEmpty) {
+        incomplete = true;
+        reportIssues.addAll(
+          risk.issues.isEmpty
+              ? ['risk_index_incomplete:${risk.operations}']
+              : risk.issues,
+        );
+      }
+    }
     for (final summary in _summaries.values) {
       if (summary.taskId != taskId) continue;
-      if (!rootMatches(summary.worktreeRoot)) continue;
-      if (summary.maxSeq <= recoverySeq) continue;
+      if (!_rootMatches(root, summary.worktreeRoot)) continue;
+      if (summary.epoch < recoverySeq || summary.maxSeq <= recoverySeq) {
+        continue;
+      }
       final ownAgent = agentId == null || summary.agentId == agentId;
       summarized += summary.operations;
       if (ownAgent) {
@@ -1948,7 +2373,7 @@ class ExecutionChangeTracker {
     }
     for (final op in _operations) {
       if (op.taskId != taskId) continue;
-      if (!rootMatches(op.worktreeRoot)) continue;
+      if (!_rootMatches(root, op.worktreeRoot)) continue;
       if (op.seq <= recoverySeq) continue;
       ops.add(op);
       if (op.status == ExecutionOperationStatus.pending) pendingCount++;
