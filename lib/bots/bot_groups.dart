@@ -620,12 +620,7 @@ class BotGroups extends ChangeNotifier {
             room.holder == gone &&
             (room.by == _By.passed || room.by == _By.instead);
         if (holderGone) {
-          _instead(
-            group,
-            gone,
-            'is no longer in the group',
-            missed: false,
-          );
+          _instead(group, gone, 'is no longer in the group', missed: false);
         }
         _leave(group.id, gone);
       }
