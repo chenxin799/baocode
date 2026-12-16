@@ -6,7 +6,9 @@ import 'package:path/path.dart' as p;
 
 import '../util/cancel.dart';
 import '../util/ids.dart';
+import '../tools/tool.dart' show ToolFailure;
 import '../util/processes.dart';
+import 'resource_budget.dart';
 import 'session.dart';
 
 /// Where a task stands.
@@ -69,6 +71,12 @@ class BackgroundTask {
   int tokens = 0;
   int toolUses = 0;
   String? error;
+
+  /// The orchestrated task that owns this background task (AC4), if any.
+  String? ownerTaskId;
+
+  /// The unified resource-budget lease held while it runs; released once.
+  ResourceLease? budgetLease;
 
   final Completer<void> _done = Completer<void>();
 
@@ -178,23 +186,50 @@ class TaskManager {
     required String description,
     required String cwd,
     String? toolUseId,
+    String? ownerTaskId,
     Duration? limit,
   }) async {
+    final lease = session.resourceBudget.tryAcquire(
+      kind: 'background',
+      ownerId: session.sessionId,
+      resourceKey: ownerTaskId == null ? null : 'task:$ownerTaskId',
+    );
+    if (lease == null) {
+      throw ToolFailure(
+        'Background task refused: concurrency budget exhausted '
+        '(${session.resourceBudget.active}/'
+        '${session.resourceBudget.totalLimit}).',
+        result: {
+          'status': 'rejected',
+          'reason': 'resource_budget',
+          ...session.resourceBudget.snapshot().toJson(),
+        },
+      );
+    }
     final task = _register(
       type: 'local_bash',
       description: description,
       toolUseId: toolUseId,
       command: command,
-    );
+    )..ownerTaskId = ownerTaskId;
+    task.budgetLease = lease;
     final shell = session.shell;
     final cwdFile = p.join(outputDir, '${task.id}.cwd');
-    final process = await Process.start(
-      shell.executable,
-      shell.arguments(command, cwdFile),
-      workingDirectory: cwd,
-      environment: session.shellEnvironment,
-      includeParentEnvironment: false,
-    );
+    final Process process;
+    try {
+      process = await Process.start(
+        shell.executable,
+        shell.arguments(command, cwdFile),
+        workingDirectory: cwd,
+        environment: session.shellEnvironment,
+        includeParentEnvironment: false,
+      );
+    } on Object {
+      task.budgetLease?.release();
+      task.budgetLease = null;
+      tasks.remove(task.id);
+      rethrow;
+    }
     task.process = process;
     unawaited(process.stdin.close().catchError((_) {}));
     final sink = File(task.outputFile).openWrite(mode: FileMode.append);
@@ -237,7 +272,8 @@ class TaskManager {
     );
     task
       ..process = command.process
-      ..backgrounded = false;
+      ..backgrounded = false
+      ..ownerTaskId = command.ownerTaskId;
     command.registered = task;
     _started(task);
     return task;
@@ -261,9 +297,33 @@ class TaskManager {
         toolUseId: command.toolUseId,
         command: command.command,
       );
-      task.process = command.process;
+      task
+        ..process = command.process
+        ..ownerTaskId = command.ownerTaskId;
       command.background(task);
       _started(task);
+    }
+    if (task.budgetLease == null) {
+      final lease = session.resourceBudget.tryAcquire(
+        kind: 'background',
+        ownerId: session.sessionId,
+        resourceKey: task.ownerTaskId == null
+            ? null
+            : 'task:${task.ownerTaskId}',
+      );
+      if (lease == null) {
+        throw ToolFailure(
+          'Background task refused: concurrency budget exhausted '
+          '(${session.resourceBudget.active}/'
+          '${session.resourceBudget.totalLimit}).',
+          result: {
+            'status': 'rejected',
+            'reason': 'resource_budget',
+            ...session.resourceBudget.snapshot().toJson(),
+          },
+        );
+      }
+      task.budgetLease = lease;
     }
     session.emitSystem('background_tasks_changed', {
       'tasks': [
@@ -315,6 +375,8 @@ class TaskManager {
     if (task.status.done && task._done.isCompleted) return;
     task.status = status;
     task.ended = DateTime.now();
+    task.budgetLease?.release();
+    task.budgetLease = null;
     if (result != null) task.result = result;
     if (!task._done.isCompleted) task._done.complete();
     final summary = _summary(task);
@@ -415,12 +477,14 @@ class ForegroundCommand {
     required this.command,
     required this.description,
     required this.toolUseId,
+    this.ownerTaskId,
   });
 
   final Process process;
   final String command;
   final String description;
   final String toolUseId;
+  final String? ownerTaskId;
 
   final StringBuffer stdout = StringBuffer();
   final StringBuffer stderr = StringBuffer();

@@ -18,7 +18,9 @@ import '../hooks/hooks.dart';
 import '../mcp/mcp_manager.dart';
 import '../permissions/permission_engine.dart';
 import '../tools/agent_tool.dart';
+import 'resource_budget.dart';
 import 'scheduler.dart';
+import 'task_orchestrator.dart';
 import 'worktrees.dart';
 import '../tools/file_index.dart';
 import '../util/cancel.dart';
@@ -258,6 +260,23 @@ class AgentSession {
   late final FileCheckpoints checkpoints;
   late final TaskManager tasks;
   late final HookRunner hooks;
+
+  /// Unified concurrent-work budget shared by orchestrated tasks, subagent
+  /// dispatch, background tasks and single-flight tool execution.
+  late final ResourceBudget resourceBudget = ResourceBudget.fromSettings(
+    settings.merged,
+  );
+
+  TaskOrchestrator? _orchestrator;
+
+  /// The session's task dependency orchestration (AC4), created lazily so
+  /// ordinary question/answer sessions never create a sidecar.
+  TaskOrchestrator get orchestrator =>
+      _orchestrator ??= TaskOrchestrator.forSession(this);
+
+  /// The orchestrator if it has already been created (no side effect).
+  TaskOrchestrator? get orchestratorOrNull => _orchestrator;
+
   late final McpManager mcp = McpManager(this);
   late final AgentRun mainRun;
   late SessionStore store;

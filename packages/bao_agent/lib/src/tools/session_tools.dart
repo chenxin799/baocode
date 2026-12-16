@@ -1,6 +1,10 @@
 import 'dart:io';
 
+import '../engine/delivery_ledger.dart' show DeliveryWorktree;
+import '../engine/delivery_state.dart';
 import '../engine/session.dart';
+import '../engine/task_orchestrator.dart';
+import '../util/cancel.dart';
 import '../permissions/decision.dart';
 import '../util/json.dart';
 import 'tool.dart';
@@ -376,4 +380,179 @@ Call it only when the plan is finished, and only for work that will change code,
       result: {'plan': plan, 'isAgent': !context.run.isMain, 'filePath': path},
     );
   }
+}
+
+/// Host-callable session task tools (Stash #20 AC4): start, send, stop,
+/// retry and inspect orchestrated tasks with idempotency keys over the
+/// session's [TaskOrchestrator]. This is the host-facing interface beside
+/// the model's session tools; no graphical UI is added.
+class HostSessionTools {
+  HostSessionTools(
+    this.orchestrator, {
+    this.ownerId,
+    this.launcher,
+    this.sender,
+    this.stopper,
+  });
+
+  final TaskOrchestrator orchestrator;
+
+  /// Default owner for operations that do not name one.
+  final String? ownerId;
+
+  /// Default launch callback used when a started task enters `running`.
+  final Future<void> Function(OrchestratedTask task, CancelToken cancel)?
+  launcher;
+
+  /// Default sender used by [send] when no per-call callback is given.
+  final Future<void> Function(OrchestratedTask task, String message)? sender;
+
+  /// Optional hook invoked by [stop] for the owned task it cancels (after
+  /// the orchestrator's token/handler); it must only stop that task's own
+  /// work, never user or unrelated processes.
+  final void Function(OrchestratedTask task, String reason)? stopper;
+
+  Future<OrchestrationResult> start({
+    required String acceptanceCriteria,
+    required String idempotencyKey,
+    String userWords = '',
+    String? taskId,
+    List<String> dependencies = const [],
+    List<String> files = const [],
+    String? parentTaskId,
+    String? owner,
+    String? cwd,
+    DeliveryBaseline? baseline,
+    DeliveryWorktree? worktree,
+    DeliveryBudget? repairBudget,
+    DeliveryBudget? deployBudget,
+    Duration? timeout,
+    int? maxAttempts,
+    bool checkConflicts = true,
+    bool autoStart = true,
+    String? origin,
+    Future<void> Function(OrchestratedTask task, CancelToken cancel)? launch,
+  }) => orchestrator.start(
+    acceptanceCriteria: acceptanceCriteria,
+    idempotencyKey: idempotencyKey,
+    userWords: userWords,
+    taskId: taskId,
+    dependencies: dependencies,
+    files: files,
+    parentTaskId: parentTaskId,
+    ownerId: owner ?? ownerId,
+    cwd: cwd,
+    baseline: baseline,
+    worktree: worktree,
+    repairBudget: repairBudget,
+    deployBudget: deployBudget,
+    timeout: timeout,
+    maxAttempts: maxAttempts,
+    checkConflicts: checkConflicts,
+    autoStart: autoStart,
+    origin: origin,
+    launch: launch ?? launcher,
+  );
+
+  Future<OrchestrationResult> startExisting(
+    String taskId, {
+    required String idempotencyKey,
+    Future<void> Function(OrchestratedTask task, CancelToken cancel)? launch,
+  }) => orchestrator.startTask(
+    taskId,
+    idempotencyKey: idempotencyKey,
+    launch: launch ?? launcher,
+  );
+
+  Future<OrchestrationResult> send({
+    required String taskId,
+    required String idempotencyKey,
+    required String message,
+    Future<void> Function(OrchestratedTask task, String message)? deliver,
+  }) => orchestrator.send(
+    taskId: taskId,
+    idempotencyKey: idempotencyKey,
+    message: message,
+    deliver: deliver ?? sender,
+  );
+
+  Future<OrchestrationResult> stop({
+    required String taskId,
+    required String idempotencyKey,
+    String reason = 'stopped by host',
+    String? requesterId,
+    bool cascadeChildren = true,
+    void Function(OrchestratedTask task, String reason)? onStopped,
+  }) async {
+    final result = await orchestrator.stop(
+      taskId: taskId,
+      idempotencyKey: idempotencyKey,
+      reason: reason,
+      requesterId: requesterId ?? ownerId,
+      cascadeChildren: cascadeChildren,
+    );
+    if (result.status == 'cancelled' && !result.duplicate) {
+      final task = result.task;
+      if (task != null) {
+        onStopped?.call(task, reason);
+        stopper?.call(task, reason);
+      }
+    }
+    return result;
+  }
+
+  Future<OrchestrationResult> retry({
+    required String taskId,
+    required String idempotencyKey,
+    String? owner,
+    String? cwd,
+    DeliveryBaseline? baseline,
+    Duration? timeout,
+  }) => orchestrator.retry(
+    taskId: taskId,
+    idempotencyKey: idempotencyKey,
+    ownerId: owner ?? ownerId,
+    cwd: cwd,
+    baseline: baseline,
+    timeout: timeout,
+  );
+
+  Future<OrchestrationResult> complete({
+    required String taskId,
+    String? idempotencyKey,
+    bool accept = false,
+    String? reason,
+    String? summary,
+    List<DeliveryEvidenceRef> evidenceRefs = const [],
+  }) => orchestrator.complete(
+    taskId: taskId,
+    idempotencyKey: idempotencyKey,
+    accept: accept,
+    reason: reason,
+    summary: summary,
+    evidenceRefs: evidenceRefs,
+  );
+
+  Future<OrchestrationResult> fail({
+    required String taskId,
+    required String code,
+    String reason = '',
+    String? idempotencyKey,
+  }) => orchestrator.fail(
+    taskId: taskId,
+    code: code,
+    reason: reason,
+    idempotencyKey: idempotencyKey,
+  );
+
+  OrchestratedTask? task(String taskId) => orchestrator.task(taskId);
+
+  List<OrchestratedTask> list() => orchestrator.tasks();
+
+  OrchestrationTree? tree(String taskId) => orchestrator.tree(taskId);
+
+  Future<OrchestratedTask?> wait(
+    String taskId, {
+    Duration timeout = const Duration(seconds: 30),
+  }) => orchestrator.waitFor(taskId, timeout: timeout);
 }

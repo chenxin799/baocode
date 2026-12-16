@@ -54,9 +54,28 @@ export 'src/engine/delivery_task_store.dart'
         DeliveryTaskWriteResult,
         maxDeliveryStateEvents,
         maxDeliveryStateFileBytes;
+export 'src/engine/resource_budget.dart'
+    show
+        ResourceBudget,
+        ResourceBudgetExceeded,
+        ResourceBudgetSnapshot,
+        ResourceLease,
+        classifyResourceFailure;
+export 'src/engine/task_orchestrator.dart'
+    show
+        OrchestratedTask,
+        OrchestrationError,
+        OrchestrationErrorCode,
+        OrchestrationFailureCode,
+        OrchestrationMeta,
+        OrchestrationRecoveryReport,
+        OrchestrationResult,
+        OrchestrationTree,
+        TaskOrchestrator;
 export 'src/engine/session_store.dart' show SessionStore, agentVersion;
 export 'src/prompts/system_prompt.dart' show defaultCoreSystemPrompt;
 export 'src/tools/file_index.dart' show FileIndex;
+export 'src/tools/session_tools.dart' show HostSessionTools;
 export 'src/util/processes.dart' show Shell, ShellKind;
 export 'src/util/cancel.dart' show CancelToken, Cancelled;
 export 'src/util/ids.dart' show newUuid;

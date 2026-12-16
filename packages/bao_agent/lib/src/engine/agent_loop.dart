@@ -1652,15 +1652,41 @@ class AgentLoop {
     _Call call,
     SingleFlightWaiter<ToolOutput> ticket,
   ) async {
-    final outcome = await ticket.run((flightCancel) {
-      final sharedContext = ToolContext(
-        session: session,
-        run: run,
-        toolUseId: call.id,
-        cancel: flightCancel,
+    // Single-flight execution still needs a slot in the unified budget: all
+    // waiters of the same flight share one lease (one slot), and a flight
+    // that cannot get a slot is refused instead of bypassing the cap.
+    final lease = session.resourceBudget.tryAcquire(
+      kind: 'tool',
+      ownerId: session.sessionId,
+      resourceKey: 'tool:${ticket.key}',
+    );
+    if (lease == null) {
+      ticket.abandon();
+      return ToolOutput.error(
+        'Concurrency budget exhausted '
+        '(${session.resourceBudget.active}/'
+        '${session.resourceBudget.totalLimit}).',
+        result: {
+          'status': 'rejected',
+          'reason': 'resource_budget',
+          ...session.resourceBudget.snapshot().toJson(),
+        },
       );
-      return _execute(tool, input, sharedContext);
-    });
+    }
+    final SingleFlightResult<ToolOutput> outcome;
+    try {
+      outcome = await ticket.run((flightCancel) {
+        final sharedContext = ToolContext(
+          session: session,
+          run: run,
+          toolUseId: call.id,
+          cancel: flightCancel,
+        );
+        return _execute(tool, input, sharedContext);
+      });
+    } finally {
+      lease.release();
+    }
     final participants = outcome.participants;
     // Every tool_use_id that received this Read observation is a valid
     // origin for evidence metadata, not only the one that ran it.
@@ -1924,6 +1950,17 @@ class AgentLoop {
       }
     }
     final Map<String, Object?> response;
+    // While the user is asked, a task the run belongs to waits in
+    // waiting_input: its timeout is suspended, recovery keeps it open, and
+    // the task is not mistaken for closed or done.
+    final taskId = run.taskId;
+    var parked = false;
+    if (taskId != null) {
+      parked = session.orchestrator.markWaitingInput(
+        taskId,
+        'permission:${tool.name}',
+      );
+    }
     try {
       response = await context.cancel.guard(
         session.hostRequest('can_use_tool', {
@@ -1943,12 +1980,24 @@ class AgentLoop {
         }),
       );
     } on Cancelled {
+      if (parked) {
+        session.orchestrator.resumeInput(
+          taskId!,
+          reason: 'permission cancelled',
+        );
+      }
       rethrow;
     } on Object catch (error) {
+      if (parked) {
+        session.orchestrator.resumeInput(taskId!, reason: 'permission failed');
+      }
       return PermissionDeny(
         'Permission could not be asked for: $error',
         reasonType: 'other',
       );
+    }
+    if (parked) {
+      session.orchestrator.resumeInput(taskId!, reason: 'permission answered');
     }
     if (response['behavior'] == 'allow') {
       _applyUpdates(asList(response['updatedPermissions']));

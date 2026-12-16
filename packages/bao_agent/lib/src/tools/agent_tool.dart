@@ -6,12 +6,15 @@ import 'package:path/path.dart' as p;
 
 import '../config/extensions.dart';
 import '../engine/acceptance_guard.dart';
+import '../engine/delivery_ledger.dart' show DeliveryWorktree;
 import '../engine/agent_loop.dart';
 import '../engine/agent_run.dart';
 import '../engine/done_checks.dart';
 import '../engine/risk_test_matrix.dart';
+import '../engine/resource_budget.dart';
 import '../engine/session.dart';
 import '../engine/session_store.dart';
+import '../engine/task_orchestrator.dart';
 import '../engine/tasks.dart';
 import '../engine/worktrees.dart';
 import '../hooks/hooks.dart';
@@ -244,6 +247,12 @@ When the task fits a kind of agent; when there is work to run side by side; or w
         'description':
             'The user\'s words quoted verbatim, so the task does not drift '
             'as it is handed on.',
+      },
+      'task_id': {
+        'type': 'string',
+        'description':
+            'Host delivery task this work belongs to (same taskId as the '
+            'host dispatch); leave out unless the host gave one.',
       },
     },
     'required': ['description', 'prompt'],
@@ -489,6 +498,42 @@ When the task fits a kind of agent; when there is work to run side by side; or w
     }
     final description = asText(input['description']) ?? agent.name;
     final isolation = asText(input['isolation']) ?? agent.isolation;
+    // AC4: share the host task's taskId when dispatched under one, or attach
+    // to an explicit host task. Ordinary subagents with no host task stay
+    // as they were (no delivery ticket is created for plain Q&A).
+    final explicitTaskId = asText(input['task_id'])?.trim();
+    final parentTaskId = context.run.taskId;
+    TaskOrchestrator? orchestrator;
+    if ((explicitTaskId != null && explicitTaskId.isNotEmpty) ||
+        parentTaskId != null) {
+      orchestrator = session.orchestrator;
+    }
+    if (explicitTaskId != null && explicitTaskId.isNotEmpty) {
+      final view = orchestrator!.task(explicitTaskId);
+      if (view == null) {
+        return ToolOutput.error(
+          'No delivery task "$explicitTaskId" to dispatch.',
+        );
+      }
+      if (view.isTerminal) {
+        return ToolOutput.error(
+          'Delivery task "$explicitTaskId" is already ${view.phase.wire}.',
+        );
+      }
+    } else if (parentTaskId != null) {
+      final parent = orchestrator!.task(parentTaskId);
+      if (parent == null) {
+        return ToolOutput.error(
+          'Parent delivery task "$parentTaskId" does not exist.',
+        );
+      }
+      if (parent.isTerminal) {
+        return ToolOutput.error(
+          'Parent delivery task "$parentTaskId" is already '
+          '${parent.phase.wire}.',
+        );
+      }
+    }
     // One started by a subagent works in the foreground: its report goes
     // back to that subagent, not to the main agent later.
     final background =
@@ -509,7 +554,7 @@ When the task fits a kind of agent; when there is work to run side by side; or w
       } else {
         return ToolOutput.error(
           _limitText(snapshot, background: background),
-          result: _limitResult(snapshot),
+          result: AgentTool._limitResult(snapshot),
         );
       }
     }
@@ -530,6 +575,89 @@ When the task fits a kind of agent; when there is work to run side by side; or w
       checkCwd: context.cwd,
       userWords: asText(input['user_words']),
     );
+    // Link the subagent to the host task (same taskId for explicit host
+    // dispatch; a child ticket under the parent otherwise), then take its
+    // unified budget slot before any await.
+    var childTaskCreated = false;
+    if (explicitTaskId != null && explicitTaskId.isNotEmpty) {
+      job.taskId = explicitTaskId;
+      job.parentTaskId = orchestrator!.meta(explicitTaskId)?.parentTaskId;
+    } else if (parentTaskId != null) {
+      try {
+        final doneWhenText = job.doneWhen
+            .map((criterion) => criterion.text)
+            .join('; ');
+        final created = await orchestrator!.start(
+          acceptanceCriteria: doneWhenText.trim().isEmpty
+              ? description
+              : doneWhenText,
+          userWords: job.userWords ?? job.prompt,
+          idempotencyKey: 'agent:child:${job.agentId}',
+          parentTaskId: parentTaskId,
+          ownerId: orchestrator.meta(parentTaskId)?.ownerId,
+          cwd: context.cwd,
+          checkConflicts: false,
+          autoStart: false,
+        );
+        job.taskId = created.taskId;
+        job.parentTaskId = parentTaskId;
+        childTaskCreated = true;
+      } on Object catch (error) {
+        job.holdsSlot = false;
+        session.subagents.remove(job.agentId);
+        return ToolOutput.error(
+          'Could not create the child delivery task: $error',
+        );
+      }
+    }
+    // A queued launch takes its unified slot only when it actually starts
+    // (a queue is waiting for a place, not running one). A direct launch
+    // takes it before any await.
+    if (!queue) {
+      final budgetLease = session.resourceBudget.tryAcquire(
+        kind: 'subagent',
+        ownerId: session.sessionId,
+        resourceKey: job.taskId == null ? null : 'task:${job.taskId}',
+      );
+      if (budgetLease == null) {
+        job.holdsSlot = false;
+        session.subagents.remove(job.agentId);
+        if (childTaskCreated && job.taskId != null) {
+          try {
+            await orchestrator!.fail(
+              taskId: job.taskId!,
+              code: OrchestrationErrorCode.concurrencyLimit,
+              reason: 'concurrency budget exhausted',
+              idempotencyKey: 'agent:budget-full:${job.taskId}',
+            );
+          } on Object {
+            // Best effort; refusal is already reported.
+          }
+        }
+        return ToolOutput.error(
+          'Not started: concurrency budget exhausted '
+          '(${session.resourceBudget.active}/'
+          '${session.resourceBudget.totalLimit}).',
+          result: {
+            'status': 'rejected',
+            'reason': 'resource_budget',
+            ...session.resourceBudget.snapshot().toJson(),
+          },
+        );
+      }
+      job.budgetLease = budgetLease;
+    }
+    if (job.taskId != null) {
+      orchestrator!.registerCancelHandler(job.taskId!, (reason) {
+        final running = session.tasks[job.agentId];
+        if (running != null && !running.status.done) {
+          running.cancel.cancel(reason);
+          unawaited(session.tasks.stop(job.agentId));
+        } else {
+          job._cancelledReason ??= reason;
+        }
+      });
+    }
     if (isolation == 'worktree') {
       try {
         job.worktree = await Worktrees.create(
@@ -538,9 +666,31 @@ When the task fits a kind of agent; when there is work to run side by side; or w
           name: 'agent-${randomId(8)}',
           baseRef: Worktrees.baseRefSetting(session.settings['worktree']),
         );
+        if (job.taskId != null) {
+          orchestrator?.updateWorktree(
+            job.taskId!,
+            DeliveryWorktree.resolve(job.worktree!.path),
+          );
+        }
       } on WorktreeError catch (error) {
         job.holdsSlot = false;
+        job.releaseBudget();
+        if (job.taskId != null) {
+          orchestrator?.unregisterCancelHandler(job.taskId!);
+        }
         session.subagents.remove(job.agentId);
+        if (childTaskCreated && job.taskId != null) {
+          try {
+            await orchestrator!.fail(
+              taskId: job.taskId!,
+              code: OrchestrationFailureCode.launchFailed,
+              reason: 'No worktree for the agent: $error',
+              idempotencyKey: 'agent:worktree-fail:${job.taskId}',
+            );
+          } on Object {
+            // Best effort.
+          }
+        }
         return ToolOutput.error('No worktree for the agent: $error');
       }
     }
@@ -606,6 +756,7 @@ When the task fits a kind of agent; when there is work to run side by side; or w
       result: {
         'status': 'async_launched',
         'agentId': job.agentId,
+        if (job.taskId != null) 'taskId': job.taskId,
         'description': job.description,
         'prompt': job.prompt,
         'outputFile': task.outputFile,
@@ -689,6 +840,7 @@ class SubagentOutcome {
           ? 'rejected'
           : (result.ok ? 'completed' : result.reason),
       'agentId': job.agentId,
+      if (job.taskId != null) 'taskId': job.taskId,
       'agentType': job.agent.name,
       'prompt': job.prompt,
       'content': [
@@ -765,6 +917,8 @@ class SubagentJob {
     this.worktree,
     this.doneWhen = const [],
     this.userWords,
+    this.taskId,
+    this.parentTaskId,
   }) {
     session.subagents[agentId] = this;
   }
@@ -787,6 +941,26 @@ class SubagentJob {
 
   /// The user's words quoted verbatim at dispatch, when given.
   final String? userWords;
+
+  /// The orchestrated delivery task this subagent belongs to (AC4), shared
+  /// with host dispatch or a child of the parent task; null when ordinary.
+  String? taskId;
+  String? parentTaskId;
+
+  /// Its unified resource-budget lease (released once when its work ends).
+  ResourceLease? budgetLease;
+
+  /// A cancellation requested before its background task existed.
+  String? _cancelledReason;
+
+  /// Counts its runs (initial and resumed) so each report gets its own
+  /// evidence reference.
+  int _runCount = 0;
+
+  void releaseBudget() {
+    budgetLease?.release();
+    budgetLease = null;
+  }
 
   /// The worktree it works in, if it has one of its own.
   Worktree? worktree;
@@ -941,6 +1115,89 @@ class SubagentJob {
     _queuedText = null;
     holdsSlot = true;
     status = 'running';
+    _runCount++;
+    if (budgetLease == null) {
+      final lease = session.resourceBudget.tryAcquire(
+        kind: 'subagent',
+        ownerId: session.sessionId,
+        resourceKey: taskId == null ? null : 'task:$taskId',
+      );
+      if (lease == null) {
+        running = false;
+        holdsSlot = false;
+        status = 'failed';
+        final failed = LoopResult(
+          reason: 'error',
+          lastText: '',
+          requests: 0,
+          usage: const {},
+          apiDuration: Duration.zero,
+          error:
+              'Concurrency budget exhausted '
+              '(${session.resourceBudget.active}/'
+              '${session.resourceBudget.totalLimit}).',
+        );
+        session.tasks.finish(task, TaskStatus.failed, result: failed.error);
+        AgentTool._pumpQueue(session);
+        return SubagentOutcome(failed, Duration.zero);
+      }
+      budgetLease = lease;
+    }
+    final linkedTaskId = taskId;
+    final orchestrator = linkedTaskId == null ? null : session.orchestrator;
+    if (orchestrator != null && linkedTaskId != null) {
+      try {
+        final started = await orchestrator.startTask(
+          linkedTaskId,
+          idempotencyKey: 'agent:start:$linkedTaskId:$_runCount',
+        );
+        final current = started.task;
+        if (current != null && current.isTerminal) {
+          running = false;
+          holdsSlot = false;
+          releaseBudget();
+          final failed = LoopResult(
+            reason: 'error',
+            lastText: '',
+            requests: 0,
+            usage: const {},
+            apiDuration: Duration.zero,
+            error:
+                'Delivery task $linkedTaskId is ${current.phase.wire}: '
+                '${current.cancelReason ?? current.finalReason ?? ''}',
+          );
+          session.tasks.finish(task, TaskStatus.failed, result: failed.error);
+          status = 'failed';
+          releaseBudget();
+          AgentTool._pumpQueue(session);
+          return SubagentOutcome(failed, Duration.zero);
+        }
+      } on Object catch (error) {
+        // The task could not start: fail closed rather than running work
+        // untracked under a task that did not start.
+        running = false;
+        holdsSlot = false;
+        status = 'failed';
+        releaseBudget();
+        final failed = LoopResult(
+          reason: 'error',
+          lastText: '',
+          requests: 0,
+          usage: const {},
+          apiDuration: Duration.zero,
+          error: 'Could not start delivery task $linkedTaskId: $error',
+        );
+        session.tasks.finish(task, TaskStatus.failed, result: failed.error);
+        AgentTool._pumpQueue(session);
+        return SubagentOutcome(failed, Duration.zero);
+      }
+      orchestrator.bindWork(
+        linkedTaskId,
+        agentId: agentId,
+        backgroundTaskId: task.id,
+      );
+    }
+    if (_cancelledReason case final reason?) task.cancel.cancel(reason);
     final started = DateTime.now();
     final store = _storeFor();
     final first = store.chain.isEmpty;
@@ -949,6 +1206,7 @@ class SubagentJob {
       agentId: agentId,
       parentToolUseId: toolUseId,
       agentType: agent.name,
+      taskId: linkedTaskId,
       modeOverride: _isVerifier(agent) ? 'dontAsk' : agent.permissionMode,
       readOnly: _isVerifier(agent),
       independent: _isVerifier(agent),
@@ -956,6 +1214,7 @@ class SubagentJob {
       cwd: worktree?.path,
       effort: effort,
     );
+    run.taskId = linkedTaskId;
     run.onToolUse = (tool) {
       task
         ..toolUses = run.toolUses
@@ -1063,9 +1322,8 @@ class SubagentJob {
     var backgroundPending = false;
     if (backgroundTasks.isNotEmpty) {
       try {
-        await Future.wait(
-          backgroundTasks.map((task) => task.done),
-        ).timeout(const Duration(seconds: 5));
+        await Future.wait(backgroundTasks.map((task) => task.done))
+            .timeout(const Duration(seconds: 5));
       } on TimeoutException {
         backgroundPending = true;
       }
@@ -1094,10 +1352,7 @@ class SubagentJob {
     final lastEditIndex = [
       ...changes.map((change) => change.entryIndex),
       ...integrity.bashMutations.map((m) => m.entryIndex),
-    ].fold<int>(
-      0,
-      (latest, index) => index > latest ? index : latest,
-    );
+    ].fold<int>(0, (latest, index) => index > latest ? index : latest);
     final delivered = integrity.delivered;
     final evidence = markStaleEvidence(
       extractTestEvidence(store.chain),
@@ -1184,6 +1439,55 @@ class SubagentJob {
       'stopped' => TaskStatus.killed,
       _ => TaskStatus.failed,
     }, result: body);
+    if (orchestrator != null && linkedTaskId != null) {
+      try {
+        if (result.reason == 'interrupted' || result.reason == 'stopped') {
+          await orchestrator.recordSubagentFailure(
+            taskId: linkedTaskId,
+            agentId: agentId,
+            cancelled: true,
+            reason: result.reason == 'interrupted'
+                ? 'subagent interrupted: ${result.error ?? ''}'.trim()
+                : 'subagent stopped',
+            idempotencyKey: 'agent:stop:$linkedTaskId:$agentId:$_runCount',
+          );
+        } else if (!result.ok) {
+          await orchestrator.recordSubagentFailure(
+            taskId: linkedTaskId,
+            agentId: agentId,
+            error: result.error ?? 'subagent ended: ${result.reason}',
+            reason: result.reason == 'max_turns' ? 'max_turns' : null,
+            idempotencyKey: 'agent:fail:$linkedTaskId:$agentId:$_runCount',
+          );
+        } else if (rejections.isNotEmpty || failed.isNotEmpty) {
+          final why = [
+            ...rejections,
+            if (failed.isNotEmpty)
+              'machine precheck failed: '
+                  '${failed.map((f) => f.criterion).join('; ')}',
+          ].join('\n');
+          await orchestrator.fail(
+            taskId: linkedTaskId,
+            code: OrchestrationFailureCode.completionRejected,
+            reason: why,
+            idempotencyKey: 'agent:reject:$linkedTaskId:$agentId:$_runCount',
+          );
+        } else {
+          await orchestrator.recordSubagentReport(
+            taskId: linkedTaskId,
+            agentId: agentId,
+            report: report.isEmpty ? body : report,
+            outputFile: task.outputFile,
+            runId: '$_runCount',
+            idempotencyKey: 'agent:report:$linkedTaskId:$agentId:$_runCount',
+          );
+        }
+      } on Object {
+        // Reporting/tracking failure never erases the agent's own report.
+      }
+      orchestrator.unregisterCancelHandler(linkedTaskId);
+    }
+    releaseBudget();
     // The place this one held is free: the next queued agent takes it.
     AgentTool._pumpQueue(session);
     return SubagentOutcome(
@@ -1261,6 +1565,22 @@ class SubagentJob {
         ),
         result: AgentTool._limitResult(snapshot),
       );
+    }
+    if (!queue) {
+      final lease = session.resourceBudget.tryAcquire(
+        kind: 'subagent',
+        ownerId: session.sessionId,
+        resourceKey: taskId == null ? null : 'task:$taskId',
+      );
+      if (lease == null) {
+        throw ToolFailure(
+          'Not resumed: concurrency budget exhausted '
+          '(${session.resourceBudget.active}/'
+          '${session.resourceBudget.totalLimit}).',
+          result: AgentTool._limitResult(snapshot),
+        );
+      }
+      budgetLease = lease;
     }
     holdsSlot = true;
     final task = session.tasks.registerAgent(

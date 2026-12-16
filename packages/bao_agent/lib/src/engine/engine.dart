@@ -18,6 +18,7 @@ import '../tools/agent_tool.dart';
 import '../tools/file_state.dart';
 import '../tools/pdf_info.dart';
 import '../tools/read_tool.dart';
+import '../tools/session_tools.dart';
 import '../tools/skill_tool.dart';
 import '../util/cancel.dart';
 import '../util/ids.dart';
@@ -36,6 +37,7 @@ import 'goal_verifier.dart';
 import 'repair_budget.dart';
 import 'reply_fingerprint.dart';
 import 'risk_test_matrix.dart';
+import 'task_orchestrator.dart';
 import 'session.dart';
 import 'session_store.dart';
 import 'tasks.dart';
@@ -234,6 +236,9 @@ class AgentEngine {
     session.onTaskEnded = _taskEnded;
     session.onAgentMessage = _agentMessage;
     session.scheduler.onFire = _scheduledPrompt;
+    // Recover orchestrated tasks from a previous process before any host
+    // request can start new work in this one.
+    _recoverTaskOrchestration();
     _ready = _start();
     // A failure to start is told with the first request.
     unawaited(_ready.catchError((Object _) {}));
@@ -485,6 +490,8 @@ class AgentEngine {
           },
           'effective': session.settings.merged,
         };
+      case 'session_task' || 'session_tools':
+        return _sessionTaskControl(request);
       case 'cancel_async_message':
         final uuid = asString(request['message_uuid']);
         final at = _queue.indexWhere((q) => q.uuid == uuid);
@@ -2013,8 +2020,8 @@ class AgentEngine {
     _lastVerifierRun = VerifierRunReport(
       agentName: agent.name,
       readOnly: run.readOnly && SubagentGoalVerifier.isReadOnly(agent),
-      cleanContext: run.isIndependentReadOnlyVerifier &&
-          initialContextMessages == 1,
+      cleanContext:
+          run.isIndependentReadOnlyVerifier && initialContextMessages == 1,
       toolNames: [for (final tool in tools.tools) tool.name],
       wrote: writeDetails.isNotEmpty,
       writeDetails: writeDetails,
@@ -2054,6 +2061,108 @@ class AgentEngine {
 
   /// The active non-terminal delivery task, if any.
   DeliveryTask? get currentDeliveryTask => deliveryTaskStore.activeTask;
+
+  /// The session's AC4 task dependency orchestrator (DAG, idempotent
+  /// start/send/stop/retry, cancellation, recovery, unified budget).
+  TaskOrchestrator get taskOrchestrator => session.orchestrator;
+
+  /// Host-callable session task tools over [taskOrchestrator] (no UI).
+  late final HostSessionTools sessionTools = HostSessionTools(
+    taskOrchestrator,
+    ownerId: session.sessionId,
+    sender: (task, message) async {
+      final agentId = task.agentId;
+      if (agentId == null) return;
+      final job = session.subagents[agentId];
+      if (job != null) job.send(message, 'host');
+    },
+  );
+
+  /// Host entry: start (or replay) an orchestrated task.
+  Future<OrchestrationResult> startTask({
+    required String acceptanceCriteria,
+    required String idempotencyKey,
+    String userWords = '',
+    String? taskId,
+    List<String> dependencies = const [],
+    List<String> files = const [],
+    String? parentTaskId,
+    String? owner,
+    String? cwd,
+    DeliveryBaseline? baseline,
+    DeliveryWorktree? worktree,
+    DeliveryBudget? repairBudget,
+    DeliveryBudget? deployBudget,
+    Duration? timeout,
+    int? maxAttempts,
+    bool checkConflicts = true,
+    bool autoStart = true,
+    Future<void> Function(OrchestratedTask task, CancelToken cancel)? launch,
+  }) => sessionTools.start(
+    acceptanceCriteria: acceptanceCriteria,
+    idempotencyKey: idempotencyKey,
+    userWords: userWords,
+    taskId: taskId,
+    dependencies: dependencies,
+    files: files,
+    parentTaskId: parentTaskId,
+    owner: owner,
+    cwd: cwd,
+    baseline: baseline,
+    worktree: worktree,
+    repairBudget: repairBudget,
+    deployBudget: deployBudget,
+    timeout: timeout,
+    maxAttempts: maxAttempts,
+    checkConflicts: checkConflicts,
+    autoStart: autoStart,
+    launch: launch,
+  );
+
+  /// Host entry: idempotently send a message to an orchestrated task.
+  Future<OrchestrationResult> sendToTask({
+    required String taskId,
+    required String idempotencyKey,
+    required String message,
+    Future<void> Function(OrchestratedTask task, String message)? deliver,
+  }) => sessionTools.send(
+    taskId: taskId,
+    idempotencyKey: idempotencyKey,
+    message: message,
+    deliver: deliver,
+  );
+
+  /// Host entry: cancel one owned task, idempotently.
+  Future<OrchestrationResult> stopTask({
+    required String taskId,
+    required String idempotencyKey,
+    String reason = 'stopped by host',
+    bool cascadeChildren = true,
+  }) => sessionTools.stop(
+    taskId: taskId,
+    idempotencyKey: idempotencyKey,
+    reason: reason,
+    cascadeChildren: cascadeChildren,
+  );
+
+  /// Host entry: retry a failed/cancelled task as a new attempt.
+  Future<OrchestrationResult> retryTask({
+    required String taskId,
+    required String idempotencyKey,
+    String? cwd,
+    DeliveryBaseline? baseline,
+    Duration? timeout,
+  }) => sessionTools.retry(
+    taskId: taskId,
+    idempotencyKey: idempotencyKey,
+    cwd: cwd,
+    baseline: baseline,
+    timeout: timeout,
+  );
+
+  OrchestrationTree? taskTree(String taskId) => taskOrchestrator.tree(taskId);
+
+  List<OrchestratedTask> listDeliveryTasks() => taskOrchestrator.tasks();
 
   /// Host entry point for a non-`/goal` explicit delivery AC (AC4): declares
   /// the task for this session and persists it beside the conversation so
@@ -2139,11 +2248,7 @@ class AgentEngine {
       }
     }
     if (writeDeclaration) {
-      DeliveryLedger.declareTask(
-        session,
-        acceptanceCriteria,
-        source: source,
-      );
+      DeliveryLedger.declareTask(session, acceptanceCriteria, source: source);
     }
     return task;
   }
@@ -2174,10 +2279,7 @@ class AgentEngine {
     if (result.task.isTerminal) {
       if (before.origin == 'declared' ||
           before.migratedFrom == 'legacy_declaration' ||
-          store.legacyDeclarationMatches(
-            session,
-            before.acceptanceCriteria,
-          )) {
+          store.legacyDeclarationMatches(session, before.acceptanceCriteria)) {
         DeliveryLedger.clearDeclaredTask(session);
       }
       if (before.origin == 'goal' ||
@@ -2312,12 +2414,13 @@ class AgentEngine {
             normalizeDeliveryAc(active.acceptanceCriteria) ==
             normalizeDeliveryAc(sanitizeDeliveryText(condition));
         final sameRecord =
-            recordUuid == null ||
-            active.baseline.goalRecordUuid == recordUuid;
+            recordUuid == null || active.baseline.goalRecordUuid == recordUuid;
         if (sameAc && sameRecord) return;
         store.cancelTask(
           taskId: active.taskId,
-          reason: sameAc ? 'goal baseline replaced' : 'superseded by a new goal',
+          reason: sameAc
+              ? 'goal baseline replaced'
+              : 'superseded by a new goal',
           actor: DeliveryActor.host,
         );
       }
@@ -2365,6 +2468,18 @@ class AgentEngine {
     } on Object {
       // A broken sidecar never stops the conversation; completion stays
       // fail-closed through the state machine.
+    }
+  }
+
+  /// Recovers orchestrated tasks after a crash/restart: running tasks settle
+  /// as explicit failed, waiting_input stays open, ready waits stay
+  /// resumable.
+  void _recoverTaskOrchestration() {
+    try {
+      session.orchestrator.recover();
+    } on Object {
+      // A broken orchestration sidecar never stops the conversation; the
+      // affected operations fail closed when called.
     }
   }
 
@@ -2678,10 +2793,7 @@ class AgentEngine {
     }
     final snapshot =
         _acceptanceSnapshot ?? AcceptanceSnapshot.fromCondition(condition);
-    final ledger = await DeliveryLedger.forSession(
-      session,
-      cwd: session.cwd,
-    );
+    final ledger = await DeliveryLedger.forSession(session, cwd: session.cwd);
     final currentWorktreeSnapshot = snapshotWorktreeFiles(session.cwd);
     final baseline = _goalWorktreeBaseline;
     final snapshotUnavailable = _goalSnapshotUnavailable || baseline == null;
@@ -3067,6 +3179,103 @@ class AgentEngine {
 
   /// Sends the work of the call [toolUseId] (all, when null) running in
   /// the foreground to the background. Returns the tasks sent.
+  /// Host protocol bridge for the AC4 session task tools (`control_request`
+  /// subtype `session_task` / `session_tools`).
+  Future<Map<String, Object?>> _sessionTaskControl(
+    Map<String, Object?> request,
+  ) async {
+    final action = asString(request['action']) ?? '';
+    final key = asString(request['idempotency_key']) ?? '';
+    switch (action) {
+      case 'start':
+        final result = await startTask(
+          acceptanceCriteria: asString(request['acceptance_criteria']) ?? '',
+          idempotencyKey: key,
+          userWords: asString(request['user_words']) ?? '',
+          taskId: asString(request['task_id']),
+          dependencies: [
+            for (final dep in asList(request['dependencies']))
+              if (dep is String) dep,
+          ],
+          files: [
+            for (final file in asList(request['files']))
+              if (file is String) file,
+          ],
+          parentTaskId: asString(request['parent_task_id']),
+          cwd: asString(request['cwd']),
+          timeout: switch (asInt(request['timeout_ms'])) {
+            final ms? when ms > 0 => Duration(milliseconds: ms),
+            _ => null,
+          },
+          checkConflicts: request['check_conflicts'] != false,
+          autoStart: request['auto_start'] != false,
+        );
+        return result.toJson();
+      case 'send':
+        final result = await sendToTask(
+          taskId: asString(request['task_id']) ?? '',
+          idempotencyKey: key,
+          message: asString(request['message']) ?? '',
+        );
+        return result.toJson();
+      case 'stop':
+        final result = await stopTask(
+          taskId: asString(request['task_id']) ?? '',
+          idempotencyKey: key,
+          reason: asString(request['reason']) ?? 'stopped by host',
+          cascadeChildren: request['cascade_children'] != false,
+        );
+        return result.toJson();
+      case 'retry':
+        final result = await retryTask(
+          taskId: asString(request['task_id']) ?? '',
+          idempotencyKey: key,
+          cwd: asString(request['cwd']),
+        );
+        return result.toJson();
+      case 'complete':
+        final result = await taskOrchestrator.complete(
+          taskId: asString(request['task_id']) ?? '',
+          idempotencyKey: key.isEmpty ? null : key,
+          accept: request['accept'] == true,
+          reason: asString(request['reason']),
+        );
+        return result.toJson();
+      case 'fail':
+        final result = await taskOrchestrator.fail(
+          taskId: asString(request['task_id']) ?? '',
+          code: asString(request['code']) ?? 'failed',
+          reason: asString(request['reason']) ?? '',
+          idempotencyKey: key.isEmpty ? null : key,
+        );
+        return result.toJson();
+      case 'tree':
+        final taskId = asString(request['task_id']) ?? '';
+        return {'tree': taskTree(taskId)?.toJson()};
+      case 'list':
+        return {
+          'tasks': [for (final task in listDeliveryTasks()) task.toJson()],
+        };
+      case 'recover':
+        return taskOrchestrator.recover().toJson();
+      case 'sweep':
+        return {
+          'results': [
+            for (final result in await taskOrchestrator.sweepTimeouts())
+              result.toJson(),
+          ],
+        };
+      case 'pump':
+        return {
+          'results': [
+            for (final result in await taskOrchestrator.pump()) result.toJson(),
+          ],
+        };
+      default:
+        throw StateError('Unknown session_task action: $action');
+    }
+  }
+
   List<String> _toBackground(String? toolUseId) {
     final sent = <String>[];
     final tasks = session.tasks;
