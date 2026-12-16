@@ -7,8 +7,9 @@ import 'package:flutter_test/flutter_test.dart';
 void main() {
   DateTime at(int minutes) => DateTime(2026, 11, 12, 14, minutes);
 
-  test('each delivery moves forward only: pending, delivered, read; or '
-      'missed; missed to read; nothing out of read or expired', () {
+  test('each delivery moves forward only: pending to delivered, missed or '
+      'expired; delivered to read, missed or expired; missed to delivered '
+      'or read; nothing out of read or expired', () {
     final allowed = <String>[];
     for (final from in Delivery.values) {
       for (final to in Delivery.values) {
@@ -23,10 +24,12 @@ void main() {
         // To the state it is in: kept, no move (idempotent).
         for (final state in Delivery.values) '${state.name}->${state.name}',
         'pending->delivered',
+        'pending->missed',
         'pending->expired',
         'delivered->read',
         'delivered->missed',
         'delivered->expired',
+        'missed->delivered',
         'missed->read',
       ]),
     );
@@ -39,14 +42,19 @@ void main() {
     }
   });
 
-  test('a delivery kept through Monkey: open is pending, move refuses what '
-      'is not allowed and the same state, writes only real moves', () {
+    test('a delivery kept through open/move: open is pending, move refuses '
+      'what is not allowed and the same state, writes only real moves', () {
     final lines = <Map<String, Object?>>[];
     final deliveries = Deliveries((line) => lines.add(line));
     deliveries.open(1, 'mia', at(0));
     expect(deliveries.state(1, 'mia'), DeliveryState(Delivery.pending, at(0)));
     expect(lines, [
-      {'seq': 1, 'member': 'mia', 'state': 'pending', 'at': at(0).millisecondsSinceEpoch},
+      {
+        'seq': 1,
+        'member': 'mia',
+        'state': 'pending',
+        'at': at(0).millisecondsSinceEpoch,
+      },
     ]);
     // Opened again: nothing kept, no duplicate.
     deliveries.open(1, 'mia', at(1));
@@ -55,21 +63,29 @@ void main() {
     expect(deliveries.move(1, 'mia', Delivery.read, at(1)), isFalse);
     expect(deliveries.state(1, 'mia')!.state, Delivery.pending);
     expect(lines, hasLength(1));
-    // delivered, then miss: written.
-    expect(deliveries.move(1, 'mia', Delivery.delivered, at(1)), isTrue);
-    expect(deliveries.move(1, 'mia', Delivery.missed, at(2)), isTrue);
-    expect(deliveries.state(1, 'mia'), DeliveryState(Delivery.missed, at(2)));
-    // Same again: none, no line (idempotent).
-    expect(deliveries.move(1, 'mia', Delivery.missed, at(3)), isFalse);
+    // missing straight from pending (the turn went by it): allowed.
+    expect(deliveries.move(1, 'mia', Delivery.missed, at(1)), isTrue);
+    expect(deliveries.state(1, 'mia'), DeliveryState(Delivery.missed, at(1)));
+    expect(lines, hasLength(2));
+    // and shown it after all: missed -> delivered, allowed.
+    expect(deliveries.move(1, 'mia', Delivery.delivered, at(2)), isTrue);
     expect(lines, hasLength(3));
+    // Same state again: none, no line (idempotent).
+    expect(deliveries.move(1, 'mia', Delivery.delivered, at(3)), isFalse);
+    expect(lines, hasLength(3));
+    // delivered then missed (the conversation taken): written.
+    expect(deliveries.move(1, 'mia', Delivery.missed, at(4)), isTrue);
+    expect(deliveries.state(1, 'mia'), DeliveryState(Delivery.missed, at(4)));
+    expect(lines, hasLength(4));
     // Missed to read: the member said so after all.
-    expect(deliveries.move(1, 'mia', Delivery.read, at(4)), isTrue);
-    // Past read, nothing: not back to delivered, not to expired.
-    expect(deliveries.move(1, 'mia', Delivery.delivered, at(5)), isFalse);
-    expect(deliveries.move(1, 'mia', Delivery.expired, at(5)), isFalse);
-    expect(deliveries.state(1, 'mia'), DeliveryState(Delivery.read, at(4)));
+    expect(deliveries.move(1, 'mia', Delivery.read, at(5)), isTrue);
+    // Past read, nothing: not back to delivered or missed, not to expired.
+    expect(deliveries.move(1, 'mia', Delivery.delivered, at(6)), isFalse);
+    expect(deliveries.move(1, 'mia', Delivery.missed, at(6)), isFalse);
+    expect(deliveries.move(1, 'mia', Delivery.expired, at(6)), isFalse);
+    expect(deliveries.state(1, 'mia'), DeliveryState(Delivery.read, at(5)));
     // Unknown member: none.
-    expect(deliveries.move(1, 'leo', Delivery.delivered, at(5)), isFalse);
+    expect(deliveries.move(1, 'leo', Delivery.delivered, at(6)), isFalse);
     expect(deliveries.state(1, 'leo'), isNull);
     // Expired is the end too.
     deliveries.open(2, 'leo', at(0));

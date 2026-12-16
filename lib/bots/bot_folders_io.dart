@@ -144,6 +144,30 @@ class DataBotFolders implements BotFolders {
     }
   }
 
+  /// [bytes] added as a line at [path]'s end: if what is there does not end
+  /// in a newline (a last line cut short), one is written first, so the
+  /// line goes on a line of its own and never glues to a cut one.
+  void appendLine(String path, Uint8List bytes) {
+    if (bytes.isEmpty) return;
+    try {
+      final file = File(path);
+      file.parent.createSync(recursive: true);
+      final raf = file.openSync(mode: FileMode.append);
+      try {
+        final length = raf.lengthSync();
+        if (length > 0) {
+          raf.setPositionSync(length - 1);
+          if (raf.readByteSync() != 0x0a) raf.writeFromSync(const [0x0a]);
+        }
+        raf.writeFromSync(bytes);
+      } finally {
+        raf.closeSync();
+      }
+    } on FileSystemException {
+      // Left as it was.
+    }
+  }
+
   @override
   void deleteFile(String path) {
     try {

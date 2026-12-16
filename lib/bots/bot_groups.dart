@@ -257,15 +257,32 @@ class BotGroups extends ChangeNotifier {
 
   /// [bytes] added at [path]'s end, its folder made if needed: appended
   /// where the folders can append, else written after what is there.
+  ///
+  /// A file not ending in a newline (a last line cut short, by a crash or
+  /// a full disk) is not added to as it is: what is there gets its
+  /// newline first, so the next line is a line of its own, not glued to
+  /// the cut one — whether the file is read whole and written back, or
+  /// appended to in place ([DataBotFolders.appendLine]).
   void _append(String path, Uint8List bytes) {
     final folders = bots.folders;
     if (folders is DataBotFolders) {
-      folders.appendFile(path, bytes);
+      folders.appendLine(path, bytes);
     } else {
-      final there = folders.readFile(path) ?? Uint8List(0);
-      folders.writeFile(path, Uint8List.fromList([...there, ...bytes]));
+      final there = folders.readFile(path);
+      if (there == null || there.isEmpty) {
+        folders.writeFile(path, bytes);
+      } else if (there.last == _newline) {
+        folders.writeFile(path, Uint8List.fromList([...there, ...bytes]));
+      } else {
+        folders.writeFile(
+          path,
+          Uint8List.fromList([...there, _newline, ...bytes]),
+        );
+      }
     }
   }
+
+  static const _newline = 0x0a;
 
   /// [message] kept: appended to [group]'s file, and after what is in
   /// its chat; the chat rewritten whole if it is not as its messages
@@ -588,6 +605,23 @@ class BotGroups extends ChangeNotifier {
       if (had.name != name) renamed = name;
       for (final gone in left) {
         _leave(group.id, gone);
+      }
+      if (joined.isNotEmpty) {
+        // What was said before they joined, they are recipients of too:
+        // pending for them, as restored on a later start.
+        final deliveries = _deliveriesOf(group.id);
+        for (final message in _allMessages(group.id)) {
+          for (final member in joined) {
+            if (member == message.from) continue;
+            if (deliveries.state(message.seq, member) != null) continue;
+            deliveries.set(
+              message.seq,
+              member,
+              DeliveryState(Delivery.pending, message.at),
+            );
+          }
+        }
+        _pruneDeliveries(group.id);
       }
     }
     for (final notice in _notices(
@@ -1203,13 +1237,18 @@ class BotGroups extends ChangeNotifier {
   /// says, never back:
   /// - [Delivery.delivered]: a turn of the member's is shown the message
   ///   in its context ([_shown]);
-  /// - [Delivery.read]: the member answers in a turn told of it
-  ///   ([_answered]);
-  /// - [Delivery.missed]: the conversation goes to another before the
-  ///   member answers what it was shown ([_missed]);
+  /// - [Delivery.read]: the member answers in a turn told of it, for what
+  ///   was shown it ([Delivery.delivered]) or whose conversation was
+  ///   taken from it ([Delivery.missed]); never for a message it was only
+  ///   told of, not shown (that stays [Delivery.pending]) ([_answered]);
+  /// - [Delivery.missed]: the turn goes to another (or stops with no
+  ///   passes left) before the member answers it, whether it was shown
+  ///   or only pending ([_missed]); a later turn shown it makes it
+  ///   [Delivery.delivered] again;
   /// - [Delivery.expired]: no turn of the member's was shown it in time
   ///   ([expiry] past its writing, or the member gone from the group), a
-  ///   [Delivery.pending] or [Delivery.delivered] one ([_sweepExpired]).
+  ///   [Delivery.pending] or [Delivery.delivered] one ([_sweepExpired],
+  ///   run at start, on each move, and as the deliveries are read).
   ///
   /// Kept in [deliveriesFile] as each move is taken, and read again when
   /// the app starts ([_restoreDeliveries]): not what was only in memory.
@@ -1223,13 +1262,17 @@ class BotGroups extends ChangeNotifier {
   /// recipient's is still [waiting] (pending or delivered): a message not
   /// yet shown keeps its [Delivery.pending], one past its time its
   /// [Delivery.expired], never dropped as pending without an end.
-  Map<int, Map<String, DeliveryState>> receipts(String group) =>
-      _deliveriesOf(group).view;
+  Map<int, Map<String, DeliveryState>> receipts(String group) {
+    _sweepId(group);
+    return _deliveriesOf(group).view;
+  }
 
   /// [group]'s [seq], for each member it has a [DeliveryState] for: none
   /// for one it has none.
-  Map<String, DeliveryState> receipt(String group, int seq) =>
-      Map.unmodifiable(_deliveriesOf(group).of(seq) ?? const {});
+  Map<String, DeliveryState> receipt(String group, int seq) {
+    _sweepId(group);
+    return Map.unmodifiable(_deliveriesOf(group).of(seq) ?? const {});
+  }
 
   /// [group]'s messages as far as [member], one of its members, has them:
   /// each message's number ([seq]), its [Delivery] ([delivery]) and when
@@ -1241,6 +1284,7 @@ class BotGroups extends ChangeNotifier {
     int? since,
     int? before,
   }) {
+    _sweepId(group);
     final out = <({int seq, Delivery delivery, DateTime? at})>[];
     for (final MapEntry(key: seq, value: states)
         in _deliveriesOf(group).view.entries) {
@@ -1339,21 +1383,30 @@ class BotGroups extends ChangeNotifier {
     }
   }
 
-  /// [member] answered in a turn told of [group]: each message of it it
-  /// had not read (pending, delivered or missed; its own left out) is
-  /// [Delivery.read] now, kept. One it expired on stays so; one read as
-  /// is.
+  /// [member] answered in a turn told of [group]: each message of it
+  /// that was shown it ([Delivery.delivered]) or whose conversation was
+  /// taken from it ([Delivery.missed]) is [Delivery.read] now, kept.
+  /// One it was never shown (still [Delivery.pending]) stays pending:
+  /// its answer does not say it read what it never saw — the next turn
+  /// shown it ([_shown]) does that. One [Delivery.read] or
+  /// [Delivery.expired] stays as it is.
   void _answered(BotGroup group, String member) {
     final deliveries = _deliveriesOf(group.id);
     for (final seq in deliveries.seqs.toList()) {
+      final state = deliveries.state(seq, member)?.state;
+      if (state != Delivery.delivered && state != Delivery.missed) continue;
       deliveries.move(seq, member, Delivery.read, bots.now);
     }
   }
 
-  /// [member], from whom [group]'s conversation went before it answered
-  /// what it was shown: each message it was delivered ([Delivery.delivered])
-  /// and had not read is [Delivery.missed] for it, kept. One it was only
-  /// pending for (never shown it) stays pending: it may still be told.
+  /// [member], whose turn at [group] it was and went to another (or
+  /// stopped) before it answered: every message it has not read is
+  /// [Delivery.missed] for it, kept — one it was shown ([Delivery.delivered]),
+  /// and one still [Delivery.pending] for it (written but not shown: the
+  /// turn it was written for went by it, and it is not given again until
+  /// a later turn, shown which makes it [Delivery.delivered]). [Delivery.read]
+  /// and [Delivery.expired] stay as they are; its own messages are not its
+  /// recipients.
   void _missed(String group, String member) {
     final deliveries = _deliveriesOf(group);
     for (final seq in deliveries.seqs.toList()) {
@@ -1361,15 +1414,36 @@ class BotGroups extends ChangeNotifier {
     }
   }
 
-  /// Finds [group]'s messages expired, when it starts and after its
-  /// deliveries change: for each message it has, past [expiry] from its
-  /// writing ([bots.now] more than [expiry] after its time), or for a
-  /// recipient the group no longer has, each recipient still
-  /// [Delivery.pending] or [Delivery.delivered] is [Delivery.expired] now,
-  /// kept. Read stays read; missed stays missed.
+  /// [group]'s messages in its file and memory (its later in memory
+  /// winning), by number.
+  List<LinkGroupMessage> _allMessages(String group) {
+    final bySeq = <int, LinkGroupMessage>{
+      for (final message in _diskMessages(group)) message.seq: message,
+      for (final message in _messages[group] ?? const <LinkGroupMessage>[])
+        message.seq: message,
+    };
+    return bySeq.values.toList()..sort((a, b) => a.seq.compareTo(b.seq));
+  }
+
+  /// Finds [group]'s messages expired, when it starts, after its
+  /// deliveries change, and as they are read: for each message it has,
+  /// past [expiry] from its writing ([bots.now] more than [expiry] after
+  /// its time), or for a recipient the group no longer has, each
+  /// recipient still [Delivery.pending] or [Delivery.delivered] is
+  /// [Delivery.expired] now, kept. Read stays read; missed stays missed.
+  void _sweepId(String group) {
+    final found = byId(group);
+    if (found != null) _sweepExpired(found);
+  }
+
   void _sweepExpired(BotGroup group) {
     final deliveries = _deliveriesOf(group.id);
     if (deliveries.length == 0) return;
+    // Nothing waits on a turn, nothing to expire: the disk is not read.
+    final anyWaiting = deliveries.seqs.any(
+      (seq) => deliveries.of(seq)!.values.any((s) => waiting(s.state)),
+    );
+    if (!anyWaiting) return;
     final members = {for (final member in group.members) member};
     final bySeq = <int, LinkGroupMessage>{
       for (final message in _diskMessages(group.id)) message.seq: message,
@@ -1571,6 +1645,9 @@ class BotGroups extends ChangeNotifier {
           ..stuck?.cancel()
           ..stuck = null
           ..instead = '$meant, but $who $why; with no passes left, it stops';
+        // The turn stopped with it: what it was to be told is missed for
+        // it (nothing more comes to it).
+        _missed(group.id, member);
         // Said in the group, for the user to see: no one is told after.
         _add(
           group,
@@ -1588,6 +1665,8 @@ class BotGroups extends ChangeNotifier {
         ..stuck = null
         ..instead =
             '$meant, but $who $why; no one else is free, so $who keeps it';
+      // It keeps it: the turn is waited on, not missed (it is told once
+      // free, [_caughtUp]).
       return notifyListeners();
     }
     // The conversation gone to another, before it answered: what it was

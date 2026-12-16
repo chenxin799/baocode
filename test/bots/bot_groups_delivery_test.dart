@@ -6,11 +6,13 @@ import 'dart:typed_data';
 import 'package:baocode/bots/bot.dart';
 import 'package:baocode/bots/bot_delivery.dart';
 import 'package:baocode/bots/bot_folders.dart';
+import 'package:baocode/bots/bot_folders_io.dart';
 import 'package:baocode/bots/bot_groups.dart';
 import 'package:baocode/bots/bots.dart';
 import 'package:baocode/kernel/agent_kernel.dart';
 import 'package:baocode/kernel/claude_code/claude_code_kernel.dart';
 import 'package:baocode/kernel/claude_code/mock_claude_code_transport.dart';
+import 'package:baocode/platform/data_dir.dart';
 import 'package:baocode/workspace/preference_store.dart';
 import 'package:baocode/workspace/workspace.dart';
 import 'package:flutter/material.dart';
@@ -118,8 +120,8 @@ void main() {
     );
   });
 
-  test('the conversation taken before it answers: delivered -> missed; '
-      'pending stays pending', () {
+  test('the turn goes to another who can take it: delivered and never '
+      'shown both missed for the one it went by', () {
     final group = groups.save(name: 'g', members: [mia.id, leo.id, ann.id]);
     final other = groups.save(name: '别处', members: [leo.id, mia.id]);
     // Leo is busy in 别处, so the group goes on from Mia to Ann.
@@ -128,12 +130,15 @@ void main() {
     groups.turnEnded(group.id, mia.id, '<bot_say>好</bot_say>', next: 'Leo');
     // Leo could not take it: it is Ann's now.
     expect(groups.relay(group.id).holder, ann.id);
-    // Leo was never shown it: still pending, not missed (it may be told).
-    expect(of(group.id, 1, leo.id), 'pending');
-    // Ann was shown it: delivered.
+    // Leo was never shown #1 or #2, and the turn went by him to Ann
+    // (no misses in between): missed, not left pending forever.
+    expect(of(group.id, 1, leo.id), 'missed');
+    expect(of(group.id, 2, leo.id), 'missed');
+    // Ann was shown both: delivered.
     expect(of(group.id, 1, ann.id), 'delivered');
-    // Mia's reply #2 was never shown to Leo either: pending.
-    expect(of(group.id, 2, leo.id), 'pending');
+    expect(of(group.id, 2, ann.id), 'delivered');
+    // Mia was shown #1: read by her answer; her own #3 has no delivery.
+    expect(of(group.id, 1, mia.id), 'read');
   });
 
   test('shown it, then taken before it answers (stuck): missed', () async {
@@ -296,15 +301,16 @@ void main() {
     expect(of(group.id, 2, mia.id), 'pending');
     expect(mine(1), 2);
     final delivered = lines();
+    // Her answer reads #1 (shown her). #2 was never shown her, so it is
+    // not read: it stays pending through _answered, then the turn
+    // restarts (the user wrote while she was answering) and _shown makes
+    // it delivered — shown, not read.
     groups.turnEnded(group.id, mia.id, '');
-    final read = groups.memberReceipts(group.id, mia.id);
-    // #2 was never shown her, so her answer does not make it read; the
-    // user's later message starts her turn again for it, which shows it:
-    // delivered now (still not read).
-    expect(read.map((r) => r.delivery), [Delivery.read, Delivery.delivered]);
+    final afterAnswer = groups.memberReceipts(group.id, mia.id);
+    expect(afterAnswer.map((r) => r.delivery), [Delivery.read, Delivery.delivered]);
     expect(lines(), greaterThanOrEqualTo(delivered));
-    // Mia's next turn answers #2 too: both read, and answering again
-    // with nothing new moved writes nothing, nor moves a read back.
+    // Her next turn (the user wrote while she was answering: the turn
+    // restarts for #2, shown her) delivers #2; her answer then reads it.
     groups.turnEnded(group.id, mia.id, '');
     expect(
       groups.memberReceipts(group.id, mia.id).map((r) => r.delivery),
@@ -449,6 +455,110 @@ void main() {
     again.turnEnded(group.id, mia.id, '<bot_say>在</bot_say>');
     expect(again.receipt(group.id, 1)[mia.id]!.state, Delivery.read);
     expect(again.receipt(group.id, 2)[mia.id]!.state, Delivery.read);
+  });
+
+  test('passes run out while a member cannot take its turn: the conversation '
+      'stops and what it had not read is missed', () async {
+    groups.stuck = const Duration(milliseconds: 30);
+    final group = groups.save(name: 'g', members: [mia.id, leo.id], passes: 2);
+    groups.send(group.id, text: '@Mia 一');
+    expect(of(group.id, 1, mia.id), 'delivered');
+    // Mia answers and hands it to Leo (one pass used, one left). Leo is
+    // shown #1 (delivered) and does not answer in time: it goes back to
+    // Mia (the last pass), missed for Leo, and stops there.
+    groups.turnEnded(group.id, mia.id, '', next: 'Leo');
+    expect(of(group.id, 1, leo.id), 'delivered');
+    await wait(60);
+    expect(of(group.id, 1, leo.id), 'missed');
+    expect(groups.relay(group.id).left, 0);
+    expect(of(group.id, 1, mia.id), 'read');
+    expect(groups.relay(group.id).holder, mia.id);
+    // Mia does not answer either, with no passes left: it stops; what it
+    // had not answered is not left pending.
+    await wait(60);
+    expect(groups.relay(group.id).holder, isNull);
+    expect(of(group.id, 1, mia.id), 'read');
+    expect(of(group.id, 1, leo.id), 'missed');
+    // The stopping notice is in the group.
+    expect(
+      groups.messages(group.id).last.text,
+      contains('with no passes left, it stops'),
+    );
+  });
+
+  test('real disk: a deliveries file cut short (no final newline) is not '
+      'glued by the next append; it reads back line by line', () async {
+    final temp = Directory.systemTemp.createTempSync('groups-delivery-disk');
+    addTearDown(() {
+      if (temp.existsSync()) temp.deleteSync(recursive: true);
+    });
+    final previous = DataDirectory.current;
+    DataDirectory.current = DataDirectory(temp.path);
+    addTearDown(() => DataDirectory.current = previous);
+    final disk = DataBotFolders();
+    final app = Directory.systemTemp.createTempSync('groups-delivery-disk-app')
+        .path;
+    addTearDown(() => Directory(app).deleteSync(recursive: true));
+    final diskWorkspace = Workspace(
+      kernels: [kernel],
+      projects: [Project('app', app)],
+    );
+    addTearDown(diskWorkspace.dispose);
+    final diskBots = Bots(
+      workspace: diskWorkspace,
+      folders: disk,
+      store: MemoryPreferenceStore(),
+      chinese: true,
+      clock: () => now,
+      computer: () async => 'Mac',
+    );
+    await diskBots.start();
+    addTearDown(diskBots.dispose);
+    final dMia = diskBots.save(
+      name: 'Mia',
+      identity: '',
+      abilities: {},
+      chatOnly: true,
+    );
+    final dLeo = diskBots.save(name: 'Leo', identity: '', abilities: {});
+    final dGroups = diskBots.groups
+      ..random = Random(1)
+      ..tell = (group, member, note) {};
+    final group = dGroups.save(name: 'g', members: [dMia.id, dLeo.id]);
+    dGroups.send(group.id, text: '@Mia 一');
+    expect(
+      dGroups.receipt(group.id, 1)[dMia.id]!.state,
+      Delivery.delivered,
+    );
+    // Cut the file in the middle of its last line, no newline after it:
+    // as a crash or a full disk leaves it.
+    final file = File(dGroups.deliveriesFile(group.id));
+    expect(file.existsSync(), isTrue);
+    final text = file.readAsStringSync();
+    file.writeAsStringSync(text.substring(0, text.length - 12), flush: true);
+    // Next write: the cut line is closed, and the new line stands alone.
+    dGroups.turnEnded(group.id, dMia.id, '');
+    final lines = file
+        .readAsStringSync()
+        .split('\n')
+        .where((l) => l.isNotEmpty)
+        .toList();
+    expect(lines.length, greaterThan(1));
+    // The last line is valid JSON and not glued to the cut one.
+    final last = jsonDecode(lines.last) as Map<String, Object?>;
+    expect(last['seq'], isA<int>());
+    expect(deliveryOf(last['state']), isNotNull);
+    // A restart reads every line: #1 for Mia still read (from before the
+    // cut, or from the new valid lines), never pending again.
+    final restarted = BotGroups(diskBots)
+      ..random = Random(1)
+      ..tell = (group, member, note) {};
+    addTearDown(restarted.dispose);
+    restarted.start();
+    expect(
+      restarted.receipt(group.id, 1)[dMia.id]!.state,
+      Delivery.read,
+    );
   });
 
   test('kept bounded with kept: a concluded message past what is kept has '

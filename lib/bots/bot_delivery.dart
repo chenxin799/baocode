@@ -42,12 +42,16 @@ class DeliveryState {
 
   /// Whether [next] is a move [state] may make, and so the only ways a
   /// delivery goes:
-  /// - [Delivery.pending] to [Delivery.delivered] (shown) or
-  ///   [Delivery.expired] (never shown it in time);
+  /// - [Delivery.pending] to [Delivery.delivered] (shown), [Delivery.missed]
+  ///   (the turn it was written for went to another before it was shown
+  ///   it, and it was not given to the member again) or [Delivery.expired]
+  ///   (never shown it in time);
   /// - [Delivery.delivered] to [Delivery.read] (answered), [Delivery.missed]
   ///   (the conversation taken before it answered) or [Delivery.expired]
   ///   (in time no answer, or gone);
-  /// - [Delivery.missed] to [Delivery.read] (said so after all);
+  /// - [Delivery.missed] to [Delivery.read] (said so after all) or
+  ///   [Delivery.delivered] (a later turn shown it: it was given it after
+  ///   all);
   /// - [Delivery.read] and [Delivery.expired] nowhere else: read is the
   ///   end, and what expired is not brought back.
   ///
@@ -56,10 +60,12 @@ class DeliveryState {
   bool canMoveTo(Delivery next) => switch ((state, next)) {
     (_, final to) when to == state => true,
     (Delivery.pending, Delivery.delivered) => true,
+    (Delivery.pending, Delivery.missed) => true,
     (Delivery.pending, Delivery.expired) => true,
     (Delivery.delivered, Delivery.read) => true,
     (Delivery.delivered, Delivery.missed) => true,
     (Delivery.delivered, Delivery.expired) => true,
+    (Delivery.missed, Delivery.delivered) => true,
     (Delivery.missed, Delivery.read) => true,
     _ => false,
   };
