@@ -1033,6 +1033,7 @@ void main() {
         expect(await offered(none.folder), [
           'bot_later',
           'bot_cancel_later',
+          'bot_receipts',
           'bot_send_image',
           'bot_remember',
           'bot_send',

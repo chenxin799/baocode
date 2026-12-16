@@ -367,6 +367,134 @@ abstract final class BotTools {
       ),
       (
         tool(
+          'bot_receipts',
+          'What became of group messages, per recipient: for each '
+              'message of one of your groups, each member it was sent to '
+              'and how far it got (pending, delivered, queued, read, '
+              'missed or expired) with when it last moved. Read-only; '
+              'latest first, a bounded page. Look when the user asks '
+              'whether someone got a message.',
+          {
+            'group': {
+              'type': 'string',
+              'description':
+                  'A group you are in: its id or name '
+                  '(bot_list_groups).',
+            },
+            'seq': {
+              'type': 'integer',
+              'description':
+                  'Only this message, by its number as bot_send gives '
+                  'it; none for the latest.',
+            },
+            'member': {
+              'type': 'string',
+              'description':
+                  'Only this recipient: by id or name (bot_list_bots).',
+            },
+            'count': {
+              'type': 'integer',
+              'description': 'At most this many messages; 20 if none.',
+            },
+          },
+          (input, call) async {
+            final me = botOf(call);
+            final groups = bots.groups;
+            final which = text(input, 'group');
+            final group =
+                (groups.byId(which) ??
+                    groups.groups.where((g) => g.name == which).firstOrNull) ??
+                (throw StateError(
+                  'No group $which. List them with '
+                  'bot_list_groups.',
+                ));
+            // Only its own groups: no other group's messages (nor the
+            // user's chats) are any of its business.
+            if (!group.members.contains(me.id)) {
+              throw StateError('You are not in the group "${group.name}".');
+            }
+            String nameOf(String id) =>
+                group.names[id] ?? bots.byId(id)?.name ?? id;
+            String? wanted = (input['member'] as String?)?.trim();
+            var recipient = wanted == null || wanted.isEmpty ? null : wanted;
+            if (recipient != null && !group.members.contains(recipient)) {
+              final byName =
+                  bots.byId(recipient) ??
+                  bots.bots
+                      .where(
+                        (b) =>
+                            group.members.contains(b.id) &&
+                            (b.name == recipient || b.id == recipient),
+                      )
+                      .firstOrNull;
+              recipient = byName?.id ?? recipient;
+              if (!group.members.contains(recipient) &&
+                  !group.names.containsKey(recipient)) {
+                throw StateError(
+                  'No $wanted in "${group.name}". List them with '
+                  'bot_list_bots, or bot_list_groups for who is in it.',
+                );
+              }
+            }
+            final seq = (input['seq'] as num?)?.toInt();
+            if (seq != null && seq < 1) {
+              throw ArgumentError('seq is a message number, 1 or more');
+            }
+            final count = ((input['count'] as num?)?.toInt() ?? 20).clamp(
+              1,
+              50,
+            );
+            final receipts = groups.receipts(group.id);
+            final at = {
+              for (final message in groups.messages(group.id))
+                message.seq: message.at,
+            };
+            var seqs = receipts.keys.toList()..sort((a, b) => b.compareTo(a));
+            if (seq != null) {
+              seqs = [
+                for (final s in seqs)
+                  if (s == seq) s,
+              ];
+            }
+            final lines = <String>[];
+            var shown = 0;
+            for (final s in seqs) {
+              final states = receipts[s]!;
+              final kept = [
+                for (final entry in states.entries)
+                  if (recipient == null || entry.key == recipient) entry,
+              ];
+              if (kept.isEmpty) continue;
+              if (shown >= count) break;
+              shown += 1;
+              final wrote = at[s];
+              lines.add(
+                wrote == null ? '#$s' : '#$s (${BotGroups.botTimeOf(wrote)})',
+              );
+              for (final MapEntry(key: member, value: state) in kept) {
+                final moved = state.at == null
+                    ? ''
+                    : ', ${BotGroups.botTimeOf(state.at!)}';
+                lines.add('  ${nameOf(member)}: ${state.state.name}$moved');
+              }
+            }
+            if (lines.isEmpty) {
+              return seq != null
+                  ? 'Nothing kept for #$seq in "${group.name}".'
+                  : 'Nothing kept in "${group.name}".';
+            }
+            lines.add(
+              'Newest first, taken at ${BotGroups.botTimeOf(bots.now)}.',
+            );
+            return lines.join('\n');
+          },
+          required: ['group'],
+          summary: (input, _) => '${input['group'] ?? ''}',
+        ),
+        const BotToolAccess(),
+      ),
+      (
+        tool(
           'bot_retry_chat',
           'Has an agent that stopped (on an error, say) try again.',
           {'chat': chatId},
