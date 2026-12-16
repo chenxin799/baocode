@@ -54,6 +54,12 @@ export 'src/engine/delivery_task_store.dart'
         DeliveryTaskWriteResult,
         maxDeliveryStateEvents,
         maxDeliveryStateFileBytes;
+export 'src/engine/execution_change_tracker.dart'
+    show
+        ExecutionChangeReport,
+        ExecutionChangeTracker,
+        ExecutionOperation,
+        ExecutionOperationStatus;
 export 'src/engine/session_store.dart' show SessionStore, agentVersion;
 export 'src/prompts/system_prompt.dart' show defaultCoreSystemPrompt;
 export 'src/tools/file_index.dart' show FileIndex;

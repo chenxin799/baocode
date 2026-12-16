@@ -2682,7 +2682,18 @@ class AgentEngine {
       session,
       cwd: session.cwd,
     );
-    final currentWorktreeSnapshot = snapshotWorktreeFiles(session.cwd);
+    await session.changeTracker.flush();
+    final activeDeliveryTask = deliveryTaskStore.activeTask;
+    final executionReport = activeDeliveryTask == null
+        ? null
+        : session.changeTracker.reportFor(
+            taskId: activeDeliveryTask.taskId,
+            worktreeRoot: session.cwd,
+          );
+    final currentWorktreeSnapshot = await snapshotWorktreeFilesAsync(
+      session.cwd,
+      cancel: cancel,
+    );
     final baseline = _goalWorktreeBaseline;
     final snapshotUnavailable = _goalSnapshotUnavailable || baseline == null;
     final baselineTruncated = baseline == null || baseline.truncated;
@@ -2703,6 +2714,10 @@ class AgentEngine {
       baselineFailures: _goalBaselineFailures,
       deliveryLedger: ledger,
       worktreeChangedPaths: worktreeChanged,
+      transientWorktreePaths: executionReport?.transientPaths ?? const [],
+      unknownWorktreePaths: executionReport?.unknownPaths ?? const [],
+      executionTrackingIncomplete: executionReport?.incomplete ?? false,
+      executionTrackingIssues: executionReport?.issues ?? const [],
       worktreeSnapshotTruncated:
           currentWorktreeSnapshot.truncated ||
           (!snapshotUnavailable && baselineTruncated),

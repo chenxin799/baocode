@@ -15,6 +15,7 @@ import 'dart:io';
 import 'package:crypto/crypto.dart' as crypto;
 import 'package:path/path.dart' as p;
 
+import '../util/cancel.dart';
 import '../util/json.dart';
 
 /// How one matrix item (or one test command) stands.
@@ -583,6 +584,23 @@ bool bashHasOpaqueWrite(String command) {
   return false;
 }
 
+/// Directories never descended into by worktree snapshots or watchers:
+/// generated/dependency folders whose churn is not a deliverable source change.
+const worktreeSnapshotSkippedDirs = {
+  '.git',
+  '.dart_tool',
+  'build',
+  'node_modules',
+  '.venv',
+  '__pycache__',
+  '.idea',
+  '.gradle',
+  '.pytest_cache',
+  'coverage',
+  'dist',
+  'target',
+};
+
 /// A bounded content snapshot of a worktree: relative path to digest. Used
 /// by the goal lifecycle to detect real workspace changes (including Bash
 /// writes) independently of command-text heuristics.
@@ -597,7 +615,8 @@ class WorktreeFileSnapshot {
   final bool truncated;
 
   /// Coverage problems seen while scanning (missing root, failed listing,
-  /// unreadable or vanished files). Any issue makes the snapshot incomplete.
+  /// unreadable or vanished files, limits, cancellation). Any issue makes the
+  /// snapshot incomplete.
   final List<String> issues;
 
   bool get complete => !truncated && issues.isEmpty;
@@ -608,10 +627,24 @@ class WorktreeFileSnapshot {
 /// readable). Production callers never pass it.
 typedef WorktreeSnapshotFault = void Function(String operation, String path);
 
+const _maxSnapshotIssues = 32;
+const _maxSnapshotFileBytes = 8 * 1024 * 1024;
+
+String _relativeSnapshotPath(String root, String path) =>
+    p.relative(path, from: root).replaceAll(r'\', '/');
+
+String _snapshotDigest(int size, int mode, String hash) =>
+    '$size:$mode:$hash';
+
+void _addSnapshotIssue(List<String> issues, String issue) {
+  if (issues.length < _maxSnapshotIssues) issues.add(issue);
+}
+
 WorktreeFileSnapshot snapshotWorktreeFiles(
   String cwd, {
   int maxFiles = 20000,
   int maxTotalBytes = 256 * 1024 * 1024,
+  Duration maxDuration = const Duration(seconds: 30),
   WorktreeSnapshotFault? injectFault,
 }) {
   final root = Directory(p.normalize(p.absolute(cwd)));
@@ -643,66 +676,71 @@ WorktreeFileSnapshot snapshotWorktreeFiles(
   }
   var truncated = false;
   var hashedBytes = 0;
+  final stopwatch = Stopwatch()..start();
   final issues = <String>[];
   void addIssue(String issue) {
     truncated = true;
-    if (issues.length < 32) issues.add(issue);
+    _addSnapshotIssue(issues, issue);
   }
 
-  const skippedDirs = {
-    '.git',
-    '.dart_tool',
-    'build',
-    'node_modules',
-    '.venv',
-    '__pycache__',
-    '.idea',
-    '.gradle',
-    '.pytest_cache',
-    'coverage',
-    'dist',
-    'target',
-  };
+  bool limitsHit() {
+    if (files.length >= maxFiles) {
+      addIssue('file_limit_exceeded');
+      return true;
+    }
+    if (stopwatch.elapsed > maxDuration) {
+      addIssue('time_limit_exceeded');
+      return true;
+    }
+    return false;
+  }
 
   void walk(Directory dir) {
-    if (files.length >= maxFiles) {
-      truncated = true;
-      return;
-    }
+    if (limitsHit()) return;
     List<FileSystemEntity> entries;
     try {
       injectFault?.call('list', dir.path);
       entries = dir.listSync(followLinks: false)
         ..sort((a, b) => a.path.compareTo(b.path));
     } on FileSystemException {
-      final rel = p
-          .relative(dir.path, from: root.path)
-          .replaceAll(r'\', '/');
-      addIssue('list_failed:$rel');
+      addIssue('list_failed:${_relativeSnapshotPath(root.path, dir.path)}');
       return;
     }
     for (final entity in entries) {
-      if (files.length >= maxFiles) {
-        truncated = true;
-        return;
-      }
+      if (limitsHit()) return;
       final name = p.basename(entity.path);
       if (entity is Directory) {
-        if (skippedDirs.contains(name)) continue;
+        if (worktreeSnapshotSkippedDirs.contains(name)) continue;
         walk(entity);
         continue;
       }
+      final rel = _relativeSnapshotPath(root.path, entity.path);
+      if (entity is Link) {
+        // Do not follow links: a link could escape the worktree, loop or
+        // read unbounded data. The link itself (its target) is tracked so
+        // adding, changing or removing it is a real change.
+        try {
+          injectFault?.call('link', entity.path);
+          final target = entity.targetSync();
+          files[rel] = 'link:${target.length}:$target';
+        } on FileSystemException {
+          addIssue(
+            '${entity.existsSync() ? 'link_read_failed' : 'link_vanished'}:$rel',
+          );
+        } catch (_) {
+          addIssue('link_read_failed:$rel');
+        }
+        continue;
+      }
       if (entity is! File) continue;
-      final rel = p
-          .relative(entity.path, from: root.path)
-          .replaceAll(r'\', '/');
       try {
         injectFault?.call('stat', entity.path);
         final stat = entity.statSync();
         final size = stat.size;
         final mode = stat.mode & 0xFFF;
         String digest;
-        if (size > 8 * 1024 * 1024 || hashedBytes + size > maxTotalBytes) {
+        if (size > _maxSnapshotFileBytes || hashedBytes + size > maxTotalBytes) {
+          if (hashedBytes + size > maxTotalBytes) addIssue('size_limit_exceeded');
           digest =
               'stat:$size:$mode:${stat.modified.microsecondsSinceEpoch}';
           truncated = true;
@@ -710,7 +748,11 @@ WorktreeFileSnapshot snapshotWorktreeFiles(
           injectFault?.call('read', entity.path);
           final bytes = entity.readAsBytesSync();
           hashedBytes += bytes.length;
-          digest = '${bytes.length}:$mode:${crypto.sha256.convert(bytes)}';
+          digest = _snapshotDigest(
+            bytes.length,
+            mode,
+            crypto.sha256.convert(bytes).toString(),
+          );
         }
         files[rel] = digest;
       } on FileSystemException {
@@ -723,6 +765,148 @@ WorktreeFileSnapshot snapshotWorktreeFiles(
   }
 
   walk(root);
+  return WorktreeFileSnapshot(files, truncated: truncated, issues: issues);
+}
+
+/// The async, bounded and cancellable form of [snapshotWorktreeFiles] used
+/// by execution-level change tracking. It never follows links and stops at
+/// [maxFiles], [maxTotalBytes], [maxDuration] or [cancel]; limits and
+/// filesystem failures produce an incomplete snapshot (fail closed).
+Future<WorktreeFileSnapshot> snapshotWorktreeFilesAsync(
+  String cwd, {
+  int maxFiles = 20000,
+  int maxTotalBytes = 256 * 1024 * 1024,
+  Duration maxDuration = const Duration(seconds: 30),
+  CancelToken? cancel,
+  WorktreeSnapshotFault? injectFault,
+}) async {
+  final root = Directory(p.normalize(p.absolute(cwd)));
+  final rootPath = root.path;
+  final files = <String, String>{};
+  cancel?.check();
+  FileSystemEntityType rootType;
+  try {
+    injectFault?.call('root', rootPath);
+    rootType = await FileSystemEntity.type(rootPath);
+  } on FileSystemException {
+    return WorktreeFileSnapshot(
+      const {},
+      truncated: true,
+      issues: const ['root_stat_failed'],
+    );
+  }
+  if (rootType == FileSystemEntityType.notFound) {
+    return WorktreeFileSnapshot(
+      const {},
+      truncated: true,
+      issues: const ['root_missing'],
+    );
+  }
+  if (rootType != FileSystemEntityType.directory) {
+    return WorktreeFileSnapshot(
+      const {},
+      truncated: true,
+      issues: const ['root_not_directory'],
+    );
+  }
+  var truncated = false;
+  var hashedBytes = 0;
+  final stopwatch = Stopwatch()..start();
+  final issues = <String>[];
+  void addIssue(String issue) {
+    truncated = true;
+    _addSnapshotIssue(issues, issue);
+  }
+
+  Future<bool> limitsHit() async {
+    cancel?.check();
+    if (files.length >= maxFiles) {
+      addIssue('file_limit_exceeded');
+      return true;
+    }
+    if (stopwatch.elapsed > maxDuration) {
+      addIssue('time_limit_exceeded');
+      return true;
+    }
+    return false;
+  }
+
+  Future<void> walk(Directory dir) async {
+    if (await limitsHit()) return;
+    final entries = <FileSystemEntity>[];
+    try {
+      injectFault?.call('list', dir.path);
+      await for (final entity in dir.list(followLinks: false)) {
+        cancel?.check();
+        entries.add(entity);
+        if (entries.length > maxFiles ||
+            stopwatch.elapsed > maxDuration) {
+          if (entries.length > maxFiles) addIssue('file_limit_exceeded');
+          if (stopwatch.elapsed > maxDuration) {
+            addIssue('time_limit_exceeded');
+          }
+          return;
+        }
+      }
+      entries.sort((a, b) => a.path.compareTo(b.path));
+    } on FileSystemException {
+      addIssue('list_failed:${_relativeSnapshotPath(rootPath, dir.path)}');
+      return;
+    }
+    for (final entity in entries) {
+      if (await limitsHit()) return;
+      final name = p.basename(entity.path);
+      if (entity is Directory) {
+        if (worktreeSnapshotSkippedDirs.contains(name)) continue;
+        await walk(entity);
+        continue;
+      }
+      final rel = _relativeSnapshotPath(rootPath, entity.path);
+      if (entity is Link) {
+        try {
+          injectFault?.call('link', entity.path);
+          final target = await entity.target();
+          files[rel] = 'link:${target.length}:$target';
+        } on FileSystemException {
+          addIssue(
+            '${await entity.exists() ? 'link_read_failed' : 'link_vanished'}:$rel',
+          );
+        } catch (_) {
+          addIssue('link_read_failed:$rel');
+        }
+        continue;
+      }
+      if (entity is! File) continue;
+      try {
+        injectFault?.call('stat', entity.path);
+        final stat = await entity.stat();
+        final size = stat.size;
+        final mode = stat.mode & 0xFFF;
+        String digest;
+        if (size > _maxSnapshotFileBytes || hashedBytes + size > maxTotalBytes) {
+          if (hashedBytes + size > maxTotalBytes) addIssue('size_limit_exceeded');
+          digest =
+              'stat:$size:$mode:${stat.modified.microsecondsSinceEpoch}';
+          truncated = true;
+        } else {
+          injectFault?.call('read', entity.path);
+          final bytes = await entity.readAsBytes();
+          hashedBytes += bytes.length;
+          digest = _snapshotDigest(
+            bytes.length,
+            mode,
+            crypto.sha256.convert(bytes).toString(),
+          );
+        }
+        files[rel] = digest;
+      } on FileSystemException {
+        final stillThere = await entity.exists();
+        addIssue('${stillThere ? 'stat_or_read_failed' : 'file_vanished'}:$rel');
+      }
+    }
+  }
+
+  await walk(root);
   return WorktreeFileSnapshot(files, truncated: truncated, issues: issues);
 }
 

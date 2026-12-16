@@ -17,6 +17,7 @@ import 'agent_run.dart';
 import 'compaction.dart';
 import 'goal_contract.dart';
 import 'context.dart';
+import 'execution_change_tracker.dart';
 import 'outbound_projection.dart';
 import 'reply_loop_guard.dart';
 import 'runaway_reminder.dart';
@@ -1707,6 +1708,28 @@ class AgentLoop {
     );
   }
 
+
+  Future<void> _settleChangeOperation(
+    ExecutionOperationHandle? handle, {
+    bool isError = false,
+    bool cancelled = false,
+    Map<String, Object?>? result,
+    String? error,
+  }) async {
+    if (handle == null) return;
+    try {
+      await handle.finish(
+        isError: isError,
+        cancelled: cancelled,
+        result: result,
+        error: error,
+      );
+    } on Object {
+      // Settlement failures are reflected by the tracker's fail-closed
+      // flags; they never hide the tool result from the model.
+    }
+  }
+
   Future<ToolOutput> _execute(
     Tool tool,
     Map<String, Object?> input,
@@ -1714,15 +1737,50 @@ class AgentLoop {
   ) async {
     ToolOutput output;
     final took = Stopwatch()..start();
+    final tracker = context.session.changeTracker;
+    ExecutionOperationHandle? handle;
+    var cancelledDuringCall = false;
+    try {
+      final readOnly = _safely(() => tool.isReadOnly(input));
+      handle = await tracker.beginOperation(
+        toolName: tool.name,
+        isReadOnly: readOnly,
+        input: input,
+        cwd: context.cwd,
+        agentId: context.run.agentId,
+        agentType: context.run.agentType,
+        parentToolUseId: context.run.parentToolUseId,
+        toolUseId: context.toolUseId,
+        cancel: context.cancel,
+      );
+    } on Cancelled {
+      rethrow;
+    } on Object {
+      // Tracking never blocks tool execution; the operation is absent but
+      // the completion gate still uses the baseline snapshot and fails
+      // closed on gaps.
+      handle = null;
+    }
     try {
       output = await tool.call(input, context);
     } on ToolFailure catch (failure) {
       output = ToolOutput.error(failure.message, result: failure.result);
     } on Cancelled {
+      cancelledDuringCall = true;
+      await _settleChangeOperation(handle, cancelled: true, error: 'cancelled');
       rethrow;
     } on Object catch (error) {
       output = ToolOutput.error('Error: $error');
     }
+    await _settleChangeOperation(
+      handle,
+      isError: output.isError,
+      cancelled: cancelledDuringCall || context.cancel.isCancelled,
+      result: output.result is Map
+          ? (output.result as Map).cast<String, Object?>()
+          : null,
+      error: output.isError ? output.text.split('\n').first : null,
+    );
     final event = output.isError
         ? HookEvent.postToolUseFailure
         : HookEvent.postToolUse;

@@ -779,6 +779,10 @@ DeliveryIntegrityResult evaluateDeliveryIntegrity({
   required String cwd,
   int fromIndex = 0,
   List<String> worktreeChangedPaths = const [],
+  List<String> transientWorktreePaths = const [],
+  List<String> unknownWorktreePaths = const [],
+  bool executionTrackingIncomplete = false,
+  List<String> executionTrackingIssues = const [],
   bool worktreeSnapshotTruncated = false,
   bool worktreeSnapshotVerified = false,
   bool worktreeSnapshotUnavailable = false,
@@ -792,7 +796,7 @@ DeliveryIntegrityResult evaluateDeliveryIntegrity({
   final recordedPaths = {for (final change in changes) change.path};
   final snapshotOnly = <String>[];
   final deliveredPaths = {for (final file in merged) file.path};
-  for (final raw in worktreeChangedPaths) {
+  for (final raw in [...worktreeChangedPaths, ...transientWorktreePaths]) {
     final abs = p.normalize(
       p.isAbsolute(raw) || cwd.isEmpty ? raw : p.join(cwd, raw),
     );
@@ -808,6 +812,27 @@ DeliveryIntegrityResult evaluateDeliveryIntegrity({
         'The worktree baseline snapshot was truncated or incomplete (file '
             'count/size budget, unreadable path or filesystem error); actual '
             'workspace changes cannot be fully proven.',
+      ),
+    );
+  }
+  if (executionTrackingIncomplete) {
+    violations.add(
+      IntegrityViolation(
+        'execution_tracking_incomplete',
+        'Execution-level change tracking is incomplete or unsettled '
+            '${executionTrackingIssues.isEmpty ? '' : '(${executionTrackingIssues.take(3).join('; ')})'}; '
+            'workspace changes cannot be fully proven.',
+      ),
+    );
+  }
+  if (unknownWorktreePaths.isNotEmpty) {
+    violations.add(
+      IntegrityViolation(
+        'workspace_change_unknown',
+        'Worktree change(s) could not be attributed to this task '
+            '(concurrent or out-of-operation write): '
+            '${unknownWorktreePaths.take(5).join(', ')}.',
+        files: unknownWorktreePaths.take(20).toList(),
       ),
     );
   }
@@ -883,6 +908,10 @@ CompletionAssessment assessCompletion({
   DeliveryLedger? deliveryLedger,
   List<String>? claimedDelivered,
   List<String> worktreeChangedPaths = const [],
+  List<String> transientWorktreePaths = const [],
+  List<String> unknownWorktreePaths = const [],
+  bool executionTrackingIncomplete = false,
+  List<String> executionTrackingIssues = const [],
   bool worktreeSnapshotTruncated = false,
   bool worktreeSnapshotVerified = false,
   bool worktreeSnapshotUnavailable = false,
@@ -895,6 +924,10 @@ CompletionAssessment assessCompletion({
     cwd: cwd,
     fromIndex: sinceIndex,
     worktreeChangedPaths: worktreeChangedPaths,
+    transientWorktreePaths: transientWorktreePaths,
+    unknownWorktreePaths: unknownWorktreePaths,
+    executionTrackingIncomplete: executionTrackingIncomplete,
+    executionTrackingIssues: executionTrackingIssues,
     worktreeSnapshotTruncated: worktreeSnapshotTruncated,
     worktreeSnapshotVerified: worktreeSnapshotVerified,
     worktreeSnapshotUnavailable: worktreeSnapshotUnavailable,
