@@ -1509,10 +1509,8 @@ void main() {
       final obsRef = executionObservationRefs(storedTask.evidenceRefs).single;
       final obs = executionObservationFromRef(obsRef)!;
       expect(obs.worktreeRoot, p.normalize(wt));
-      expect(
-        obs.worktreeVersion,
-        DeliveryWorktree.resolve(wt).version,
-      );
+      expect(obs.worktreeVersion, immutableWorktreeVersion(wt));
+      expect(obs.worktreeVersion, isNot(startsWith('git:ref:')));
       expect(obs.baselineDigest, isNotEmpty);
       expect(obs.baselineDigest, isNot(task.baseline.manifestDigest));
       expect(obs.facts['nestedWorktree'], isTrue);
@@ -1846,6 +1844,24 @@ void main() {
         ).settleMet,
         isFalse,
       );
+      // A new task is not poisoned by the migrated legacy marker; the old
+      // task can be explicitly recovered.
+      final newTask = h.engine.declareTask('Fresh task after migration', source: 'host');
+      final freshReport = tracker.reportFor(
+        taskId: newTask.taskId,
+        worktreeRoot: h.cwd,
+      );
+      expect(freshReport.incomplete, isFalse);
+      expect(freshReport.issues, isNot(contains('legacy_history_truncated')));
+      await tracker.recoverLegacyHistoryTruncated(
+        taskId: task.taskId,
+        reason: 'host acknowledged legacy history truncation',
+      );
+      final recovered = tracker.reportFor(
+        taskId: task.taskId,
+        worktreeRoot: h.cwd,
+      );
+      expect(recovered.issues, isNot(contains('legacy_history_truncated')));
     });
 
     test('N3 Bash scope covers mv source deletion and cd/subshell writes', () async {
@@ -1889,12 +1905,77 @@ void main() {
           p.normalize(p.join(h.cwd, 'root.txt')),
         ]),
       );
+      // Nested mkdir -p parents are legal transient observations.
+      await _runBash(
+        h,
+        'mkdir -p a/b && printf y > a/b/deep.txt',
+        id: 'toolu_nested_mkdir',
+      );
+      final nested = _lastOp(h);
+      expect(nested.complete, isTrue, reason: '${nested.issues}');
+      expect(nested.unknownPaths, isEmpty);
+      expect(
+        nested.changedPaths,
+        contains(p.normalize(p.join(h.cwd, 'a', 'b', 'deep.txt'))),
+      );
       final report = h.engine.session.changeTracker.reportFor(
         taskId: task.taskId,
         worktreeRoot: h.cwd,
       );
       expect(report.incomplete, isFalse, reason: '${report.issues}');
       expect(report.unknownPaths, isEmpty);
+
+      // Removing a directory that existed before the operation is normal,
+      // not a vanished new directory.
+      await _runBash(h, 'rm -rf a', id: 'toolu_rm_existing_dir');
+      final rmExisting = _lastOp(h);
+      expect(rmExisting.complete, isTrue, reason: '${rmExisting.issues}');
+      expect(rmExisting.unknownPaths, isEmpty);
+      expect(
+        rmExisting.issues.any((i) => i.startsWith('watch_directory_vanished')),
+        isFalse,
+      );
+      expect(
+        rmExisting.changedPaths,
+        contains(p.normalize(p.join(h.cwd, 'a', 'b', 'deep.txt'))),
+      );
+    });
+
+    test('M2 moving/removing existing directories is not mistaken for a '
+        'lost new directory', () async {
+      final h = await _boot(files: {
+        'obsolete/keep.txt': 'old\n',
+        'movedir/keep.txt': 'move\n',
+      });
+      addTearDown(h.dispose);
+      h.engine.declareTask(_ac, source: 'host');
+      await _runBash(h, 'rm -rf obsolete', id: 'toolu_rm_obsolete');
+      final rm = _lastOp(h);
+      expect(rm.complete, isTrue, reason: '${rm.issues}');
+      expect(rm.unknownPaths, isEmpty);
+      expect(
+        rm.issues.any((i) => i.startsWith('watch_directory_vanished')),
+        isFalse,
+      );
+      expect(
+        rm.changedPaths,
+        contains(p.normalize(p.join(h.cwd, 'obsolete', 'keep.txt'))),
+      );
+      await _runBash(h, 'mv movedir newdir', id: 'toolu_mv_dir');
+      final mv = _lastOp(h);
+      expect(mv.complete, isTrue, reason: '${mv.issues}');
+      expect(mv.unknownPaths, isEmpty);
+      expect(
+        mv.issues.any((i) => i.startsWith('watch_directory_vanished')),
+        isFalse,
+      );
+      expect(
+        mv.changedPaths,
+        containsAll([
+          p.normalize(p.join(h.cwd, 'movedir', 'keep.txt')),
+          p.normalize(p.join(h.cwd, 'newdir', 'keep.txt')),
+        ]),
+      );
     });
 
     test('N4 relative Edit/Write paths in an isolated worktree resolve '
@@ -1970,6 +2051,60 @@ void main() {
       expect(mcpOp.complete, isTrue, reason: '${mcpOp.issues}');
       expect(mcpOp.changedPaths, contains(mcpPath));
       expect(mcpOp.unknownPaths, isEmpty);
+
+      // External concurrent write during an MCP operation with declared
+      // path scope is conservatively unknown.
+      final mcpConcurrent = await tracker.beginOperation(
+        toolName: 'mcp__filesystem__write_file',
+        isReadOnly: false,
+        input: {'path': 'mcp-owned.txt'},
+        cwd: h.cwd,
+        agentId: 'main',
+        agentType: null,
+        parentToolUseId: null,
+        toolUseId: 'toolu_mcp_concurrent',
+        cancel: CancelToken(),
+      );
+      expect(mcpConcurrent, isNotNull);
+      mcpConcurrent!.markToolStarted();
+      final mcpOwned = p.normalize(p.join(h.cwd, 'mcp-owned.txt'));
+      final mcpExternal = p.normalize(p.join(h.cwd, 'external-mcp.txt'));
+      File(mcpOwned).writeAsStringSync('owned\n');
+      File(mcpExternal).writeAsStringSync('external\n');
+      await mcpConcurrent.finish();
+      final mcpConcurrentOp = tracker.operations
+          .where((o) => o.toolUseId == 'toolu_mcp_concurrent')
+          .single;
+      expect(mcpConcurrentOp.changedPaths, contains(mcpOwned));
+      expect(mcpConcurrentOp.changedPaths, isNot(contains(mcpExternal)));
+      expect(mcpConcurrentOp.unknownPaths, contains(mcpExternal));
+      expect(mcpConcurrentOp.complete, isFalse);
+
+      // MCP/custom tool without declared path hints conservatively marks
+      // observed changes unknown.
+      final mcpNoHint = await tracker.beginOperation(
+        toolName: 'mcp__fs__opaque_write',
+        isReadOnly: false,
+        input: {'content': 'x'},
+        cwd: h.cwd,
+        agentId: 'main',
+        agentType: null,
+        parentToolUseId: null,
+        toolUseId: 'toolu_mcp_no_hint',
+        cancel: CancelToken(),
+      );
+      expect(mcpNoHint, isNotNull);
+      mcpNoHint!.markToolStarted();
+      final mcpNoHintPath = p.normalize(p.join(h.cwd, 'mcp-no-hint.txt'));
+      File(mcpNoHintPath).writeAsStringSync('x');
+      await mcpNoHint.finish();
+      final noHintOp = tracker.operations
+          .where((o) => o.toolUseId == 'toolu_mcp_no_hint')
+          .single;
+      expect(noHintOp.unknownPaths, contains(mcpNoHintPath));
+      expect(noHintOp.changedPaths, isEmpty);
+      expect(noHintOp.issues, contains('observed_scope_unattributed'));
+      expect(noHintOp.complete, isFalse);
 
       final customHandle = await tracker.beginOperation(
         toolName: 'custom_binary_writer',
@@ -2062,6 +2197,196 @@ void main() {
       expect(facts['operations'], greaterThanOrEqualTo(1));
       expect('${facts['digest']}', isNotEmpty);
       expect(task.taskId, isNotEmpty);
+
+      // A later operation changes summary state and refreshes the overflow
+      // observation instead of freezing the first digest forever.
+      final handle2 = await emitter.beginOperation(
+        toolName: 'Bash',
+        isReadOnly: false,
+        input: {'command': 'printf z2 > overflow2.txt'},
+        cwd: h2.cwd,
+        agentId: 'main',
+        agentType: null,
+        parentToolUseId: null,
+        toolUseId: 'toolu_overflow_emit2',
+        cancel: CancelToken(),
+      );
+      expect(handle2, isNotNull);
+      handle2!.markToolStarted();
+      File(p.join(h2.cwd, 'overflow2.txt')).writeAsStringSync('z2');
+      await handle2.finish();
+      final stored2 = store.task(task2.taskId)!;
+      final overflowRefs2 = [
+        for (final r in stored2.evidenceRefs)
+          if (r.kind == executionObservationOverflowKind) r,
+      ];
+      expect(overflowRefs2.length, greaterThanOrEqualTo(2));
+      final digests = {
+        for (final r in overflowRefs2)
+          (executionObservationFromRef(r)?.facts['digest'] ?? '').toString(),
+      };
+      expect(digests.length, greaterThanOrEqualTo(2));
+    });
+
+    test('M3 nested worktree observation uses immutable child HEAD and '
+        'refreshes child baseline; legacy 30m observations are ignored', () async {
+      final h = await _boot(files: {'lib/a.txt': 'a\n'});
+      addTearDown(h.dispose);
+      Process.runSync('git', ['init', '-b', 'main'], workingDirectory: h.cwd);
+      Process.runSync('git', ['config', 'user.email', 'v@example.com'], workingDirectory: h.cwd);
+      Process.runSync('git', ['config', 'user.name', 'v'], workingDirectory: h.cwd);
+      Process.runSync('git', ['add', '.'], workingDirectory: h.cwd);
+      Process.runSync('git', ['commit', '-m', 'init'], workingDirectory: h.cwd);
+      final wt = p.join(h.cwd, '.claude', 'worktrees', 'agent-z');
+      final added = Process.runSync(
+        'git',
+        ['worktree', 'add', '-b', 'worktree-z', wt],
+        workingDirectory: h.cwd,
+      );
+      expect(added.exitCode, 0, reason: '${added.stderr}');
+      final task = h.engine.declareTask(_ac, source: 'host');
+      final tracker = h.engine.session.changeTracker;
+
+      Future<ExecutionOperation> runOp(String id, String command) async {
+        final handle = await tracker.beginOperation(
+          toolName: 'Bash',
+          isReadOnly: false,
+          input: {'command': command},
+          cwd: wt,
+          agentId: 'a1',
+          agentType: 'general-purpose',
+          parentToolUseId: 'toolu_agent',
+          toolUseId: id,
+          cancel: CancelToken(),
+        );
+        expect(handle, isNotNull);
+        handle!.markToolStarted();
+        await handle.finish();
+        return tracker.operations.where((o) => o.toolUseId == id).single;
+      }
+
+      await runOp('toolu_child_1', 'printf b > lib/a.txt');
+      final first = tracker.operations.where((o) => o.toolUseId == 'toolu_child_1').single;
+      final version1 = immutableWorktreeVersion(wt);
+      expect(first.worktreeVersion, version1);
+      expect(first.worktreeVersion, isNot(startsWith('git:ref:')));
+      final stored1 = DeliveryTaskStore.forSession(h.engine.session).task(task.taskId)!;
+      final obs1Ref = executionObservationRefs(stored1.evidenceRefs).last;
+      final obs1 = executionObservationFromRef(obs1Ref)!;
+      expect(obs1.worktreeVersion, version1);
+      expect(obs1.validateForTask(stored1, cwd: h.cwd), isEmpty);
+      final baseline1 = first.baselineDigest;
+
+      // Commit in the child worktree: HEAD becomes a new immutable SHA.
+      File(p.join(wt, 'lib', 'committed.txt')).writeAsStringSync('c\n');
+      Process.runSync('git', ['add', '.'], workingDirectory: wt);
+      Process.runSync('git', ['commit', '-m', 'child change'], workingDirectory: wt);
+      final version2 = immutableWorktreeVersion(wt);
+      expect(version2, isNot(version1));
+      expect(version2, isNot(startsWith('git:ref:')));
+
+      await runOp('toolu_child_2', 'printf d > lib/d.txt');
+      final second = tracker.operations.where((o) => o.toolUseId == 'toolu_child_2').single;
+      expect(second.worktreeVersion, version2);
+      expect(second.baselineDigest, isNot(baseline1));
+      final stored2 = DeliveryTaskStore.forSession(h.engine.session).task(task.taskId)!;
+      final obs2 = executionObservationFromRef(
+        executionObservationRefs(stored2.evidenceRefs).last,
+      )!;
+      expect(obs2.worktreeVersion, version2);
+      expect(obs2.baselineDigest, second.baselineDigest);
+      // Old observation HEAD no longer matches the child worktree.
+      expect(
+        obs1.validateForTask(stored2, cwd: h.cwd),
+        contains('observation_worktree_version_mismatch'),
+      );
+
+      // Legacy 30-minute observation is ignored as history, not rejected.
+      final legacy = ExecutionObservation.create(
+        id: 'obs_legacy_30m',
+        kind: executionObservationKind,
+        taskId: task.taskId,
+        worktreeRoot: p.normalize(h.cwd),
+        worktreeVersion: task.worktree.version,
+        baselineDigest: task.baseline.manifestDigest ?? '',
+        sourceId: 'op_legacy',
+        facts: const {'tool': 'Bash', 'status': 'completed', 'complete': true},
+        recordedAt: DateTime.now().subtract(const Duration(hours: 2)),
+        ttl: const Duration(minutes: 30),
+      );
+      final legacyRef = legacy.toDeliveryRef();
+      final parsedLegacy = executionObservationFromRef(legacyRef);
+      expect(parsedLegacy, isNotNull);
+      expect(parsedLegacy!.hasLegacyShortTtl, isTrue);
+      expect(parsedLegacy.validateForTask(stored2, cwd: h.cwd), isEmpty);
+    });
+
+    test('N4b degraded risk-index overflow is persisted as tombstone and '
+        'blocks restart washing / new tracking', () async {
+      final h = await _boot();
+      addTearDown(h.dispose);
+      final task = h.engine.declareTask('Degraded task criteria', source: 'host');
+      final file = p.join(
+        h.engine.session.paths.projectDir(h.cwd),
+        '${h.engine.session.sessionId}.execution-changes.json',
+      );
+      Directory(p.dirname(file)).createSync(recursive: true);
+      final risks = [
+        for (var i = 0; i <= maxExecutionRiskIndexes; i++)
+          {
+            'taskId': 'task_$i',
+            'worktreeRoot': p.normalize(h.cwd),
+            'agentId': 'main',
+            'epoch': 0,
+            'maxSeq': i,
+            'operations': 1,
+            'incomplete': true,
+            'overflow': false,
+            'changedPaths': <String>[],
+            'transientPaths': <String>[],
+            'unknownPaths': <String>['/tmp/u$i'],
+            'issues': <String>['risk_$i'],
+            'updatedAt': '2026-12-16T00:00:00.000Z',
+          },
+      ];
+      File(file).writeAsStringSync(jsonEncode({
+        'version': 2,
+        'sessionId': h.engine.session.sessionId,
+        'updatedAt': '2026-12-16T00:00:00.000Z',
+        'nextSeq': 0,
+        'degraded': false,
+        'issues': <String>[],
+        'legacyHistoryTruncatedTasks': <String>[],
+        'ops': <Object?>[],
+        'summaries': <Object?>[],
+        'riskIndexes': risks,
+        'rootBaselines': <String, String>{},
+        'rootBaselineVersions': <String, String>{},
+        'recoveries': <Object?>[],
+      }));
+      final tracker = ExecutionChangeTracker(h.engine.session, emitEvidenceRefs: false);
+      expect(tracker.degraded, isTrue);
+      expect(tracker.issues, contains('execution_risk_index_limit'));
+      final onDisk = jsonDecode(File(file).readAsStringSync()) as Map;
+      expect(onDisk['degraded'], isTrue);
+      expect('${onDisk['issues']}', contains('execution_risk_index_limit'));
+      final restarted = ExecutionChangeTracker(h.engine.session, emitEvidenceRefs: false);
+      expect(restarted.degraded, isTrue);
+      final report = restarted.reportFor(taskId: task.taskId, worktreeRoot: h.cwd);
+      expect(report.incomplete, isTrue);
+      expect(report.issues, contains('execution_risk_index_limit'));
+      final handle = await restarted.beginOperation(
+        toolName: 'Bash',
+        isReadOnly: false,
+        input: {'command': 'printf x > blocked.txt'},
+        cwd: h.cwd,
+        agentId: 'main',
+        agentType: null,
+        parentToolUseId: null,
+        toolUseId: 'toolu_degraded_block',
+        cancel: CancelToken(),
+      );
+      expect(handle, isNull);
     });
   });
 }

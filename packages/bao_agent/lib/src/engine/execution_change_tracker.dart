@@ -678,6 +678,7 @@ class _WatchToken {
     required this.maxEvents,
     required this.maxPaths,
     required this.beforeFileRels,
+    required this.beforeDirRels,
   });
 
   final String id;
@@ -685,6 +686,7 @@ class _WatchToken {
   final int maxEvents;
   final int maxPaths;
   final Set<String> beforeFileRels;
+  final Set<String> beforeDirRels;
 
   final Set<String> paths = {};
   final List<String> issues = [];
@@ -734,6 +736,7 @@ class _WorktreeWatchHub {
   final Map<String, StreamSubscription<FileSystemEvent>> _subscriptions = {};
   final Set<String> _watchedDirs = {};
   final Set<String> _attachingDirs = {};
+  final Set<String> _seenDirs = {};
   var _closed = false;
   var _limitIssued = false;
 
@@ -774,6 +777,7 @@ class _WorktreeWatchHub {
       );
       _subscriptions[normalized] = subscription;
       _watchedDirs.add(normalized);
+      _seenDirs.add(rel);
     } on Object {
       _allTokensIssue(
         'watch_failed:${p.relative(normalized, from: root)}',
@@ -854,12 +858,18 @@ class _WorktreeWatchHub {
       final type = FileSystemEntity.typeSync(absolute, followLinks: false);
       for (final token in [..._tokens.values]) {
         token.recordPath(absolute);
+        final knownExistingPath = token.beforeFileRels.contains(rel) ||
+            token.beforeDirRels.contains(rel) ||
+            _seenDirs.contains(rel);
         if (type == FileSystemEntityType.notFound &&
-            !token.beforeFileRels.contains(rel) &&
+            !knownExistingPath &&
             !p.basename(rel).contains('.')) {
           // A created path that vanished before the watcher could attach
           // looks like a directory that was created and removed inside the
           // operation; its contents could not be observed (fail closed).
+          // Existing directories deleted/moved by the operation are known
+          // via the before directory set and are not mistaken for lost new
+          // directories.
           token.issue('watch_directory_vanished:$rel');
         }
       }
@@ -873,6 +883,7 @@ class _WorktreeWatchHub {
     required String tokenId,
     required List<String> directories,
     required Set<String> beforeFileRels,
+    required Set<String> beforeDirRels,
     required int maxEvents,
     required int maxPaths,
   }) {
@@ -882,6 +893,7 @@ class _WorktreeWatchHub {
       maxEvents: maxEvents,
       maxPaths: maxPaths,
       beforeFileRels: beforeFileRels,
+      beforeDirRels: beforeDirRels,
     );
     _tokens[tokenId] = token;
     return token;
@@ -956,6 +968,7 @@ class _WorktreeWatchHub {
     _tokens.clear();
     await _cancelAll();
     _watchedDirs.clear();
+    _seenDirs.clear();
   }
 }
 
@@ -1111,7 +1124,11 @@ class _BashScope {
     if (opaque) return true;
     if (readOnly) return false;
     for (final target in targets) {
-      if (p.equals(target, path) || p.isWithin(target, path)) return true;
+      if (p.equals(target, path) ||
+          p.isWithin(target, path) ||
+          p.isWithin(path, target)) {
+        return true;
+      }
     }
     return false;
   }
@@ -1278,6 +1295,8 @@ class ExecutionChangeTracker {
   final Map<String, ExecutionRiskIndex> _riskIndexes = {};
   final List<ExecutionRecovery> _recoveries = [];
   final Map<String, String> _rootBaselines = {};
+  final Map<String, String> _rootBaselineVersions = {};
+  final Set<String> _legacyTruncatedTasks = {};
   final Map<String, Set<String>> _activeByRoot = {};
   final Map<String, Set<String>> _overlapsByOp = {};
   final Map<String, WorktreeFileSnapshot> _lastSettled = {};
@@ -1286,15 +1305,14 @@ class ExecutionChangeTracker {
   final Map<String, _WorktreeWatchHub> _watchHubs = {};
   final Map<String, ExecutionOperationHandle> _pendingHandles = {};
   final Set<Future<void>> _settlementFutures = {};
-  final Set<String> _emittedOverflowTasks = {};
   var _seq = 0;
   var _disposed = false;
   var _summariesDropped = false;
-  var _legacyHistoryTruncated = false;
   bool degraded = false;
   final List<String> issues = [];
 
-  bool get historyTruncated => _summariesDropped || degraded || _legacyHistoryTruncated;
+  bool get historyTruncated =>
+      _summariesDropped || degraded || _legacyTruncatedTasks.isNotEmpty;
 
   int get operationCount => _operations.length;
   int get summaryCount => _summaries.length;
@@ -1311,6 +1329,7 @@ class ExecutionChangeTracker {
 
   void _load() {
     var migrated = false;
+    var degradedNeedsTombstone = false;
     try {
       final f = File(file);
       if (!f.existsSync()) return;
@@ -1382,6 +1401,14 @@ class ExecutionChangeTracker {
           }
         }
       }
+      final rawBaselineVersions = decoded['rootBaselineVersions'];
+      if (rawBaselineVersions is Map) {
+        for (final entry in rawBaselineVersions.entries) {
+          if (entry.key is String && entry.value is String) {
+            _rootBaselineVersions['${entry.key}'] = '${entry.value}';
+          }
+        }
+      }
       final rawRecoveries = decoded['recoveries'];
       if (rawRecoveries is List) {
         for (final raw in rawRecoveries) {
@@ -1389,10 +1416,36 @@ class ExecutionChangeTracker {
           if (recovery != null) _recoveries.add(recovery);
         }
       }
-      if (decoded['legacyHistoryTruncated'] == true ||
-          (version == 1 && decoded['historyTruncated'] == true)) {
-        _legacyHistoryTruncated = true;
+      if (decoded['degraded'] == true) {
+        degraded = true;
+        for (final issue in asList(decoded['issues'])) {
+          if (issue is String && !issues.contains(issue)) issues.add(issue);
+        }
+      }
+      final rawLegacyTasks = decoded['legacyHistoryTruncatedTasks'];
+      if (rawLegacyTasks is List) {
+        for (final id in rawLegacyTasks) {
+          if (id is String && id.isNotEmpty) _legacyTruncatedTasks.add(id);
+        }
+      }
+      if ((decoded['legacyHistoryTruncated'] == true ||
+              (version == 1 && decoded['historyTruncated'] == true)) &&
+          _legacyTruncatedTasks.isEmpty) {
+        for (final op in _operations) {
+          _legacyTruncatedTasks.add(op.taskId);
+        }
+        for (final summary in _summaries.values) {
+          _legacyTruncatedTasks.add(summary.taskId);
+        }
+        for (final risk in _riskIndexes.values) {
+          _legacyTruncatedTasks.add(risk.taskId);
+        }
         migrated = true;
+      }
+      if (_riskIndexes.length > maxExecutionRiskIndexes && !degraded) {
+        degraded = true;
+        issues.add('execution_risk_index_limit');
+        degradedNeedsTombstone = true;
       }
     } on FormatException {
       degraded = true;
@@ -1428,7 +1481,11 @@ class ExecutionChangeTracker {
       _releaseLease(op.worktreeRoot, op.id);
       _emitEvidence(op);
     }
-    if (recovered || migrated) _persist();
+    if (recovered || migrated) {
+      _persist();
+    } else if (degradedNeedsTombstone) {
+      _persistDegradedTombstone();
+    }
   }
 
   /// Recovery epoch of an operation: latest recovery strictly before the
@@ -1548,11 +1605,14 @@ class ExecutionChangeTracker {
         'sessionId': session.sessionId,
         'updatedAt': _now(),
         'nextSeq': _seq,
-        'legacyHistoryTruncated': _legacyHistoryTruncated,
+        'degraded': degraded,
+        'issues': issues.take(_maxOperationIssues).toList(),
+        'legacyHistoryTruncatedTasks': _legacyTruncatedTasks.toList()..sort(),
         'ops': [for (final op in _operations) op.toJson()],
         'summaries': [for (final s in _summaries.values) s.toJson()],
         'riskIndexes': [for (final r in _riskIndexes.values) r.toJson()],
         'rootBaselines': _rootBaselines,
+        'rootBaselineVersions': _rootBaselineVersions,
         'recoveries': [for (final r in _recoveries) r.toJson()],
       };
 
@@ -1574,6 +1634,7 @@ class ExecutionChangeTracker {
         if (!issues.contains('execution_risk_index_limit')) {
           issues.add('execution_risk_index_limit');
         }
+        _persistDegradedTombstone();
         return;
       }
       var text = jsonEncode(payload());
@@ -1589,7 +1650,10 @@ class ExecutionChangeTracker {
             }
             break;
           }
-          if (degraded) return;
+          if (degraded) {
+            _persistDegradedTombstone();
+            return;
+          }
           text = jsonEncode(payload());
           continue;
         }
@@ -1604,6 +1668,14 @@ class ExecutionChangeTracker {
           if (jsonEncode(risk.toJson()) != before) compacted = true;
         }
         if (compacted) {
+          if (_riskIndexes.length > maxExecutionRiskIndexes) {
+            degraded = true;
+            if (!issues.contains('execution_risk_index_limit')) {
+              issues.add('execution_risk_index_limit');
+            }
+            _persistDegradedTombstone();
+            return;
+          }
           text = jsonEncode(payload());
           continue;
         }
@@ -1614,25 +1686,58 @@ class ExecutionChangeTracker {
         if (!issues.contains('execution_changes_too_large')) {
           issues.add('execution_changes_too_large');
         }
+        _persistDegradedTombstone();
         return;
       }
-      final target = File(file);
-      target.parent.createSync(recursive: true);
-      final tmp = File(
-        '${target.path}.tmp.$pid.${DateTime.now().microsecondsSinceEpoch}',
-      );
-      tmp.writeAsStringSync(text, flush: true);
-      try {
-        tmp.renameSync(target.path);
-      } on FileSystemException {
-        if (target.existsSync()) target.deleteSync();
-        tmp.renameSync(target.path);
-      }
+      _writeAtomicText(text);
     } on Object {
       degraded = true;
       if (!issues.contains('execution_changes_persist_failed')) {
         issues.add('execution_changes_persist_failed');
       }
+      _persistDegradedTombstone();
+    }
+  }
+
+  void _writeAtomicText(String text) {
+    final target = File(file);
+    target.parent.createSync(recursive: true);
+    final tmp = File(
+      '${target.path}.tmp.$pid.${DateTime.now().microsecondsSinceEpoch}',
+    );
+    tmp.writeAsStringSync(text, flush: true);
+    try {
+      tmp.renameSync(target.path);
+    } on FileSystemException {
+      if (target.existsSync()) target.deleteSync();
+      tmp.renameSync(target.path);
+    }
+  }
+
+  /// Persist a minimal fail-closed tombstone when full state cannot be kept
+  /// within bounds. This prevents a restart from loading an older clean
+  /// sidecar and washing away the degraded/risk state.
+  void _persistDegradedTombstone() {
+    try {
+      final tombstone = <String, Object?>{
+        'version': executionChangeSchemaVersion,
+        'sessionId': session.sessionId,
+        'updatedAt': _now(),
+        'nextSeq': _seq,
+        'degraded': true,
+        'issues': issues.take(_maxOperationIssues).toList(),
+        'legacyHistoryTruncatedTasks':
+            _legacyTruncatedTasks.toList()..sort(),
+        'ops': <Object?>[],
+        'summaries': <Object?>[],
+        'riskIndexes': <Object?>[],
+        'rootBaselines': <String, String>{},
+        'rootBaselineVersions': <String, String>{},
+        'recoveries': <Object?>[],
+      };
+      _writeAtomicText(jsonEncode(tombstone));
+    } on Object {
+      // Best effort; in-process degraded state remains fail closed.
     }
   }
 
@@ -1685,55 +1790,67 @@ class ExecutionChangeTracker {
       final refId = 'obs_${op.id}';
       if (task.evidenceRefs.any((ref) => ref.id == refId)) return;
       if (task.evidenceRefs.length >= maxExecutionEvidenceRefs) {
-        if (_emittedOverflowTasks.add(op.taskId)) {
-          final taskOps = _operations.where(
-            (o) =>
-                o.taskId == op.taskId &&
-                o.status != ExecutionOperationStatus.pending,
-          );
-          final taskSummaries = _summaries.values.where(
-            (s) => s.taskId == op.taskId,
-          );
-          final taskRisks = _riskIndexes.values.where(
-            (r) => r.taskId == op.taskId,
-          );
-          final digestLines = <String>[
+        final taskOps = _operations
+            .where(
+              (o) =>
+                  o.taskId == op.taskId &&
+                  o.status != ExecutionOperationStatus.pending,
+            )
+            .toList()
+          ..sort((a, b) => a.seq.compareTo(b.seq));
+        final taskSummaries = _summaries.values
+            .where((s) => s.taskId == op.taskId)
+            .toList()
+          ..sort((a, b) => a.key.compareTo(b.key));
+        final taskRisks = _riskIndexes.values
+            .where((r) => r.taskId == op.taskId)
+            .toList()
+          ..sort((a, b) => a.key.compareTo(b.key));
+        final state = canonicalExecutionJson({
+          'ops': [
             for (final o in taskOps)
-              'op:${o.id}:${o.seq}:${o.status.name}:${o.complete}',
-            for (final s in taskSummaries)
-              'summary:${s.worktreeRoot}:${s.agentId}:${s.epoch}:'
-                  '${s.operations}:${s.maxSeq}:${s.incomplete}:${s.overflow}',
-            for (final r in taskRisks)
-              'risk:${r.worktreeRoot}:${r.agentId}:${r.epoch}:'
-                  '${r.operations}:${r.maxSeq}:${r.incomplete}:${r.overflow}',
-          ]..sort();
-          final digest = sha256
-              .convert(utf8.encode(digestLines.join('\n')))
-              .toString();
-          final summarizedOperations = taskSummaries.fold<int>(
-            0,
-            (sum, s) => sum + s.operations,
-          );
-          final overflow = ExecutionObservation.create(
-            id: 'obs_overflow_${op.taskId}',
-            kind: executionObservationOverflowKind,
-            taskId: op.taskId,
-            worktreeRoot: op.worktreeRoot,
-            worktreeVersion: op.worktreeVersion,
-            baselineDigest: op.baselineDigest,
-            sourceId: 'seq_$_seq',
-            facts: {
-              'omitted': true,
-              'taskId': op.taskId,
-              'digest': digest,
-              'operations': taskOps.length,
-              'summaries': taskSummaries.length,
-              'summarizedOperations': summarizedOperations,
-              'riskIndexes': taskRisks.length,
-            },
-          );
-          _addRefs(store, op.taskId, [overflow.toDeliveryRef()]);
-        }
+              {
+                'id': o.id,
+                'seq': o.seq,
+                'status': o.status.name,
+                'complete': o.complete,
+                'changed': o.changedPaths,
+                'transient': o.transientPaths,
+                'unknown': o.unknownPaths,
+                'issues': o.issues,
+              },
+          ],
+          'summaries': [for (final s in taskSummaries) s.toJson()],
+          'risks': [for (final r in taskRisks) r.toJson()],
+        });
+        final digest = sha256.convert(utf8.encode(state)).toString();
+        final overflowId =
+            'obs_overflow_${op.taskId}_${digest.substring(0, 12)}';
+        if (task.evidenceRefs.any((ref) => ref.id == overflowId)) return;
+        if (task.evidenceRefs.length >= maxDeliveryEvidenceRefs) return;
+        final summarizedOperations = taskSummaries.fold<int>(
+          0,
+          (sum, s) => sum + s.operations,
+        );
+        final overflow = ExecutionObservation.create(
+          id: overflowId,
+          kind: executionObservationOverflowKind,
+          taskId: op.taskId,
+          worktreeRoot: op.worktreeRoot,
+          worktreeVersion: op.worktreeVersion,
+          baselineDigest: op.baselineDigest,
+          sourceId: 'seq_$_seq',
+          facts: {
+            'omitted': true,
+            'taskId': op.taskId,
+            'digest': digest,
+            'operations': taskOps.length,
+            'summaries': taskSummaries.length,
+            'summarizedOperations': summarizedOperations,
+            'riskIndexes': taskRisks.length,
+          },
+        );
+        _addRefs(store, op.taskId, [overflow.toDeliveryRef()]);
         return;
       }
       final observation = ExecutionObservation.create(
@@ -1820,6 +1937,25 @@ class ExecutionChangeTracker {
     } else if (toolName == 'Bash') {
       final command = asText(input['command']) ?? '';
       paths.addAll(bashCommandWriteTargets(command, root: base));
+    } else {
+      // MCP/custom tools: trust only explicit path-like input arguments as
+      // a declared scope hint; unmentioned changes are external/unknown.
+      for (final key in const [
+        'file_path',
+        'path',
+        'notebook_path',
+        'file',
+        'filename',
+        'target',
+        'destination',
+        'output',
+      ]) {
+        final raw = asText(input[key]);
+        if (raw == null || raw.trim().isEmpty) continue;
+        if (raw.contains('\n')) continue;
+        final abs = p.isAbsolute(raw) ? raw : p.join(base, raw);
+        paths.add(p.normalize(abs));
+      }
     }
     return _boundedPaths(paths);
   }
@@ -1855,6 +1991,7 @@ class ExecutionChangeTracker {
     required CancelToken cancel,
   }) async {
     if (_disposed) return null;
+    if (degraded) return null;
     if (isReadOnly) return null;
     if (!isTrackedExecutionTool(toolName)) return null;
     final task = _activeTask();
@@ -1863,7 +2000,7 @@ class ExecutionChangeTracker {
     final root = _resolveRoot(cwd, task);
     final isNestedRoot = !p.equals(root, taskRoot);
     final worktreeVersion = isNestedRoot
-        ? DeliveryWorktree.resolve(root).version
+        ? immutableWorktreeVersion(root)
         : task.worktree.version;
     final effectiveAgent = agentId ?? 'main';
     final op = ExecutionOperation(
@@ -1940,12 +2077,25 @@ class ExecutionChangeTracker {
       rethrow;
     }
     if (!before.complete) cache.clear();
-    if (isNestedRoot && op.baselineDigest.isEmpty) {
-      op.baselineDigest = manifestDigestFor(before.files);
-      _rootBaselines[root] = op.baselineDigest;
+    if (isNestedRoot) {
+      final storedBaseline = _rootBaselines[root];
+      final storedVersion = _rootBaselineVersions[root];
+      if (storedBaseline == null ||
+          storedBaseline.isEmpty ||
+          storedVersion != worktreeVersion) {
+        op.baselineDigest = manifestDigestFor(before.files);
+        _rootBaselines[root] = op.baselineDigest;
+        _rootBaselineVersions[root] = worktreeVersion;
+      } else {
+        op.baselineDigest = storedBaseline;
+      }
     }
     final beforeFiles = {
       for (final key in before.files.keys) key,
+    };
+    final beforeDirs = {
+      for (final directory in before.directories)
+        _relativePath(root, directory),
     };
     final hub = _watchHubs.putIfAbsent(
       root,
@@ -1955,6 +2105,7 @@ class ExecutionChangeTracker {
       tokenId: op.id,
       directories: before.directories,
       beforeFileRels: beforeFiles,
+      beforeDirRels: beforeDirs,
       maxEvents: watchMaxEvents,
       maxPaths: watchMaxPaths,
     );
@@ -1989,9 +2140,11 @@ class ExecutionChangeTracker {
       overlapping,
       drifted,
       toolName == 'Bash' ? _bashScope(root, input, cwd) : null,
-      const {'Edit', 'Write', 'NotebookEdit'}.contains(toolName),
+      const {'Edit', 'Write', 'NotebookEdit'}.contains(toolName) ||
+          (toolName != 'Bash' && op.declaredPaths.isNotEmpty),
       toolName != 'Bash' &&
-          !const {'Edit', 'Write', 'NotebookEdit'}.contains(toolName),
+          !const {'Edit', 'Write', 'NotebookEdit'}.contains(toolName) &&
+          op.declaredPaths.isEmpty,
     );
   }
 
@@ -2165,6 +2318,21 @@ class ExecutionChangeTracker {
         unknown.addAll(changed);
         changed = <String>{};
       }
+    } else if (handle._observedScope) {
+      if (changed.isNotEmpty || transient.isNotEmpty) {
+        // Without a declared path scope for this custom/MCP tool, changes in
+        // its window cannot be distinguished from external concurrent
+        // writes; record them conservatively as unknown/fail closed.
+        unknown
+          ..addAll(changed)
+          ..addAll(transient);
+        changed = <String>{};
+        transient = <String>{};
+        op.issues = _boundedIssues([
+          ...op.issues,
+          'observed_scope_unattributed',
+        ]);
+      }
     } else {
       final unexpected = <String>{};
       for (final path in changed.toList()) {
@@ -2263,6 +2431,22 @@ class ExecutionChangeTracker {
         recoveredAt: _now(),
       ),
     );
+    _legacyTruncatedTasks.remove(taskId);
+    _persist();
+  }
+
+  /// Explicitly acknowledge/clear a migrated legacy v1 history-truncation
+  /// marker for [taskId] (other tasks stay unaffected; new tasks are never
+  /// added to the legacy set).
+  Future<void> recoverLegacyHistoryTruncated({
+    required String taskId,
+    required String reason,
+  }) async {
+    final cleaned = reason.trim();
+    if (cleaned.isEmpty) {
+      throw ArgumentError.value(reason, 'reason', 'must not be empty');
+    }
+    _legacyTruncatedTasks.remove(taskId);
     _persist();
   }
 
@@ -2322,7 +2506,7 @@ class ExecutionChangeTracker {
     var pendingCount = 0;
     var summarized = 0;
     if (degraded) reportIssues.addAll(issues);
-    if (_legacyHistoryTruncated) {
+    if (_legacyTruncatedTasks.contains(taskId)) {
       incomplete = true;
       reportIssues.add('legacy_history_truncated');
     }

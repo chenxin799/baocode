@@ -75,6 +75,7 @@ export 'src/engine/execution_observation.dart'
         executionObservationRefs,
         executionObservationsFromTask,
         executionObservationTtl,
+        immutableWorktreeVersion,
         isExecutionObservationKind,
         isExecutionObservationRef;
 export 'src/engine/session_store.dart' show SessionStore, agentVersion;
