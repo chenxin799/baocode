@@ -7,7 +7,6 @@ import 'package:flutter/material.dart';
 import 'package:path/path.dart' as p;
 
 import '../../base/step_clock.dart';
-import '../../platform/app_platform.dart';
 import '../../platform/memory_budget.dart';
 import '../../theme/app_theme.dart';
 import '../chat_models.dart';
@@ -655,26 +654,56 @@ abstract final class ChatFileImageCache {
   static const maxBytes = 20 << 20;
 
   /// How many reads are kept at most, whichever their size.
-  static const _maxEntries = 24;
+  static const maxEntries = 24;
 
-  /// Total bytes of loaded images kept at most: headless, the image
-  /// cache's own budget ([MemoryBudget.imageCacheBytes]), so the bytes
-  /// held here go when the engine's cache goes; on the desktop, 0 (no
-  /// total limit: [_maxEntries] alone bounds it, as before).
+  /// Called when a cached read is looked up, for the resource registry's
+  /// last activity.
+  static void Function()? onAccess;
+
+  /// Called after the cache is mutated (a read lands or an image is put), so
+  /// the resource registry enforces its shared byte budget immediately.
+  static void Function()? onChanged;
+
+  /// Incremented whenever the cache is cleared or its owner is released; an
+  /// async image read or stamp update captures it and is ignored when stale.
+  static int _generation = 0;
+
+  /// Whether the UI cache owner was released: no entry may be created or
+  /// written until a new owner activates the cache again.
+  static bool _ownerReleased = false;
+
+  /// Total bytes of loaded images kept at most: the engine image cache's
+  /// budget ([MemoryBudget.imageCacheBytes]), headless or desktop, so the
+  /// bytes held here go when the engine's cache goes.
   static int get totalBytesBudget =>
-      debugTotalBytesBudget ??
-      (AppPlatform.isHeadless ? MemoryBudget.imageCacheBytes : 0);
+      debugTotalBytesBudget ?? MemoryBudget.imageCacheBytes;
+
+  /// Activates the cache for a newly registered UI owner.
+  static void activateOwner() {
+    _ownerReleased = false;
+  }
+
+  /// Releases the UI owner: clears every entry, invalidates in-flight
+  /// callbacks with a new generation, and ignores further writes until a new
+  /// owner activates the cache.
+  static void releaseOwner() {
+    _ownerReleased = true;
+    clear();
+  }
 
   /// Sets [totalBytesBudget] in a test, whatever the mode.
   @visibleForTesting
   static int? debugTotalBytesBudget;
 
   /// Bytes of the loaded images kept now, and how many reads.
-  @visibleForTesting
-  static int get debugCachedBytes => _loadedBytes();
+  static int get cachedBytes => _loadedBytes();
+  static int get cachedCount => _read.length;
 
   @visibleForTesting
-  static int get debugCachedCount => _read.length;
+  static int get debugCachedBytes => cachedBytes;
+
+  @visibleForTesting
+  static int get debugCachedCount => cachedCount;
 
   static int _loadedBytes() => _read.values.fold(
     0,
@@ -690,18 +719,40 @@ abstract final class ChatFileImageCache {
   static void _trimToBudget() {
     final budget = totalBytesBudget;
     if (budget <= 0) return;
+    _evictToBytes(budget);
+  }
+
+  /// Drops the oldest loaded reads until the kept image bytes are at most
+  /// [targetBytes]; returns the bytes freed.
+  static int _evictToBytes(int targetBytes) {
+    final target = targetBytes < 0 ? 0 : targetBytes;
     var bytes = _loadedBytes();
-    while (bytes > budget) {
-      ChatFileImageKey? oldest;
-      for (final entry in _read.entries) {
-        if (entry.value.image != null) {
-          oldest = entry.key;
-          break;
-        }
-      }
-      if (oldest == null) return;
-      bytes -= _read.remove(oldest)!.image!.bytes.length;
+    if (bytes <= target) return 0;
+    final before = bytes;
+    for (final key in [..._read.keys]) {
+      if (bytes <= target) break;
+      final image = _read[key]?.image;
+      if (image == null) continue;
+      _read.remove(key);
+      bytes -= image.bytes.length;
     }
+    return before - bytes;
+  }
+
+  /// Evicts loaded reads to fit [targetBytes] in a shared cache budget.
+  static int evictToBytes(int targetBytes) => _evictToBytes(targetBytes);
+
+  /// Removes cached reads whose file path matches [test]; returns how many.
+  static int invalidatePathWhere(bool Function(String path) test) {
+    onAccess?.call();
+    final keys = [
+      for (final key in _read.keys)
+        if (test(key.$2)) key,
+    ];
+    for (final key in keys) {
+      _read.remove(key);
+    }
+    return keys.length;
   }
 
   /// On hosts without [FileOpenScope.fileStamp] (e.g. remote SSH projects),
@@ -738,6 +789,13 @@ abstract final class ChatFileImageCache {
     String path, {
     bool force = false,
   }) {
+    // A released owner never creates a cache entry; the caller still gets
+    // its read future, just uncached.
+    if (_ownerReleased) {
+      return ChatFileImageRead(files, path, maxBytes: maxBytes);
+    }
+    onAccess?.call();
+    final generation = _generation;
     final key = keyOf(files, path);
     if (!force) {
       final cached = _read[key];
@@ -753,21 +811,31 @@ abstract final class ChatFileImageCache {
     } else {
       _read.remove(key);
     }
-    if (_read.length >= _maxEntries) _read.remove(_read.keys.first);
+    if (_read.length >= maxEntries) _read.remove(_read.keys.first);
     final read = _read[key] = ChatFileImageRead(
       files,
       path,
       maxBytes: maxBytes,
-      onLoaded: _trimToBudget,
+      onLoaded: () => _readLanded(generation),
     );
     _trimToBudget();
+    onChanged?.call();
     return read;
+  }
+
+  /// Called when an async read finishes: stale generations or released
+  /// owners neither trim nor report into a cache that was cleared.
+  static void _readLanded(int generation) {
+    if (generation != _generation || _ownerReleased) return;
+    _trimToBudget();
+    onChanged?.call();
   }
 
   /// Checks whether a cached image changed on disk (e.g. a screenshot
   /// overwritten at the same path) and reloads it in place, notifying all
   /// mounted widgets showing the same path without flashing a placeholder.
   static Future<void> refreshIfChanged(FileOpenScope files, String path) {
+    if (_ownerReleased) return SynchronousFuture(null);
     final key = keyOf(files, path);
     final current = _read[key];
     if (current == null || !current.done || current.image == null) {
@@ -796,18 +864,23 @@ abstract final class ChatFileImageCache {
     ChatFileImageRead current,
     Future<Object?> Function(String path)? stampOf,
   ) async {
+    if (_ownerReleased) return;
+    final generation = _generation;
     if (stampOf != null) {
       final latest = await stampOf(path).then((s) => s, onError: (_) => null);
+      if (generation != _generation || _ownerReleased) return;
       if (latest == null || latest == current.stamp) return;
       final cached = _read[key];
       final fresh = cached != null && !identical(cached, current)
           ? cached
           : readOf(files, path, force: true);
       final updated = await fresh.future;
+      if (generation != _generation || _ownerReleased) return;
       if (updated != null) _notify(key);
       return;
     }
     final updated = await files.image(path, maxBytes: maxBytes);
+    if (generation != _generation || _ownerReleased) return;
     if (updated == null) return;
     if (!_sameBytes(current.image?.bytes, updated.bytes)) {
       _putLoaded(key, updated, stamp: null);
@@ -823,6 +896,8 @@ abstract final class ChatFileImageCache {
     FileOpenScope files,
     String path,
   ) async {
+    if (_ownerReleased) return files.image(path, maxBytes: maxBytes);
+    final generation = _generation;
     final key = keyOf(files, path);
     final current = _read[key];
     if (current == null || !current.done || current.image == null) {
@@ -831,9 +906,15 @@ abstract final class ChatFileImageCache {
     final stampOf = files.fileStamp;
     if (stampOf != null) {
       final latest = await stampOf(path).then((s) => s, onError: (_) => null);
+      if (generation != _generation || _ownerReleased) {
+        return files.image(path, maxBytes: maxBytes);
+      }
       if (latest != null && latest == current.stamp) return current.image;
       final fresh = readOf(files, path, force: true);
       final updated = await fresh.future;
+      if (generation != _generation || _ownerReleased) {
+        return updated ?? current.image;
+      }
       if (updated != null) {
         _notify(key);
         return updated;
@@ -841,6 +922,9 @@ abstract final class ChatFileImageCache {
       return current.image;
     }
     final updated = await files.image(path, maxBytes: maxBytes);
+    if (generation != _generation || _ownerReleased) {
+      return updated ?? current.image;
+    }
     if (updated == null) return current.image;
     if (!_sameBytes(current.image?.bytes, updated.bytes)) {
       _putLoaded(key, updated, stamp: null);
@@ -853,6 +937,9 @@ abstract final class ChatFileImageCache {
   /// Records [image] freshly read from [path] (e.g. from preview or copy) so
   /// mounted inline widgets showing an older version update immediately.
   static void update(FileOpenScope files, String path, ImageAttachment image) {
+    if (_ownerReleased) return;
+    onAccess?.call();
+    final generation = _generation;
     final key = keyOf(files, path);
     final current = _read[key];
     if (current != null &&
@@ -867,6 +954,9 @@ abstract final class ChatFileImageCache {
     }
     unawaited(() async {
       final stamp = await stampOf(path).then((s) => s, onError: (_) => null);
+      // The owner may have been released (or the cache cleared and
+      // reactivated) while the stamp was in flight: never refill it.
+      if (generation != _generation || _ownerReleased) return;
       _putLoaded(key, image, stamp: stamp);
     }());
   }
@@ -876,10 +966,12 @@ abstract final class ChatFileImageCache {
     ImageAttachment image, {
     required Object? stamp,
   }) {
+    if (_ownerReleased) return;
     _read.remove(key);
-    if (_read.length >= _maxEntries) _read.remove(_read.keys.first);
+    if (_read.length >= maxEntries) _read.remove(_read.keys.first);
     _read[key] = ChatFileImageRead.loaded(image, stamp: stamp);
     _trimToBudget();
+    onChanged?.call();
     _notify(key);
   }
 
@@ -889,8 +981,8 @@ abstract final class ChatFileImageCache {
     return listEquals(a, b);
   }
 
-  @visibleForTesting
   static void clear() {
+    _generation++;
     _read.clear();
     _listeners.clear();
     _checking.clear();

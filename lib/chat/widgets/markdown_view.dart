@@ -469,6 +469,31 @@ int _utf8Length(String text) {
   return bytes;
 }
 
+/// The markdown parse cache bridge for the resource registry: its private
+/// node type stays inside this library.
+int get markdownParseCacheEntries => _MarkdownViewState._parseCache.length;
+int get markdownParseCacheBytes => _MarkdownViewState._parseCache.bytes;
+int get markdownParseCacheMaxEntries => _MarkdownViewState._parseCache.maxEntries;
+int get markdownParseCacheMaxBytes => _MarkdownViewState._parseCache.maxBytes;
+int markdownParseCacheInvalidateScope(String scope) =>
+    _MarkdownViewState._parseCache.invalidateScope(scope);
+int markdownParseCacheInvalidateScopeWhere(
+  bool Function(String scope) test,
+) => _MarkdownViewState._parseCache.invalidateScopeWhere(test);
+int markdownParseCacheEvictToBytes(int targetBytes) =>
+    _MarkdownViewState._parseCache.evictToBytes(targetBytes);
+void setMarkdownParseCacheOnAccess(void Function()? onAccess) =>
+    _MarkdownViewState._parseCache.onAccess = onAccess;
+void setMarkdownParseCacheOnMutated(void Function()? onMutated) =>
+    _MarkdownViewState._parseCache.onMutated = onMutated;
+void clearMarkdownParseCache() {
+  _MarkdownViewState._parseCache
+    ..clear()
+    ..resetStats();
+  _MarkdownViewState._parseDigest.clear();
+  _MarkdownViewState._parseDigestScope = '';
+}
+
 /// The parse cache's limits and holdings: what a test asserts the
 /// headless tightening against, parses through, and clears between
 /// tests sharing the static cache.

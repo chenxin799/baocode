@@ -157,6 +157,10 @@ String _diffScope(BuildContext context) {
   return '${files.host ?? ''}|${files.root}|${files.roots.join('\u0000')}';
 }
 
+/// The bounded diff-sides cache, for the resource registry's ownership and
+/// budget queries.
+ContentAddressedCache<DiffSides> get diffSidesCache => _diffSidesCache;
+
 @visibleForTesting
 int get debugDiffSidesCacheEntries => _diffSidesCache.length;
 
