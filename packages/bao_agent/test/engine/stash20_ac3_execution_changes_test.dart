@@ -2456,5 +2456,62 @@ void main() {
         }
       }
     });
+
+    test('Q1 ordinary temp create/delete, atomic rename and sed -i are '
+        'controlled transients (repeated loops)', () async {
+      final h = await _boot();
+      addTearDown(h.dispose);
+      for (var i = 0; i < 6; i++) {
+        File(p.join(h.cwd, 'sed_$i.txt')).writeAsStringSync('a\n');
+      }
+      h.engine.declareTask(_ac, source: 'host');
+      for (var i = 0; i < 8; i++) {
+        final tmpId = 'toolu_q1_tmp_$i';
+        await _runBash(
+          h,
+          'printf x > tmp_$i.tmp && rm tmp_$i.tmp',
+          id: tmpId,
+        );
+        final tmpOp = h.engine.session.changeTracker.operations
+            .where((o) => o.toolUseId == tmpId)
+            .single;
+        expect(tmpOp.complete, isTrue, reason: '${tmpOp.issues}');
+        expect(tmpOp.issues, isEmpty);
+        expect(tmpOp.unknownPaths, isEmpty);
+
+        final renameId = 'toolu_q1_rename_$i';
+        await _runBash(
+          h,
+          'printf y > a_$i.tmp && mv a_$i.tmp a_$i.txt',
+          id: renameId,
+        );
+        final renameOp = h.engine.session.changeTracker.operations
+            .where((o) => o.toolUseId == renameId)
+            .single;
+        expect(renameOp.complete, isTrue, reason: '${renameOp.issues}');
+        expect(renameOp.issues, isEmpty);
+        expect(renameOp.unknownPaths, isEmpty);
+        expect(
+          renameOp.changedPaths,
+          contains(p.normalize(p.join(h.cwd, 'a_$i.txt'))),
+        );
+      }
+      for (var i = 0; i < 6; i++) {
+        final target = p.join(h.cwd, 'sed_$i.txt');
+        final sedId = 'toolu_q1_sed_$i';
+        await _runBash(h, "sed -i 's/a/b/' sed_$i.txt", id: sedId);
+        final sedOp = h.engine.session.changeTracker.operations
+            .where((o) => o.toolUseId == sedId)
+            .single;
+        expect(sedOp.complete, isTrue, reason: '${sedOp.issues}');
+        expect(sedOp.issues, isEmpty);
+        expect(sedOp.unknownPaths, isEmpty);
+        expect(
+          sedOp.changedPaths,
+          contains(p.normalize(target)),
+        );
+        expect(File(target).readAsStringSync(), 'b\n');
+      }
+    });
   });
 }

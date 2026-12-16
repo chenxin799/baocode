@@ -689,6 +689,8 @@ class _WatchToken {
   final Set<String> beforeDirRels;
 
   final Set<String> paths = {};
+  final Set<String> observedFileRels = {};
+  final Set<String> observedDirRels = {};
   final List<String> issues = [];
   var events = 0;
   var complete = true;
@@ -697,7 +699,9 @@ class _WatchToken {
 
   void issue(String issue) {
     complete = false;
-    if (issues.length < _maxOperationIssues) issues.add(issue);
+    if (issues.length < _maxOperationIssues && !issues.contains(issue)) {
+      issues.add(issue);
+    }
   }
 
   void recordPath(String rawPath) {
@@ -836,10 +840,18 @@ class _WorktreeWatchHub {
 
   void _onEvent(FileSystemEvent event) {
     if (_closed) return;
-    final candidates = <String>[
-      event.path,
+    final bool? eventIsDirectory = switch (event) {
+      FileSystemCreateEvent(:final isDirectory) => isDirectory,
+      FileSystemModifyEvent(:final isDirectory) => isDirectory,
+      FileSystemMoveEvent(:final isDirectory) => isDirectory,
+      // FileSystemDeleteEvent always reports isDirectory=false in Dart even
+      // for directories, so it carries no reliable type hint.
+      _ => null,
+    };
+    final candidates = <({String path, bool? isDir})>[
+      (path: event.path, isDir: eventIsDirectory),
       if (event is FileSystemMoveEvent && event.destination != null)
-        event.destination!,
+        (path: event.destination!, isDir: eventIsDirectory),
     ];
     for (final token in [..._tokens.values]) {
       token.events++;
@@ -848,7 +860,9 @@ class _WorktreeWatchHub {
         continue;
       }
     }
-    for (final raw in candidates) {
+    for (final candidate in candidates) {
+      final raw = candidate.path;
+      final hint = candidate.isDir;
       final absolute = p.normalize(
         p.isAbsolute(raw) ? raw : p.join(root, raw),
       );
@@ -858,16 +872,24 @@ class _WorktreeWatchHub {
       final type = FileSystemEntity.typeSync(absolute, followLinks: false);
       for (final token in [..._tokens.values]) {
         token.recordPath(absolute);
-        final knownExistingPath = token.beforeFileRels.contains(rel) ||
-            token.beforeDirRels.contains(rel) ||
-            _seenDirs.contains(rel);
-        if (type == FileSystemEntityType.notFound && !knownExistingPath) {
-          // A created path that vanished before the watcher could inspect
-          // or attach to it (whether or not its name contains a dot) may
-          // have hidden a directory with transient file changes. Existing
-          // file/dir deletions are known via before sets and do not raise
-          // this; unknown vanished paths fail closed.
-          token.issue('watch_directory_vanished:$rel');
+        if (hint == true) token.observedDirRels.add(rel);
+        if (hint == false) token.observedFileRels.add(rel);
+        if (type == FileSystemEntityType.notFound) {
+          final knownExistingPath = token.beforeFileRels.contains(rel) ||
+              token.beforeDirRels.contains(rel) ||
+              _seenDirs.contains(rel);
+          if (!knownExistingPath) {
+            final knownFile = hint == false ||
+                token.observedFileRels.contains(rel);
+            if (!knownFile) {
+              // A new directory (or an unknown vanished path whose content
+              // could not be observed) fails closed so transient content
+              // cannot disappear while looking clean. Ordinary file
+              // create/delete and rename temp paths are classified as
+              // files by the event type/destination and are safe.
+              token.issue('watch_directory_vanished:$rel');
+            }
+          }
         }
       }
       if (type == FileSystemEntityType.directory) {
@@ -2340,6 +2362,18 @@ class ExecutionChangeTracker {
       }
       for (final path in transient.toList()) {
         if (!_allowedByScope(handle, path)) {
+          final rel = _relativePath(root, path);
+          final observedFile = handle._token.observedFileRels.contains(rel);
+          final sameDirAsTarget = handle._bashScope?.targets.any(
+                (target) => p.dirname(target) == p.dirname(path),
+              ) ??
+              false;
+          if (observedFile && sameDirAsTarget) {
+            // Known temp file created/moved/deleted inside a target's
+            // directory (for example GNU sed -i temp files or atomic
+            // write temp files) is a controlled transient observation.
+            continue;
+          }
           transient.remove(path);
           unexpected.add(path);
         }
