@@ -11,6 +11,7 @@ import '../engine/host_acceptance.dart';
 import '../engine/host_evidence.dart';
 import '../engine/agent_loop.dart';
 import '../engine/agent_run.dart';
+import '../engine/delivery_task_store.dart';
 import '../engine/done_checks.dart';
 import '../engine/risk_test_matrix.dart';
 import '../engine/session.dart';
@@ -952,7 +953,19 @@ class SubagentJob {
         ..tokens = run.tokens;
       session.tasks.agentProgress(task, lastTool: tool, summary: description);
     };
-    final baselineSnapshot = snapshotWorktreeFiles(checkBase);
+    WorktreeFileSnapshot baselineSnapshot;
+    try {
+      baselineSnapshot = await snapshotWorktreeFilesAsync(
+        checkBase,
+        cancel: task.cancel,
+      );
+    } on Cancelled {
+      baselineSnapshot = const WorktreeFileSnapshot(
+        {},
+        truncated: true,
+        issues: ['snapshot_cancelled'],
+      );
+    }
     LoopResult result;
     try {
       // The first task message carries the criteria and the user's own
@@ -1060,7 +1073,28 @@ class SubagentJob {
         backgroundPending = true;
       }
     }
-    final afterSnapshot = snapshotWorktreeFiles(checkBase);
+    WorktreeFileSnapshot afterSnapshot;
+    try {
+      afterSnapshot = await snapshotWorktreeFilesAsync(
+        checkBase,
+        cancel: task.cancel,
+      );
+    } on Cancelled {
+      afterSnapshot = const WorktreeFileSnapshot(
+        {},
+        truncated: true,
+        issues: ['snapshot_cancelled'],
+      );
+    }
+    await session.changeTracker.flush();
+    final activeTask = DeliveryTaskStore.forSession(session).activeTask;
+    final executionReport = activeTask == null
+        ? null
+        : session.changeTracker.reportFor(
+            taskId: activeTask.taskId,
+            worktreeRoot: checkBase,
+            agentId: agentId,
+          );
     final worktreeChanged = changedWorktreePaths(
       checkBase,
       baselineSnapshot,
@@ -1087,6 +1121,10 @@ class SubagentJob {
       extraCriteria: doneWhen,
       claimedDelivered: const [],
       worktreeChangedPaths: worktreeChanged,
+      transientWorktreePaths: executionReport?.transientPaths ?? const [],
+      unknownWorktreePaths: executionReport?.unknownPaths ?? const [],
+      executionTrackingIncomplete: executionReport?.incomplete ?? false,
+      executionTrackingIssues: executionReport?.issues ?? const [],
       worktreeSnapshotTruncated:
           baselineSnapshot.truncated || afterSnapshot.truncated,
     );

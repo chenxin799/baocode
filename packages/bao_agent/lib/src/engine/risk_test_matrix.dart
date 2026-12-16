@@ -15,6 +15,7 @@ import 'dart:io';
 import 'package:crypto/crypto.dart' as crypto;
 import 'package:path/path.dart' as p;
 
+import '../util/cancel.dart';
 import '../util/json.dart';
 
 /// How one matrix item (or one test command) stands.
@@ -486,9 +487,11 @@ bool _provablyReadOnlySegment(String segment) {
         (arg) => arg == '-i' || arg.startsWith('-i') || arg == '--in-place',
       );
     case 'awk':
-      return !args.any(
-        (arg) => arg == '-i' || arg == 'inplace' || arg.contains('inplace'),
-      );
+    case 'gawk':
+    case 'mawk':
+      // awk can run system()/pipes and write files with print > file; it is
+      // never provably read-only from its command line.
+      return false;
     case 'git':
       final sub = args.isEmpty ? '' : args.first;
       return const {
@@ -546,6 +549,12 @@ bool _provablyReadOnlySegment(String segment) {
   }
 }
 
+/// Whether every simple segment of a Bash [command] is provably
+/// non-mutating by syntax. Opaque writers (interpreters, find -exec, awk)
+/// are not read-only.
+bool bashCommandProvablyReadOnly(String command) =>
+    _commandSegments(command).every(_provablyReadOnlySegment);
+
 /// Whether a Bash command appears to write files through an interpreter or
 /// construct whose exact target paths could not be parsed. Such writes must
 /// fail closed instead of being treated as read-only.
@@ -554,6 +563,10 @@ bool bashHasOpaqueWrite(String command) {
     final tokens = _shellTokens(segment);
     if (tokens.isEmpty) continue;
     final head = tokens.first.split('/').last;
+    if (head == 'awk' || head == 'gawk' || head == 'mawk') {
+      // awk/gawk/mawk can run system() and redirect output to files.
+      return true;
+    }
     if (_isInterpreterHead(head)) {
       if (!_provablyReadOnlySegment(segment) ||
           _looksLikeScriptWrite(command)) {
@@ -583,6 +596,23 @@ bool bashHasOpaqueWrite(String command) {
   return false;
 }
 
+/// Directories never descended into by worktree snapshots or watchers:
+/// generated/dependency folders whose churn is not a deliverable source change.
+const worktreeSnapshotSkippedDirs = {
+  '.git',
+  '.dart_tool',
+  'build',
+  'node_modules',
+  '.venv',
+  '__pycache__',
+  '.idea',
+  '.gradle',
+  '.pytest_cache',
+  'coverage',
+  'dist',
+  'target',
+};
+
 /// A bounded content snapshot of a worktree: relative path to digest. Used
 /// by the goal lifecycle to detect real workspace changes (including Bash
 /// writes) independently of command-text heuristics.
@@ -591,27 +621,89 @@ class WorktreeFileSnapshot {
     this.files, {
     this.truncated = false,
     this.issues = const [],
+    this.directories = const [],
   });
 
   final Map<String, String> files;
   final bool truncated;
 
   /// Coverage problems seen while scanning (missing root, failed listing,
-  /// unreadable or vanished files). Any issue makes the snapshot incomplete.
+  /// unreadable or vanished files, limits, cancellation). Any issue makes the
+  /// snapshot incomplete.
   final List<String> issues;
+
+  /// Absolute directories visited by the scan (so a bounded watcher can
+  /// reuse them without a second tree walk).
+  final List<String> directories;
 
   bool get complete => !truncated && issues.isEmpty;
 }
+
+bool _skipWorktreeRelativeDir(String rel) {
+  if (rel.isEmpty) return false;
+  final normalized = rel.replaceAll(r'\', '/');
+  if (normalized == '.claude/worktrees' ||
+      normalized.startsWith('.claude/worktrees/')) {
+    return true;
+  }
+  return normalized.split('/').any(worktreeSnapshotSkippedDirs.contains);
+}
+
+/// Whether a worktree-relative [path] is inside a skipped directory
+/// (generated/dependency folders or a nested `.claude/worktrees` worktree).
+bool isSkippedWorktreeRelativePath(String path) {
+  final normalized = path.replaceAll(r'\', '/');
+  if (normalized.isEmpty) return false;
+  return _skipWorktreeRelativeDir(normalized);
+}
+
+/// Reusable stat-keyed digest cache for repeated snapshots of one worktree:
+/// unchanged files (same size, mode, modified and changed timestamps) keep
+/// their digest without re-reading/hashing their contents. Content changes
+/// (including same-size writes and chmod/ctime changes) change the key.
+class WorktreeSnapshotCache {
+  final Map<String, _SnapshotCacheEntry> _entries = {};
+
+  int get length => _entries.length;
+
+  void clear() => _entries.clear();
+}
+
+class _SnapshotCacheEntry {
+  const _SnapshotCacheEntry(this.fingerprint, this.digest);
+
+  final String fingerprint;
+  final String digest;
+}
+
+String _statFingerprint(FileStat stat) =>
+    '${stat.size}:${stat.mode & 0xFFF}:'
+    '${stat.modified.microsecondsSinceEpoch}:'
+    '${stat.changed.microsecondsSinceEpoch}';
 
 /// Test-only seam to simulate filesystem failures that cannot be triggered
 /// reliably on every account (for example as root, where mode 000 is still
 /// readable). Production callers never pass it.
 typedef WorktreeSnapshotFault = void Function(String operation, String path);
 
+const _maxSnapshotIssues = 32;
+const _maxSnapshotFileBytes = 8 * 1024 * 1024;
+
+String _relativeSnapshotPath(String root, String path) =>
+    p.relative(path, from: root).replaceAll(r'\', '/');
+
+String _snapshotDigest(int size, int mode, String hash) =>
+    '$size:$mode:$hash';
+
+void _addSnapshotIssue(List<String> issues, String issue) {
+  if (issues.length < _maxSnapshotIssues) issues.add(issue);
+}
+
 WorktreeFileSnapshot snapshotWorktreeFiles(
   String cwd, {
   int maxFiles = 20000,
   int maxTotalBytes = 256 * 1024 * 1024,
+  Duration maxDuration = const Duration(seconds: 30),
   WorktreeSnapshotFault? injectFault,
 }) {
   final root = Directory(p.normalize(p.absolute(cwd)));
@@ -643,66 +735,77 @@ WorktreeFileSnapshot snapshotWorktreeFiles(
   }
   var truncated = false;
   var hashedBytes = 0;
+  final stopwatch = Stopwatch()..start();
   final issues = <String>[];
+  final directories = <String>[];
   void addIssue(String issue) {
     truncated = true;
-    if (issues.length < 32) issues.add(issue);
+    _addSnapshotIssue(issues, issue);
   }
 
-  const skippedDirs = {
-    '.git',
-    '.dart_tool',
-    'build',
-    'node_modules',
-    '.venv',
-    '__pycache__',
-    '.idea',
-    '.gradle',
-    '.pytest_cache',
-    'coverage',
-    'dist',
-    'target',
-  };
+  bool limitsHit() {
+    if (files.length >= maxFiles) {
+      addIssue('file_limit_exceeded');
+      return true;
+    }
+    if (stopwatch.elapsed > maxDuration) {
+      addIssue('time_limit_exceeded');
+      return true;
+    }
+    return false;
+  }
 
   void walk(Directory dir) {
-    if (files.length >= maxFiles) {
-      truncated = true;
-      return;
-    }
+    if (limitsHit()) return;
+    directories.add(dir.path);
     List<FileSystemEntity> entries;
     try {
       injectFault?.call('list', dir.path);
       entries = dir.listSync(followLinks: false)
         ..sort((a, b) => a.path.compareTo(b.path));
     } on FileSystemException {
-      final rel = p
-          .relative(dir.path, from: root.path)
-          .replaceAll(r'\', '/');
-      addIssue('list_failed:$rel');
+      addIssue('list_failed:${_relativeSnapshotPath(root.path, dir.path)}');
       return;
     }
     for (final entity in entries) {
-      if (files.length >= maxFiles) {
-        truncated = true;
-        return;
-      }
+      if (limitsHit()) return;
       final name = p.basename(entity.path);
       if (entity is Directory) {
-        if (skippedDirs.contains(name)) continue;
+        final relDir = _relativeSnapshotPath(root.path, entity.path);
+        if (worktreeSnapshotSkippedDirs.contains(name) ||
+            _skipWorktreeRelativeDir(relDir)) {
+          continue;
+        }
         walk(entity);
         continue;
       }
+      final rel = _relativeSnapshotPath(root.path, entity.path);
+      if (entity is Link) {
+        // Do not follow links: a link could escape the worktree, loop or
+        // read unbounded data. The link itself (its target) is tracked so
+        // adding, changing or removing it is a real change.
+        try {
+          injectFault?.call('link', entity.path);
+          final target = entity.targetSync();
+          files[rel] = 'link:${target.length}:$target';
+        } on FileSystemException {
+          addIssue(
+            '${entity.existsSync() ? 'link_read_failed' : 'link_vanished'}:$rel',
+          );
+        } catch (_) {
+          addIssue('link_read_failed:$rel');
+        }
+        continue;
+      }
       if (entity is! File) continue;
-      final rel = p
-          .relative(entity.path, from: root.path)
-          .replaceAll(r'\', '/');
       try {
         injectFault?.call('stat', entity.path);
         final stat = entity.statSync();
         final size = stat.size;
         final mode = stat.mode & 0xFFF;
         String digest;
-        if (size > 8 * 1024 * 1024 || hashedBytes + size > maxTotalBytes) {
+        if (size > _maxSnapshotFileBytes || hashedBytes + size > maxTotalBytes) {
+          if (hashedBytes + size > maxTotalBytes) addIssue('size_limit_exceeded');
           digest =
               'stat:$size:$mode:${stat.modified.microsecondsSinceEpoch}';
           truncated = true;
@@ -710,7 +813,11 @@ WorktreeFileSnapshot snapshotWorktreeFiles(
           injectFault?.call('read', entity.path);
           final bytes = entity.readAsBytesSync();
           hashedBytes += bytes.length;
-          digest = '${bytes.length}:$mode:${crypto.sha256.convert(bytes)}';
+          digest = _snapshotDigest(
+            bytes.length,
+            mode,
+            crypto.sha256.convert(bytes).toString(),
+          );
         }
         files[rel] = digest;
       } on FileSystemException {
@@ -723,7 +830,186 @@ WorktreeFileSnapshot snapshotWorktreeFiles(
   }
 
   walk(root);
-  return WorktreeFileSnapshot(files, truncated: truncated, issues: issues);
+  return WorktreeFileSnapshot(
+    files,
+    truncated: truncated,
+    issues: issues,
+    directories: directories,
+  );
+}
+
+/// The async, bounded and cancellable form of [snapshotWorktreeFiles] used
+/// by execution-level change tracking. It never follows links and stops at
+/// [maxFiles], [maxTotalBytes], [maxDuration] or [cancel]; limits and
+/// filesystem failures produce an incomplete snapshot (fail closed).
+Future<WorktreeFileSnapshot> snapshotWorktreeFilesAsync(
+  String cwd, {
+  int maxFiles = 20000,
+  int maxTotalBytes = 256 * 1024 * 1024,
+  Duration maxDuration = const Duration(seconds: 30),
+  CancelToken? cancel,
+  WorktreeSnapshotFault? injectFault,
+  WorktreeSnapshotCache? cache,
+}) async {
+  final root = Directory(p.normalize(p.absolute(cwd)));
+  final rootPath = root.path;
+  final files = <String, String>{};
+  cancel?.check();
+  FileSystemEntityType rootType;
+  try {
+    injectFault?.call('root', rootPath);
+    rootType = await FileSystemEntity.type(rootPath);
+  } on FileSystemException {
+    return WorktreeFileSnapshot(
+      const {},
+      truncated: true,
+      issues: const ['root_stat_failed'],
+    );
+  }
+  if (rootType == FileSystemEntityType.notFound) {
+    return WorktreeFileSnapshot(
+      const {},
+      truncated: true,
+      issues: const ['root_missing'],
+    );
+  }
+  if (rootType != FileSystemEntityType.directory) {
+    return WorktreeFileSnapshot(
+      const {},
+      truncated: true,
+      issues: const ['root_not_directory'],
+    );
+  }
+  var truncated = false;
+  var hashedBytes = 0;
+  final stopwatch = Stopwatch()..start();
+  final issues = <String>[];
+  final directories = <String>[];
+  final nextCache = <String, _SnapshotCacheEntry>{};
+  void addIssue(String issue) {
+    truncated = true;
+    _addSnapshotIssue(issues, issue);
+  }
+
+  bool limitsHit() {
+    cancel?.check();
+    if (files.length >= maxFiles) {
+      addIssue('file_limit_exceeded');
+      return true;
+    }
+    if (stopwatch.elapsed > maxDuration) {
+      addIssue('time_limit_exceeded');
+      return true;
+    }
+    return false;
+  }
+
+  // Cooperative chunking: synchronous syscalls per entry avoid one event-loop
+  // turn per file (large speedup on real repositories) while yielding every
+  // few dozen entries keeps the snapshot cancellable/responsive.
+  var sinceYield = 0;
+  Future<void> maybeYield() async {
+    if (++sinceYield < 48) return;
+    sinceYield = 0;
+    cancel?.check();
+    await Future<void>.delayed(Duration.zero);
+    cancel?.check();
+  }
+
+  Future<void> walk(Directory dir) async {
+    cancel?.check();
+    if (limitsHit()) return;
+    directories.add(dir.path);
+    List<FileSystemEntity> entries;
+    try {
+      injectFault?.call('list', dir.path);
+      entries = dir.listSync(followLinks: false)
+        ..sort((a, b) => a.path.compareTo(b.path));
+    } on FileSystemException {
+      addIssue('list_failed:${_relativeSnapshotPath(rootPath, dir.path)}');
+      return;
+    }
+    for (final entity in entries) {
+      cancel?.check();
+      if (limitsHit()) return;
+      await maybeYield();
+      final name = p.basename(entity.path);
+      if (entity is Directory) {
+        final relDir = _relativeSnapshotPath(rootPath, entity.path);
+        if (worktreeSnapshotSkippedDirs.contains(name) ||
+            _skipWorktreeRelativeDir(relDir)) {
+          continue;
+        }
+        await walk(entity);
+        continue;
+      }
+      final rel = _relativeSnapshotPath(rootPath, entity.path);
+      if (entity is Link) {
+        try {
+          injectFault?.call('link', entity.path);
+          final target = entity.targetSync();
+          files[rel] = 'link:${target.length}:$target';
+        } on FileSystemException {
+          addIssue(
+            '${entity.existsSync() ? 'link_read_failed' : 'link_vanished'}:$rel',
+          );
+        } catch (_) {
+          addIssue('link_read_failed:$rel');
+        }
+        continue;
+      }
+      if (entity is! File) continue;
+      try {
+        injectFault?.call('stat', entity.path);
+        final stat = entity.statSync();
+        final size = stat.size;
+        final mode = stat.mode & 0xFFF;
+        String digest;
+        if (size > _maxSnapshotFileBytes || hashedBytes + size > maxTotalBytes) {
+          if (hashedBytes + size > maxTotalBytes) addIssue('size_limit_exceeded');
+          digest =
+              'stat:$size:$mode:${stat.modified.microsecondsSinceEpoch}';
+          truncated = true;
+        } else {
+          final fingerprint = _statFingerprint(stat);
+          final cached = cache?._entries[rel];
+          if (cached != null && cached.fingerprint == fingerprint) {
+            hashedBytes += size;
+            files[rel] = cached.digest;
+            nextCache[rel] = cached;
+            continue;
+          }
+          injectFault?.call('read', entity.path);
+          final bytes = entity.readAsBytesSync();
+          hashedBytes += bytes.length;
+          digest = _snapshotDigest(
+            bytes.length,
+            mode,
+            crypto.sha256.convert(bytes).toString(),
+          );
+          nextCache[rel] = _SnapshotCacheEntry(fingerprint, digest);
+        }
+        files[rel] = digest;
+      } on FileSystemException {
+        final stillThere = entity.existsSync();
+        addIssue('${stillThere ? 'stat_or_read_failed' : 'file_vanished'}:$rel');
+      }
+    }
+  }
+
+  await walk(root);
+  if (cache != null) {
+    cache._entries.clear();
+    if (!truncated && issues.isEmpty) {
+      cache._entries.addAll(nextCache);
+    }
+  }
+  return WorktreeFileSnapshot(
+    files,
+    truncated: truncated,
+    issues: issues,
+    directories: directories,
+  );
 }
 
 /// The absolute paths that were created, changed or removed between two
@@ -814,6 +1100,11 @@ List<String> bashWriteTargets(String command) {
         }
         break;
       case 'mv':
+        // A rename removes every source path and creates the destination.
+        for (final arg in args) {
+          if (!arg.startsWith('-')) add(arg);
+        }
+        break;
       case 'cp':
       case 'install':
         final positional = [
@@ -854,6 +1145,104 @@ List<String> bashWriteTargets(String command) {
   return targets.toList();
 }
 
+/// Resolves the paths a Bash [command] may write under [root], tracking
+/// `cd`/subshell working directories, rename sources and `mkdir` parents.
+/// Used for AC3 scope attribution (not for trusting the command string).
+List<String> bashCommandWriteTargets(
+  String command, {
+  required String root,
+}) {
+  final baseRoot = p.normalize(p.absolute(root));
+  var current = baseRoot;
+  final stack = <String>[];
+  final targets = <String>{};
+
+  void addResolved(String raw) {
+    var path = raw.trim();
+    if (path.length >= 2 &&
+        ((path.startsWith('"') && path.endsWith('"')) ||
+            (path.startsWith("'") && path.endsWith("'")))) {
+      path = path.substring(1, path.length - 1);
+    }
+    if (path.isEmpty ||
+        path.startsWith('-') ||
+        path == '/dev/null' ||
+        path.startsWith('/dev/')) {
+      return;
+    }
+    targets.add(
+      p.normalize(p.isAbsolute(path) ? path : p.join(current, path)),
+    );
+  }
+
+  if (command.contains('<<')) {
+    // Heredoc scripts span multiple lines; resolve their quoted targets as a
+    // whole command rather than per newline segment.
+    for (final raw in bashWriteTargets(command)) {
+      addResolved(raw);
+    }
+    final sorted = targets.toList()..sort();
+    return sorted;
+  }
+  for (final rawSegment in _commandSegments(command)) {
+    var segment = rawSegment.trim();
+    if (segment.isEmpty) continue;
+    var leadingOpen = 0;
+    while (segment.startsWith('(')) {
+      leadingOpen++;
+      segment = segment.substring(1).trimLeft();
+    }
+    for (var i = 0; i < leadingOpen; i++) {
+      stack.add(current);
+    }
+    var trailingClose = 0;
+    while (segment.endsWith(')')) {
+      trailingClose++;
+      segment = segment.substring(0, segment.length - 1).trimRight();
+    }
+    final tokens = _shellTokens(segment);
+    if (tokens.isNotEmpty) {
+      final head = tokens.first.split('/').last;
+      final args = tokens.skip(1).toList();
+      if (head == 'cd' || head == 'pushd') {
+        final positional = [
+          for (final arg in args)
+            if (!arg.startsWith('-')) arg,
+        ];
+        if (positional.isNotEmpty && positional.first != '-') {
+          final next = positional.first;
+          if (!next.contains(r'$')) {
+            current = p.normalize(
+              p.isAbsolute(next) ? next : p.join(current, next),
+            );
+          }
+        }
+      } else {
+        for (final raw in bashWriteTargets(segment)) {
+          addResolved(raw);
+        }
+        if (head == 'mkdir') {
+          for (final arg in args) {
+            if (!arg.startsWith('-')) addResolved(arg);
+          }
+        }
+        if (head == 'mv') {
+          for (final arg in args) {
+            if (!arg.startsWith('-')) addResolved(arg);
+          }
+        }
+      }
+    }
+    for (var i = 0; i < trailingClose; i++) {
+      if (stack.isNotEmpty) {
+        current = stack.removeLast();
+      }
+    }
+  }
+  final sorted = targets.toList()..sort();
+  return sorted;
+}
+
 /// Successful Bash calls that appear to modify files under [cwd].
 List<BashWorkspaceMutation> extractBashWorkspaceMutations(
   List<Map<String, Object?>> entries, {
@@ -870,10 +1259,17 @@ List<BashWorkspaceMutation> extractBashWorkspaceMutations(
     if (beforeIndex != null && call.resultEntryIndex >= beforeIndex) continue;
     final command = call.command.trim();
     if (command.isEmpty) continue;
-    final targets = bashWriteTargets(command);
+    final targets = bashCommandWriteTargets(command, root: root);
     final provablyReadOnly =
         _commandSegments(command).every(_provablyReadOnlySegment);
-    if (targets.isEmpty && (bashHasOpaqueWrite(command) || !provablyReadOnly)) {
+    final awkTargetsUntrusted = _commandSegments(command).any((segment) {
+      final tokens = _shellTokens(segment);
+      if (tokens.isEmpty) return false;
+      final head = tokens.first.split('/').last;
+      return head == 'awk' || head == 'gawk' || head == 'mawk';
+    });
+    if (awkTargetsUntrusted ||
+        (targets.isEmpty && (bashHasOpaqueWrite(command) || !provablyReadOnly))) {
       final synthetic = p.join(root, '<bash-write>.dart');
       if (seen.add(synthetic)) {
         out.add(
@@ -889,9 +1285,7 @@ List<BashWorkspaceMutation> extractBashWorkspaceMutations(
       continue;
     }
     for (final raw in targets) {
-      final resolved = p.normalize(
-        p.isAbsolute(raw) ? raw : p.join(root, raw),
-      );
+      final resolved = p.normalize(raw);
       if (cwd.isNotEmpty &&
           !p.equals(resolved, root) &&
           !p.isWithin(root, resolved)) {

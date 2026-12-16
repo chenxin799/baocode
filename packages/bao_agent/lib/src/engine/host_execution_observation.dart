@@ -76,6 +76,26 @@ List<DeliveryEvidenceRef> hostExecutionObservationRefs(
     if (hostIsExecutionObservationRef(ref)) ref,
 ];
 
+// AC3 contract aliases (single implementation, both spellings exported).
+const executionObservationKind = hostExecutionObservationKind;
+const executionObservationOverflowKind = hostExecutionObservationOverflowKind;
+const executionObservationLegacyKinds = hostExecutionObservationLegacyKinds;
+const executionObservationTtl = hostExecutionObservationTtl;
+const maxExecutionObservationRefChars = 760;
+
+bool isExecutionObservationKind(String kind) =>
+    hostIsExecutionObservationKind(kind);
+bool isExecutionObservationRef(DeliveryEvidenceRef ref) =>
+    hostIsExecutionObservationRef(ref);
+List<DeliveryEvidenceRef> declarativeEvidenceRefs(
+  Iterable<DeliveryEvidenceRef> refs,
+) => hostDeclarativeEvidenceRefs(refs);
+List<DeliveryEvidenceRef> executionObservationRefs(
+  Iterable<DeliveryEvidenceRef> refs,
+) => hostExecutionObservationRefs(refs);
+String executionObservationDigest(Map<String, Object?> payload) =>
+    hostExecutionObservationDigest(payload);
+
 /// Resolves the real immutable commit SHA of a git worktree (including a
 /// linked worktree whose `.git` is a file and whose branch ref lives in the
 /// common git directory), matching AC3's immutable version contract. Falls
@@ -194,6 +214,18 @@ String hostExecutionObservationDigest(Map<String, Object?> payload) {
       .toString();
 }
 
+String canonicalExecutionJson(Object? value) => canonicalHostJson(value);
+
+Map<String, Object?> mapCast(Object? raw) {
+  if (raw is Map<String, Object?>) return raw;
+  if (raw is Map) {
+    return {
+      for (final MapEntry(:key, :value) in raw.entries) '$key': value,
+    };
+  }
+  return const {};
+}
+
 /// A parsed AC3 execution observation. It remains an observation only: it
 /// never proves user authorization or completion acceptance.
 class HostExecutionObservation {
@@ -280,6 +312,8 @@ class HostExecutionObservation {
 
   bool get digestValid =>
       hostExecutionObservationDigest(toJson(includeDigest: false)) == digest;
+
+  bool get hasLegacyShortTtl => hostObservationHasLegacyShortTtl(this);
 
   static HostExecutionObservation? fromJson(
     Object? raw, {
@@ -520,6 +554,155 @@ class HostExecutionObservation {
     }
     return problems;
   }
+}
+
+/// AC3 spelling of [HostExecutionObservation]. Semantics are identical except
+/// that the default validation horizon ignores legacy 30-minute TTL records
+/// (historical audit records never permanently veto a current task).
+class ExecutionObservation extends HostExecutionObservation {
+  const ExecutionObservation({
+    required super.id,
+    required super.kind,
+    required super.taskId,
+    required super.worktreeRoot,
+    required super.worktreeVersion,
+    required super.baselineDigest,
+    required super.sourceId,
+    required super.recordedAt,
+    required super.expiresAt,
+    required super.facts,
+    required super.digest,
+  });
+
+  factory ExecutionObservation.fromHost(HostExecutionObservation observation) =>
+      ExecutionObservation(
+        id: observation.id,
+        kind: observation.kind,
+        taskId: observation.taskId,
+        worktreeRoot: observation.worktreeRoot,
+        worktreeVersion: observation.worktreeVersion,
+        baselineDigest: observation.baselineDigest,
+        sourceId: observation.sourceId,
+        recordedAt: observation.recordedAt,
+        expiresAt: observation.expiresAt,
+        facts: observation.facts,
+        digest: observation.digest,
+      );
+
+  static ExecutionObservation create({
+    required String id,
+    required String kind,
+    required String taskId,
+    required String worktreeRoot,
+    required String worktreeVersion,
+    required String baselineDigest,
+    required String sourceId,
+    required Map<String, Object?> facts,
+    DateTime? recordedAt,
+    Duration ttl = executionObservationTtl,
+  }) => ExecutionObservation.fromHost(
+    HostExecutionObservation.create(
+      id: id,
+      kind: kind,
+      taskId: taskId,
+      worktreeRoot: worktreeRoot,
+      worktreeVersion: worktreeVersion,
+      baselineDigest: baselineDigest,
+      sourceId: sourceId,
+      facts: facts,
+      recordedAt: recordedAt,
+      ttl: ttl,
+    ),
+  );
+
+  static ExecutionObservation? fromJson(
+    Object? raw, {
+    bool verifyDigest = true,
+  }) {
+    final parsed = HostExecutionObservation.fromJson(
+      raw,
+      verifyDigest: verifyDigest,
+    );
+    return parsed == null ? null : ExecutionObservation.fromHost(parsed);
+  }
+
+  @override
+  List<String> validateForTask(
+    DeliveryTask task, {
+    DateTime? now,
+    String? cwd,
+    bool checkExpiry = true,
+  }) => super.validateForTask(
+    task,
+    now: now,
+    cwd: cwd,
+    checkExpiry: checkExpiry && !hasLegacyShortTtl,
+  );
+}
+
+ExecutionObservation? executionObservationFromRef(
+  DeliveryEvidenceRef ref, {
+  bool verifyDigest = true,
+}) {
+  if (hostExecutionObservationLegacyKinds.contains(ref.kind)) return null;
+  final parsed = hostExecutionObservationFromRef(
+    ref,
+    verifyDigest: verifyDigest,
+  );
+  return parsed == null ? null : ExecutionObservation.fromHost(parsed);
+}
+
+List<ExecutionObservation> executionObservationsFromTask(
+  DeliveryTask task, {
+  bool verifyDigest = true,
+}) => [
+  for (final observation in executionObservationRefs(task.evidenceRefs))
+    if (() {
+      final obs = executionObservationFromRef(observation);
+      if (obs == null) return false;
+      return !verifyDigest || obs.digestValid;
+    }())
+      executionObservationFromRef(observation)!,
+];
+
+List<String> auditExecutionObservationsForTask(
+  DeliveryTask task, {
+  DateTime? now,
+  String? cwd,
+  bool checkExpiry = true,
+}) => [
+  for (final observation in executionObservationsFromTask(task))
+    ...observation
+        .validateForTask(
+          task,
+          now: now,
+          cwd: cwd,
+          checkExpiry: checkExpiry,
+        )
+        .map((problem) => '${observation.id}:$problem'),
+];
+
+/// Parameters AC3's tracker exposes for AC2's HostAcceptanceGate.assess to
+/// forward to #19 assessment/report (the live execution gate inputs).
+class ExecutionGateParameters {
+  const ExecutionGateParameters({
+    required this.transientWorktreePaths,
+    required this.unknownWorktreePaths,
+    required this.executionTrackingIncomplete,
+    required this.executionTrackingIssues,
+  });
+
+  final List<String> transientWorktreePaths;
+  final List<String> unknownWorktreePaths;
+  final bool executionTrackingIncomplete;
+  final List<String> executionTrackingIssues;
+
+  Map<String, Object?> toMap() => {
+    'transientWorktreePaths': transientWorktreePaths,
+    'unknownWorktreePaths': unknownWorktreePaths,
+    'executionTrackingIncomplete': executionTrackingIncomplete,
+    'executionTrackingIssues': executionTrackingIssues,
+  };
 }
 
 HostExecutionObservation? hostExecutionObservationFromRef(

@@ -64,6 +64,10 @@ class BackgroundTask {
   /// Whether it ran past its time and was stopped.
   bool timedOut = false;
 
+  /// Host callbacks run once when the task settles (used by execution-level
+  /// change tracking to close a background operation's snapshot).
+  final List<void Function()> onFinished = [];
+
   /// A subagent's last words, its tokens and calls.
   String? result;
   int tokens = 0;
@@ -316,6 +320,15 @@ class TaskManager {
     task.status = status;
     task.ended = DateTime.now();
     if (result != null) task.result = result;
+    final callbacks = [...task.onFinished];
+    task.onFinished.clear();
+    for (final callback in callbacks) {
+      try {
+        callback();
+      } on Object {
+        // A host observer must never break task settlement.
+      }
+    }
     if (!task._done.isCompleted) task._done.complete();
     final summary = _summary(task);
     session.emitSystem('task_notification', {

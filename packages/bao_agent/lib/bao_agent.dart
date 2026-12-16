@@ -96,6 +96,30 @@ export 'src/engine/host_authorization.dart'
         HostAuthorizationResult;
 export 'src/engine/host_acceptance.dart'
     show HostAcceptanceGate, HostAcceptanceOutcome;
+export 'src/engine/execution_change_tracker.dart'
+    show
+        ExecutionChangeReport,
+        ExecutionChangeTracker,
+        ExecutionOperation,
+        ExecutionOperationHandle,
+        ExecutionOperationStatus,
+        defaultExecutionWatchMaxDirs,
+        trackedExecutionTools;
+export 'src/engine/execution_observation.dart'
+    show
+        ExecutionGateParameters,
+        ExecutionObservation,
+        auditExecutionObservationsForTask,
+        declarativeEvidenceRefs,
+        executionObservationFromRef,
+        executionObservationKind,
+        executionObservationOverflowKind,
+        executionObservationRefs,
+        executionObservationsFromTask,
+        executionObservationTtl,
+        immutableWorktreeVersion,
+        isExecutionObservationKind,
+        isExecutionObservationRef;
 export 'src/engine/session_store.dart' show SessionStore, agentVersion;
 export 'src/prompts/system_prompt.dart' show defaultCoreSystemPrompt;
 export 'src/tools/file_index.dart' show FileIndex;

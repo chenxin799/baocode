@@ -29,6 +29,7 @@ import 'agent_run.dart';
 import 'checkpoints.dart';
 import 'goal_contract.dart';
 import 'context.dart';
+import 'execution_change_tracker.dart';
 import 'session_store.dart';
 import 'tasks.dart';
 import 'token_budget.dart';
@@ -278,6 +279,7 @@ class AgentSession {
   late final FileIndex fileIndex = FileIndex(environment);
   late final Toolbox toolbox = Toolbox(this);
   late final SessionContext context = SessionContext(this);
+  late final ExecutionChangeTracker changeTracker = ExecutionChangeTracker(this);
   late final Shell shell = Shell.find(environment);
 
   /// The host's own MCP servers.
