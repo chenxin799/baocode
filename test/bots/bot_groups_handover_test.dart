@@ -130,34 +130,27 @@ void main() {
     expect(notesTo(mia.id, 'You handed the conversation to Leo'), 1);
   });
 
-  test('offline (at work elsewhere past _lost): passed to Leo who is gone '
-      'from 别处, goes to Ann, Mia is told on her next turn; Leo missed, Ann '
-      'delivered', () {
+  test('offline (at work elsewhere past _lost): the lost one is free again '
+      '(_busy, AC2): the pass reaches Leo and delivers; the message written '
+      'while it was lost was missed first', () {
     final group = groups.save(name: 'g', members: [mia.id, leo.id, ann.id]);
-    // Leo's turn in 别处 never answered: silent past _lost (30s), so it is
-    // gone from 别处 and cannot take 群 g when Mia passes it there.
+    // Leo's turn in 别处 never answered: silent past _lost (30s).
     final other = groups.save(name: '别处', members: [leo.id, mia.id]);
     leoBusy(other.id);
-    // Past _lost: its turn in 别处 is lost now, not merely busy (AC2 ruling:
-    // away within _lost is queued; gone past _lost is missed).
+    // Past _lost: AC2's _written counts a member told of a turn and silent
+    // past _lost as lost: the user's message written now is missed for
+    // Leo (and pending for idle Ann).
     now = now.add(const Duration(seconds: 31));
     groups.send(group.id, text: '@Mia 你先');
-    groups.turnEnded(group.id, mia.id, '<bot_say>好</bot_say>', next: 'Leo');
-    // Leo is lost in 别处 (its turn there is past _lost): Ann has it.
-    expect(groups.relay(group.id).holder, ann.id);
-    expect(lastNote(), contains('Mia passed it to Leo, but Leo is busy in "别处"'));
     expect(of(group.id, 1, leo.id), 'missed');
-    expect(of(group.id, 1, ann.id), 'delivered');
-    // Mia's next turn tells her the target did not take it and it went to
-    // Ann.
-    finish(group.id);
-    now = now.add(const Duration(minutes: 1));
-    groups.send(group.id, text: '@Mia 后来呢');
-    expect(
-      lastNote(),
-      contains('You handed the conversation to Leo, but they did not take it'),
-    );
-    expect(lastNote(), contains('it went to Ann instead'));
+    // AC2's _busy gives a stale answering as free again (verdict §2 Low:
+    // "lost is not an immediate state"): Mia's pass reaches Leo, who is
+    // woken and shown it (missed -> delivered), not handed on nor told
+    // about. No "did not take it" line for Mia.
+    groups.turnEnded(group.id, mia.id, '<bot_say>好</bot_say>', next: 'Leo');
+    expect(groups.relay(group.id).holder, leo.id);
+    expect(of(group.id, 1, leo.id), 'delivered');
+    expect(notesTo(mia.id, 'You handed the conversation to Leo'), 0);
   });
 
   test('no one can take it: with no passes left it stops, and the one '
@@ -334,13 +327,18 @@ void main() {
     final group = groups.save(name: 'g', members: [mia.id, leo.id, ann.id]);
     final other = groups.save(name: '别处', members: [leo.id, mia.id]);
     final third = groups.save(name: '别处2', members: [ann.id, mia.id]);
-    // Leo at work in 别处, Ann in 别处2; Mia answering g.
+    final fourth = groups.save(name: '别处3', members: [mia.id, leo.id]);
+    // Each at work elsewhere: Leo in 别处, Ann in 别处2, Mia in 别处3.
     groups.send(other.id, text: '@Leo 一');
     groups.send(third.id, text: '@Ann 二');
+    groups.send(fourth.id, text: '@Mia 三');
+    // The user calls on Mia here, who is busy in 别处3: nobody free, so Mia
+    // keeps it (the keep-it branch, waitingFor set).
     groups.send(group.id, text: '@Mia 你先');
+    expect(groups.relay(group.id).holder, mia.id);
+    // Mia answers and hands it to Leo (busy in 别处): nobody else free (Ann
+    // in 别处2, Mia in 别处3), so Leo keeps it, waiting.
     groups.turnEnded(group.id, mia.id, '<bot_say>好</bot_say>', next: 'Leo');
-    // Nobody else free (Mia is at work on it here, Ann in 别处2): Leo keeps
-    // it, waiting; the handover is Mia's to be told of.
     expect(groups.relay(group.id).holder, leo.id);
     expect(notesTo(mia.id, 'You handed the conversation to Leo'), 0);
     // Ann finishes in 别处2 (free); then Leo finishes in 别处: _caughtUp
@@ -356,7 +354,7 @@ void main() {
         'busy in "别处")',
       ),
     );
-    // Leo answers and hands it on to Ann (free, a plain pass): Leo's line
+    // Leo answers and hands it on to Ann (free, a plain pass): Ann's line
     // for it has no stale "could not take it".
     groups.turnEnded(group.id, leo.id, '<bot_say>嗯</bot_say>', next: 'Ann');
     expect(groups.relay(group.id).holder, ann.id);

@@ -1277,7 +1277,10 @@ class BotGroups extends ChangeNotifier {
     final room = _room(group.id)
       ..holder = member
       ..by = by
-      ..from = from;
+      ..from = from
+      // A new holder's "handed to you" is not of the handover kept waiting
+      // before (a fresh pass after one that could not go through).
+      ..waitingFor = '';
     room.waiting?.cancel();
     room.waiting = null;
     notifyListeners();
