@@ -11,6 +11,8 @@ import 'package:baocode/kernel/claude_code/mock_claude_code_transport.dart';
 import 'package:baocode/kernel/kernel_types.dart' show QuestionAnswer;
 import 'package:baocode/workspace/preference_store.dart';
 import 'package:baocode/workspace/session_tools.dart';
+import 'package:bao_agent/bao_agent.dart'
+    show DeliveryPhase, OrchestrationDeliveryRejected;
 import 'package:baocode/workspace/workspace.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -1252,6 +1254,192 @@ void main() {
     await until(() => fromAgents(boss).isNotEmpty, reason: 'report kept');
     expect(fromAgents(boss).single.$1, 'Long');
     expect((store.preferences['told'] as Map), isEmpty);
+  });
+
+  test('host entry starts a real conversation through the shared '
+      'orchestrator/budget; start/send/stop/retry are idempotent', () async {
+    final started = await SessionTools.hostStart(
+      cwd: app,
+      text: 'host task (long)',
+      title: 'HostChild',
+      idempotencyKey: 'host-new-1',
+    );
+    expect(started.status, 'started');
+    final taskId = started.taskId!;
+    expect(SessionTools.taskOrchestrator, isNotNull);
+    expect(SessionTools.resourceBudget, isNotNull);
+    expect(started.task!.agentId, isNotNull);
+    final thread = SessionTools.threadOf(workspace, started.task!.agentId!)!;
+    await until(
+      () => thread.session.isStreaming,
+      reason: 'host child streaming',
+    );
+    expect(SessionTools.resourceBudget!.active, greaterThanOrEqualTo(1));
+
+    final replay = await SessionTools.hostStart(
+      cwd: app,
+      text: 'host task (long)',
+      title: 'HostChild',
+      idempotencyKey: 'host-new-1',
+    );
+    expect(replay.duplicate, isTrue);
+    expect(replay.taskId, taskId);
+    expect(
+      workspace.threads.where((t) => t.title == 'HostChild'),
+      hasLength(1),
+    );
+
+    final sent = await SessionTools.hostSend(
+      taskId: taskId,
+      idempotencyKey: 'host-send-1',
+      message: 'host follow up',
+      cwd: app,
+    );
+    expect(sent.status, 'sent');
+    expect([
+      for (final (_, message) in thread.session.queued) message.text,
+    ], contains('host follow up'));
+    final sentAgain = await SessionTools.hostSend(
+      taskId: taskId,
+      idempotencyKey: 'host-send-1',
+      message: 'host follow up',
+      cwd: app,
+    );
+    expect(sentAgain.duplicate, isTrue);
+    expect(
+      [for (final (_, message) in thread.session.queued) message.text]
+          .where((text) => text == 'host follow up'),
+      hasLength(1),
+    );
+
+    final stopped = await SessionTools.hostStop(
+      taskId: taskId,
+      idempotencyKey: 'host-stop-1',
+      reason: 'test stop',
+      cwd: app,
+    );
+    expect(stopped.task!.phase, DeliveryPhase.cancelled);
+    await settle(thread);
+    final stoppedAgain = await SessionTools.hostStop(
+      taskId: taskId,
+      idempotencyKey: 'host-stop-1',
+      reason: 'test stop',
+      cwd: app,
+    );
+    expect(stoppedAgain.duplicate, isTrue);
+
+    final beforeThreads = workspace.threads.length;
+    final retried = await SessionTools.hostRetry(
+      taskId: taskId,
+      idempotencyKey: 'host-retry-1',
+      cwd: app,
+    );
+    expect(retried.status, 'retried');
+    final retryTask = retried.task!;
+    expect(retryTask.meta.retryOf, taskId);
+    expect(retryTask.phase, DeliveryPhase.running);
+    expect(retryTask.agentId, isNotNull);
+    expect(workspace.threads.length, beforeThreads + 1);
+    final retryThread = SessionTools.threadOf(workspace, retryTask.agentId!)!;
+    await until(
+      () => retryThread.session.isStreaming,
+      reason: 'retry child streaming',
+    );
+    final retriedAgain = await SessionTools.hostRetry(
+      taskId: taskId,
+      idempotencyKey: 'host-retry-1',
+      cwd: app,
+    );
+    expect(retriedAgain.duplicate, isTrue);
+    expect(retriedAgain.taskId, retryTask.taskId);
+    await settle(retryThread);
+    await SessionTools.syncHostTasks();
+  });
+
+  test('host send without a bound conversation fails closed and is not '
+      'recorded as sent; an autoStart:false task creates no thread', () async {
+    final ready = await SessionTools.hostStart(
+      cwd: app,
+      text: 'unbound task',
+      idempotencyKey: 'host-unbound-1',
+      autoStart: false,
+    );
+    expect(ready.task!.phase, DeliveryPhase.ready);
+    expect(workspace.threads, isEmpty);
+    await expectLater(
+      SessionTools.hostSend(
+        taskId: ready.taskId!,
+        idempotencyKey: 'unbound-send',
+        message: 'nobody listens',
+        cwd: app,
+      ),
+      throwsA(isA<OrchestrationDeliveryRejected>()),
+    );
+    await expectLater(
+      SessionTools.hostSend(
+        taskId: ready.taskId!,
+        idempotencyKey: 'unbound-send',
+        message: 'nobody listens',
+        cwd: app,
+      ),
+      throwsA(isA<OrchestrationDeliveryRejected>()),
+    );
+  });
+
+  test('model session_new/send/stop share the app TaskOrchestrator and '
+      'ResourceBudget with host entry', () async {
+    SessionToolsSetting.maxConcurrent = () => 1;
+    final boss = await lead();
+    final answer = await call('session_new', {
+      'text': 'app model task (long)',
+      'title': 'BudgetChild',
+    }, from: boss.id);
+    final child = started(answer);
+    await until(() => child.session.isStreaming, reason: 'child streaming');
+    await SessionTools.syncHostTasks();
+    final childId = SessionTools.idOf(child);
+    expect(
+      SessionTools.taskOrchestrator!.tasks().any(
+        (task) => task.agentIds.contains(childId),
+      ),
+      isTrue,
+      reason:
+          'childId=$childId tasks=${SessionTools.taskOrchestrator!.tasks().map((task) => '${task.taskId}:${task.phase.wire}:${task.agentIds}').toList()}',
+    );
+    expect(SessionTools.resourceBudget!.active, greaterThanOrEqualTo(1));
+
+    final launchesBefore = launches.length;
+    final refused = await call('session_new', {
+      'text': 'a second task',
+      'title': 'Second',
+    }, from: boss.id);
+    expect(refused, contains('active 1/1'));
+    expect(launches, hasLength(launchesBefore));
+
+    expect(
+      await call('session_stop', {'session': childId}, from: boss.id),
+      startsWith('Stopped'),
+    );
+    await SessionTools.syncHostTasks();
+    expect(
+      SessionTools.taskOrchestrator!.tasks().any(
+        (task) =>
+            task.agentIds.contains(childId) &&
+            task.phase == DeliveryPhase.cancelled,
+      ),
+      isTrue,
+    );
+    expect(SessionTools.resourceBudget!.active, 0);
+
+    await settle(child);
+    final second = started(
+      await call('session_new', {
+        'text': 'second task (quick)',
+        'title': 'Second2',
+      }, from: boss.id),
+    );
+    await settle(second);
+    await SessionTools.syncHostTasks();
   });
 }
 

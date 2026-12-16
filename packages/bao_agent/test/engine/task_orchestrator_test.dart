@@ -5,6 +5,11 @@ import 'package:bao_agent/bao_agent.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
 
+class _AllowVerifier implements TaskVerifier {
+  @override
+  Future<bool> verify(OrchestratedTask task, {String? reason}) async => true;
+}
+
 Matcher _throwsCode(String code) => throwsA(
   isA<OrchestrationError>().having((error) => error.code, 'code', code),
 );
@@ -49,6 +54,7 @@ void main() {
       sessionId: 'test-session',
       budget: resourceBudget ?? ResourceBudget(totalLimit: budget),
       clock: () => now,
+      verifier: _AllowVerifier(),
       autoRecover: autoRecover,
     );
   }
@@ -796,5 +802,216 @@ void main() {
       o.send(taskId: 'T_MISSING', idempotencyKey: 'missing-send', message: 'x'),
       OrchestrationErrorCode.taskNotFound,
     );
+  });
+
+  test('acceptance fails closed without a trusted verifier; ownership is '
+      'checked on complete/fail/startTask', () async {
+    final store = DeliveryTaskStore.openFile(
+      deliverFile,
+      sessionId: 'test-session',
+    );
+    final o = TaskOrchestrator.openFile(
+      store,
+      sessionId: 'test-session',
+      budget: ResourceBudget(totalLimit: 8),
+      clock: () => now,
+      defaultOwnerId: 'owner-a',
+      autoRecover: false,
+    );
+    await start(o, key: 'own-start', taskId: 'T_OWN', cwd: dir('own'));
+    await _throwsCodeAsync(
+      o.fail(taskId: 'T_OWN', code: 'x', requesterId: 'other'),
+      OrchestrationErrorCode.notOwned,
+    );
+    await _throwsCodeAsync(
+      o.complete(taskId: 'T_OWN', requesterId: 'other'),
+      OrchestrationErrorCode.notOwned,
+    );
+    final completed = await o.complete(
+      taskId: 'T_OWN',
+      requesterId: 'owner-a',
+      idempotencyKey: 'own-complete',
+    );
+    expect(completed.task!.phase, DeliveryPhase.verify);
+    await _throwsCodeAsync(
+      o.accept(taskId: 'T_OWN', requesterId: 'owner-a'),
+      OrchestrationErrorCode.verifierRequired,
+    );
+    // Even with accept:true, no trusted verifier means not accepted.
+    await _throwsCodeAsync(
+      o.complete(
+        taskId: 'T_OWN',
+        accept: true,
+        requesterId: 'owner-a',
+        idempotencyKey: 'own-accept',
+      ),
+      OrchestrationErrorCode.verifierRequired,
+    );
+    expect(o.task('T_OWN')!.phase, isNot(DeliveryPhase.accepted));
+
+    await start(
+      o,
+      key: 'own-ready',
+      taskId: 'T_READY',
+      cwd: dir('ready'),
+      autoStart: false,
+    );
+    await _throwsCodeAsync(
+      o.startTask(
+        'T_READY',
+        idempotencyKey: 'ready-start-other',
+        requesterId: 'other',
+      ),
+      OrchestrationErrorCode.notOwned,
+    );
+  });
+
+  test('pump enforces stale baseline and parent terminal; downstream '
+      'dependent does not block starting its dependency', () async {
+    final o = orchestrator();
+    final d = dir('pump');
+    await start(o, key: 'a-create', taskId: 'A', cwd: d, autoStart: false);
+    await start(o, key: 'b-create', taskId: 'B', cwd: d, dependencies: ['A']);
+    final startedA = await o.startTask('A', idempotencyKey: 'a-start');
+    expect(startedA.task!.phase, DeliveryPhase.running);
+    expect(o.task('B')!.phase, DeliveryPhase.ready);
+    File(p.join(d, 'changed.txt')).writeAsStringSync('new');
+    expect(o.checkBaseline('B'), isNotNull);
+    await o.complete(taskId: 'A', accept: true, idempotencyKey: 'a-accept');
+    final b = o.task('B')!;
+    expect(b.phase, DeliveryPhase.failed);
+    expect(b.finalReason, contains('stale_baseline'));
+
+    // Failed parent propagates explicitly to its child and pump refuses it.
+    await start(o, key: 'parent-start', taskId: 'P', cwd: dir('parent'));
+    await start(
+      o,
+      key: 'child-start',
+      taskId: 'C',
+      cwd: dir('child'),
+      parentTaskId: 'P',
+      autoStart: false,
+    );
+    await o.fail(
+      taskId: 'P',
+      code: 'boom',
+      reason: 'parent broke',
+      idempotencyKey: 'parent-fail',
+    );
+    expect(o.task('C')!.phase, DeliveryPhase.failed);
+    expect(o.task('C')!.finalReason, contains('parent_failed'));
+  });
+
+  test('kind cap is not bypassed by sharing a resourceKey lease', () async {
+    final budget = ResourceBudget(
+      totalLimit: 4,
+      kindLimits: {'task': 1, 'subagent': 2},
+    );
+    final o = TaskOrchestrator.openFile(
+      DeliveryTaskStore.openFile(deliverFile, sessionId: 'test-session'),
+      sessionId: 'test-session',
+      budget: budget,
+      clock: () => now,
+      verifier: _AllowVerifier(),
+      autoRecover: false,
+    );
+    await start(o, key: 't1', taskId: 'T1', cwd: dir('t1'));
+    await start(o, key: 't2c', taskId: 'T2', cwd: dir('t2'), autoStart: false);
+    final pre = budget.tryAcquire(
+      kind: 'subagent',
+      ownerId: 'test-session',
+      resourceKey: 'task:T2',
+    );
+    expect(pre, isNotNull);
+    final started = await o.startTask('T2', idempotencyKey: 't2s');
+    expect(started.task!.phase, DeliveryPhase.ready);
+    expect(started.status, 'queued');
+    expect(budget.countOfKind('task'), 1);
+    pre!.release();
+    await o.stop(taskId: 'T2', idempotencyKey: 't2-stop');
+    await o.stop(taskId: 'T1', idempotencyKey: 't1-stop');
+  });
+
+  test('concurrent permission waits keep the task parked until every waiter '
+      'answers; indeterminate send is not retried', () async {
+    final o = orchestrator();
+    await start(o, key: 'w', taskId: 'T_W', cwd: dir('w'));
+    expect(o.markWaitingInput('T_W', 'permission:Read'), isTrue);
+    expect(o.markWaitingInput('T_W', 'permission:Edit'), isTrue);
+    expect(o.task('T_W')!.waitingCount, 2);
+    expect(o.resumeInput('T_W'), isTrue);
+    expect(o.task('T_W')!.phase, DeliveryPhase.waitingInput);
+    expect(o.resumeInput('T_W'), isTrue);
+    expect(o.task('T_W')!.phase, DeliveryPhase.running);
+
+    var deliveries = 0;
+    await expectLater(
+      o.send(
+        taskId: 'T_W',
+        idempotencyKey: 'send-once',
+        message: 'hello',
+        deliver: (_, _) async {
+          deliveries++;
+          throw StateError('side effect uncertain');
+        },
+      ),
+      throwsA(isA<StateError>()),
+    );
+    expect(deliveries, 1);
+    await _throwsCodeAsync(
+      o.send(
+        taskId: 'T_W',
+        idempotencyKey: 'send-once',
+        message: 'hello',
+        deliver: (_, _) async => deliveries++,
+      ),
+      OrchestrationErrorCode.deliveryIndeterminate,
+    );
+    expect(deliveries, 1);
+  });
+
+  test('crash-adopted retry is scheduled instead of staying ready', () async {
+    final store = DeliveryTaskStore.openFile(
+      deliverFile,
+      sessionId: 'test-session',
+    );
+    final o = TaskOrchestrator.openFile(
+      store,
+      sessionId: 'test-session',
+      budget: ResourceBudget(totalLimit: 8),
+      clock: () => now,
+      verifier: _AllowVerifier(),
+      autoRecover: false,
+    );
+    final d = dir('r');
+    await start(o, key: 'r-start', taskId: 'T_RETRY', cwd: d);
+    await o.fail(
+      taskId: 'T_RETRY',
+      code: 'boom',
+      reason: 'failed',
+      idempotencyKey: 'r-fail',
+    );
+    final original = store.task('T_RETRY')!;
+    store.createTask(
+      acceptanceCriteria: original.acceptanceCriteria,
+      userWords: original.userWords,
+      idempotencyKey: 'orch:retry:adv9-retry',
+      actor: DeliveryActor.host,
+      sessionId: 'test-session',
+      taskId: 'T_RETRY_retry_2',
+      dependencies: original.dependencies,
+      origin: 'orchestrator_retry',
+      baseline: original.baseline,
+      worktree: original.worktree,
+      cwd: d,
+    );
+    final retried = await o.retry(
+      taskId: 'T_RETRY',
+      idempotencyKey: 'adv9-retry',
+      cwd: d,
+    );
+    expect(retried.status, 'retried');
+    expect(retried.task!.taskId, 'T_RETRY_retry_2');
+    expect(retried.task!.phase, DeliveryPhase.running);
   });
 }

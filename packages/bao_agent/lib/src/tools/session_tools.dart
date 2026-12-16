@@ -430,6 +430,7 @@ class HostSessionTools {
     int? maxAttempts,
     bool checkConflicts = true,
     bool autoStart = true,
+    bool awaitLaunch = true,
     String? origin,
     Future<void> Function(OrchestratedTask task, CancelToken cancel)? launch,
   }) => orchestrator.start(
@@ -450,6 +451,7 @@ class HostSessionTools {
     maxAttempts: maxAttempts,
     checkConflicts: checkConflicts,
     autoStart: autoStart,
+    awaitLaunch: awaitLaunch,
     origin: origin,
     launch: launch ?? launcher,
   );
@@ -457,10 +459,13 @@ class HostSessionTools {
   Future<OrchestrationResult> startExisting(
     String taskId, {
     required String idempotencyKey,
+    bool awaitLaunch = true,
     Future<void> Function(OrchestratedTask task, CancelToken cancel)? launch,
   }) => orchestrator.startTask(
     taskId,
     idempotencyKey: idempotencyKey,
+    requesterId: ownerId,
+    awaitLaunch: awaitLaunch,
     launch: launch ?? launcher,
   );
 
@@ -468,11 +473,13 @@ class HostSessionTools {
     required String taskId,
     required String idempotencyKey,
     required String message,
+    String? requesterId,
     Future<void> Function(OrchestratedTask task, String message)? deliver,
   }) => orchestrator.send(
     taskId: taskId,
     idempotencyKey: idempotencyKey,
     message: message,
+    requesterId: requesterId ?? ownerId,
     deliver: deliver ?? sender,
   );
 
@@ -508,6 +515,8 @@ class HostSessionTools {
     String? cwd,
     DeliveryBaseline? baseline,
     Duration? timeout,
+    bool awaitLaunch = true,
+    Future<void> Function(OrchestratedTask task, CancelToken cancel)? launch,
   }) => orchestrator.retry(
     taskId: taskId,
     idempotencyKey: idempotencyKey,
@@ -515,6 +524,8 @@ class HostSessionTools {
     cwd: cwd,
     baseline: baseline,
     timeout: timeout,
+    awaitLaunch: awaitLaunch,
+    launch: launch ?? launcher,
   );
 
   Future<OrchestrationResult> complete({
@@ -523,6 +534,7 @@ class HostSessionTools {
     bool accept = false,
     String? reason,
     String? summary,
+    String? requesterId,
     List<DeliveryEvidenceRef> evidenceRefs = const [],
   }) => orchestrator.complete(
     taskId: taskId,
@@ -530,6 +542,7 @@ class HostSessionTools {
     accept: accept,
     reason: reason,
     summary: summary,
+    requesterId: requesterId ?? ownerId,
     evidenceRefs: evidenceRefs,
   );
 
@@ -538,11 +551,13 @@ class HostSessionTools {
     required String code,
     String reason = '',
     String? idempotencyKey,
+    String? requesterId,
   }) => orchestrator.fail(
     taskId: taskId,
     code: code,
     reason: reason,
     idempotencyKey: idempotencyKey,
+    requesterId: requesterId ?? ownerId,
   );
 
   OrchestratedTask? task(String taskId) => orchestrator.task(taskId);

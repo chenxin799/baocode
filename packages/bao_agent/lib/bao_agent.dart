@@ -64,6 +64,7 @@ export 'src/engine/resource_budget.dart'
 export 'src/engine/task_orchestrator.dart'
     show
         OrchestratedTask,
+        OrchestrationDeliveryRejected,
         OrchestrationError,
         OrchestrationErrorCode,
         OrchestrationFailureCode,
@@ -71,7 +72,8 @@ export 'src/engine/task_orchestrator.dart'
         OrchestrationRecoveryReport,
         OrchestrationResult,
         OrchestrationTree,
-        TaskOrchestrator;
+        TaskOrchestrator,
+        TaskVerifier;
 export 'src/engine/session_store.dart' show SessionStore, agentVersion;
 export 'src/prompts/system_prompt.dart' show defaultCoreSystemPrompt;
 export 'src/tools/file_index.dart' show FileIndex;

@@ -62,6 +62,9 @@ abstract final class OrchestrationErrorCode {
   static const storeTooLarge = 'store_too_large';
   static const illegalTransition = 'illegal_transition';
   static const waitingInput = 'waiting_input';
+  static const verifierRequired = 'verifier_required';
+  static const deliveryIndeterminate = 'delivery_indeterminate';
+  static const stateError = 'state_error';
 }
 
 /// Stable failure codes recorded in metadata and `finalReason`.
@@ -74,6 +77,9 @@ abstract final class OrchestrationFailureCode {
   static const dependencyCancelled = 'dependency_cancelled';
   static const staleBaseline = 'stale_baseline';
   static const parentCancelled = 'parent_cancelled';
+  static const parentFailed = 'parent_failed';
+  static const stateError = 'state_error';
+  static const verificationRejected = 'verification_rejected';
   static const completionRejected = 'completion_rejected';
   static const stopped = 'stopped';
   static const modelError = 'model_error';
@@ -89,6 +95,27 @@ class OrchestrationError implements Exception {
 
   @override
   String toString() => 'OrchestrationError($code): $message';
+}
+
+/// Delivered work was explicitly refused before any side effect (for
+/// example, no live receiver is bound). The send operation is not
+/// recorded as consumed, so the same idempotency key may be retried once a
+/// receiver is available.
+class OrchestrationDeliveryRejected implements Exception {
+  const OrchestrationDeliveryRejected(this.message);
+
+  final String message;
+
+  @override
+  String toString() => 'OrchestrationDeliveryRejected: $message';
+}
+
+/// Trusted verification port for settling a task from `verify` to
+/// `accepted`. AC4 does not implement AC2's authorization/evidence checks:
+/// production orchestrators have no verifier and fail closed; AC2 plugs in
+/// here, and tests may inject a fixture.
+abstract interface class TaskVerifier {
+  Future<bool> verify(OrchestratedTask task, {String? reason});
 }
 
 /// Where an orchestrated task's run stands in its dependency graph, as
@@ -107,8 +134,12 @@ class OrchestratedTask {
   String get ownerId => meta.ownerId;
   List<String> get files => meta.files;
   String get worktreeRoot => meta.worktreeRoot;
-  String? get agentId => meta.agentId;
-  String? get backgroundTaskId => meta.backgroundTaskId;
+  String? get agentId => meta.agentIds.isEmpty ? null : meta.agentIds.last;
+  String? get backgroundTaskId =>
+      meta.backgroundTaskIds.isEmpty ? null : meta.backgroundTaskIds.last;
+  List<String> get agentIds => meta.agentIds;
+  List<String> get backgroundTaskIds => meta.backgroundTaskIds;
+  int get waitingCount => meta.waitingCount;
   int get attempt => meta.attempt;
   int get maxAttempts => meta.maxAttempts;
   String? get cancelReason => task.cancelReason;
@@ -137,6 +168,10 @@ class OrchestratedTask {
     'maxAttempts': maxAttempts,
     'waitingInput': waitingInput,
     if (meta.waitingReason != null) 'waitingReason': meta.waitingReason,
+    'waitingCount': meta.waitingCount,
+    if (meta.agentIds.isNotEmpty) 'agentIds': meta.agentIds,
+    if (meta.backgroundTaskIds.isNotEmpty)
+      'backgroundTaskIds': meta.backgroundTaskIds,
     if (task.cancelReason != null) 'cancelReason': task.cancelReason,
     if (task.finalReason != null) 'finalReason': task.finalReason,
     if (meta.lastFailureCode != null) 'lastFailureCode': meta.lastFailureCode,
@@ -277,8 +312,10 @@ class OrchestrationMeta {
     this.remainingMs,
     this.waitingReason,
     this.waitSeq = 0,
-    this.agentId,
-    this.backgroundTaskId,
+    this.waitingCount = 0,
+    this.enforceConflicts = true,
+    this.agentIds = const [],
+    this.backgroundTaskIds = const [],
     this.attempt = 1,
     this.maxAttempts = 3,
     this.lastFailureCode,
@@ -304,8 +341,23 @@ class OrchestrationMeta {
   final int? remainingMs;
   final String? waitingReason;
   final int waitSeq;
-  final String? agentId;
-  final String? backgroundTaskId;
+
+  /// How many permission/question waits are currently parked. The task
+  /// resumes only when the last one answers.
+  final int waitingCount;
+
+  /// Whether start/pump enforce shared-worktree/file conflicts. App
+  /// conversation handoffs and linked subagent children set this false
+  /// (their shared project is intentional); delivery tasks default true.
+  final bool enforceConflicts;
+
+  /// Every agent (subagent) bound to this task; several may work on the
+  /// same task at once, and all are cancelled or messaged together.
+  final List<String> agentIds;
+
+  /// Every background task bound to this task (shells and agents).
+  final List<String> backgroundTaskIds;
+
   final int attempt;
   final int maxAttempts;
   final String? lastFailureCode;
@@ -332,10 +384,10 @@ class OrchestrationMeta {
     String? waitingReason,
     bool clearWaiting = false,
     int? waitSeq,
-    String? agentId,
-    bool clearAgent = false,
-    String? backgroundTaskId,
-    bool clearBackgroundTask = false,
+    int? waitingCount,
+    bool? enforceConflicts,
+    List<String>? agentIds,
+    List<String>? backgroundTaskIds,
     int? attempt,
     int? maxAttempts,
     String? lastFailureCode,
@@ -358,10 +410,10 @@ class OrchestrationMeta {
     remainingMs: clearRemaining ? null : (remainingMs ?? this.remainingMs),
     waitingReason: clearWaiting ? null : (waitingReason ?? this.waitingReason),
     waitSeq: waitSeq ?? this.waitSeq,
-    agentId: clearAgent ? null : (agentId ?? this.agentId),
-    backgroundTaskId: clearBackgroundTask
-        ? null
-        : (backgroundTaskId ?? this.backgroundTaskId),
+    waitingCount: waitingCount ?? this.waitingCount,
+    enforceConflicts: enforceConflicts ?? this.enforceConflicts,
+    agentIds: agentIds ?? this.agentIds,
+    backgroundTaskIds: backgroundTaskIds ?? this.backgroundTaskIds,
     attempt: attempt ?? this.attempt,
     maxAttempts: maxAttempts ?? this.maxAttempts,
     lastFailureCode: lastFailureCode ?? this.lastFailureCode,
@@ -387,8 +439,10 @@ class OrchestrationMeta {
     if (remainingMs != null) 'remainingMs': remainingMs,
     if (waitingReason != null) 'waitingReason': waitingReason,
     'waitSeq': waitSeq,
-    if (agentId != null) 'agentId': agentId,
-    if (backgroundTaskId != null) 'backgroundTaskId': backgroundTaskId,
+    'waitingCount': waitingCount,
+    if (!enforceConflicts) 'enforceConflicts': false,
+    if (agentIds.isNotEmpty) 'agentIds': agentIds,
+    if (backgroundTaskIds.isNotEmpty) 'backgroundTaskIds': backgroundTaskIds,
     'attempt': attempt,
     'maxAttempts': maxAttempts,
     if (lastFailureCode != null) 'lastFailureCode': lastFailureCode,
@@ -424,6 +478,21 @@ class OrchestrationMeta {
         if (file is String) files.add(file);
       }
     }
+    List<String> idList(Object? raw, Object? legacy) {
+      final out = <String>[];
+      if (raw is List) {
+        for (final item in raw) {
+          if (item is String && item.isNotEmpty && !out.contains(item)) {
+            out.add(item);
+          }
+        }
+      }
+      final old = asText(legacy);
+      if (out.isEmpty && old != null && old.isNotEmpty) out.add(old);
+      return out;
+    }
+
+    final waitingReason = asText(map['waitingReason']);
     return OrchestrationMeta(
       taskId: taskId,
       parentTaskId: asText(map['parentTaskId']),
@@ -438,10 +507,16 @@ class OrchestrationMeta {
       timeoutMs: asInt(map['timeoutMs']),
       deadlineAt: asInt(map['deadlineAt']),
       remainingMs: asInt(map['remainingMs']),
-      waitingReason: asText(map['waitingReason']),
+      waitingReason: waitingReason,
       waitSeq: asInt(map['waitSeq']) ?? 0,
-      agentId: asText(map['agentId']),
-      backgroundTaskId: asText(map['backgroundTaskId']),
+      waitingCount:
+          asInt(map['waitingCount']) ?? (waitingReason == null ? 0 : 1),
+      enforceConflicts: map['enforceConflicts'] != false,
+      agentIds: idList(map['agentIds'], map['agentId']),
+      backgroundTaskIds: idList(
+        map['backgroundTaskIds'],
+        map['backgroundTaskId'],
+      ),
       attempt: asInt(map['attempt']) ?? 1,
       maxAttempts: asInt(map['maxAttempts']) ?? 3,
       lastFailureCode: asText(map['lastFailureCode']),
@@ -519,6 +594,7 @@ class TaskOrchestrator {
     ResourceBudget? budget,
     DateTime Function()? clock,
     String? defaultOwnerId,
+    this.verifier,
     bool autoRecover = true,
   }) : sessionId = sessionId ?? store.sessionId,
        file = file ?? orchestrationFileFor(store.file),
@@ -535,6 +611,7 @@ class TaskOrchestrator {
     AgentSession session, {
     ResourceBudget? budget,
     DateTime Function()? clock,
+    TaskVerifier? verifier,
     bool autoRecover = true,
   }) => TaskOrchestrator(
     store: DeliveryTaskStore.forSession(session),
@@ -542,6 +619,7 @@ class TaskOrchestrator {
     budget: budget ?? session.resourceBudget,
     clock: clock,
     defaultOwnerId: session.sessionId,
+    verifier: verifier,
     autoRecover: autoRecover,
   );
 
@@ -553,6 +631,7 @@ class TaskOrchestrator {
     ResourceBudget? budget,
     DateTime Function()? clock,
     String? defaultOwnerId,
+    TaskVerifier? verifier,
     bool autoRecover = true,
   }) => TaskOrchestrator(
     store: store,
@@ -561,6 +640,7 @@ class TaskOrchestrator {
     budget: budget,
     clock: clock,
     defaultOwnerId: defaultOwnerId,
+    verifier: verifier,
     autoRecover: autoRecover,
   );
 
@@ -571,11 +651,17 @@ class TaskOrchestrator {
   final DateTime Function() clock;
   final String defaultOwnerId;
 
+  /// Trusted verification port; null in production until AC2 plugs in, in
+  /// which case acceptance fails closed (`verifier_required`).
+  TaskVerifier? verifier;
+
   final Map<String, ResourceLease> _leases = {};
   final Map<String, CancelToken> _tokens = {};
   final Map<String, Future<void> Function(OrchestratedTask, CancelToken)>
   _launchers = {};
-  final Map<String, void Function(String reason)> _cancelHandlers = {};
+  final Map<String, Map<int, void Function(String reason)>> _cancelHandlers =
+      {};
+  int _cancelHandlerSeq = 0;
   final Map<String, _PendingOperation> _inFlight = {};
   final Set<String> _notifiedCancel = {};
   int _tmpCounter = 0;
@@ -705,7 +791,11 @@ class TaskOrchestrator {
 
   /// Reports a file/worktree conflict between [files] in [worktreeRoot]
   /// and an existing active task, ignoring tasks that are dependency- or
-  /// parent/child-related.
+  /// parent/child-related. Detection is limited to explicit declared file
+  /// scopes and worktree roots (plus dependency/parent links): undeclared
+  /// concurrent writes are not attributed here (AC3 is not assumed), and a
+  /// task created with `checkConflicts:false` (app conversation handoffs,
+  /// parallel sibling subagents) opts out explicitly.
   String? checkConflicts({
     required String worktreeRoot,
     required List<String> files,
@@ -723,11 +813,18 @@ class TaskOrchestrator {
           _isAncestorParent(other.taskId, parentTaskId, all)) {
         continue;
       }
+      // A task below this one in the parent tree (or one that depends on
+      // this task) is sequential, not a concurrent conflict: remember the
+      // downstream dependent is also waiting on this task to finish.
+      if (ignoreTaskId != null &&
+          _isAncestorParent(ignoreTaskId, other.taskId, all)) {
+        continue;
+      }
       if (_relatedDependencies(
         dependencies,
         other.taskId,
         all,
-        ignoreTaskId: ignoreTaskId,
+        proposedTaskId: ignoreTaskId,
       )) {
         continue;
       }
@@ -793,6 +890,7 @@ class TaskOrchestrator {
     int? maxAttempts,
     bool checkConflicts = true,
     bool autoStart = true,
+    bool awaitLaunch = false,
     String? origin,
     Future<void> Function(OrchestratedTask, CancelToken)? launch,
   }) async {
@@ -809,6 +907,14 @@ class TaskOrchestrator {
       'ownerId': chosenOwner,
       'cwd': cwd,
       'timeoutMs': timeout?.inMilliseconds,
+      'checkConflicts': checkConflicts,
+      'autoStart': autoStart,
+      'origin': origin,
+      'baseline': _baselineFingerprint(baseline),
+      'worktree': worktree?.toJson(),
+      'repairBudget': repairBudget?.toJson(),
+      'deployBudget': deployBudget?.toJson(),
+      'maxAttempts': maxAttempts,
     });
     return _singleFlight(key, 'start', fingerprint, () async {
       final replay = _replayOperation(key, 'start', fingerprint);
@@ -827,6 +933,8 @@ class TaskOrchestrator {
           fingerprint: fingerprint,
           launch: launch,
           checkBaselineNow: true,
+          requesterId: chosenOwner,
+          awaitLaunch: awaitLaunch,
         );
       }
 
@@ -848,6 +956,8 @@ class TaskOrchestrator {
           fingerprint: fingerprint,
           launch: launch,
           checkBaselineNow: true,
+          requesterId: chosenOwner,
+          awaitLaunch: awaitLaunch,
         );
       }
       final deps = <String>[];
@@ -999,6 +1109,7 @@ class TaskOrchestrator {
         worktreeRoot: root,
         worktreeVersion: effectiveWorktree.version,
         capturedBaseline: baseline == null,
+        enforceConflicts: checkConflicts,
         timeoutMs: timeout?.inMilliseconds,
         attempt: 1,
         maxAttempts:
@@ -1032,6 +1143,7 @@ class TaskOrchestrator {
         fingerprint: fingerprint,
         createdTask: !write.duplicate,
         writeDuplicate: write.duplicate,
+        awaitLaunch: awaitLaunch,
       );
     });
   }
@@ -1042,12 +1154,16 @@ class TaskOrchestrator {
   Future<OrchestrationResult> startTask(
     String taskId, {
     required String idempotencyKey,
+    String? requesterId,
+    bool awaitLaunch = false,
     Future<void> Function(OrchestratedTask, CancelToken)? launch,
   }) async {
     final key = _requireKey(idempotencyKey);
     final fingerprint = _fingerprint({
       'op': 'start_existing',
       'taskId': taskId,
+      'requesterId': requesterId ?? defaultOwnerId,
+      'awaitLaunch': awaitLaunch,
     });
     return _singleFlight(key, 'start', fingerprint, () async {
       final replay = _replayOperation(key, 'start', fingerprint);
@@ -1059,6 +1175,8 @@ class TaskOrchestrator {
         fingerprint: fingerprint,
         launch: launch,
         checkBaselineNow: true,
+        requesterId: requesterId ?? defaultOwnerId,
+        awaitLaunch: awaitLaunch,
       );
     });
   }
@@ -1070,6 +1188,8 @@ class TaskOrchestrator {
     required String fingerprint,
     Future<void> Function(OrchestratedTask, CancelToken)? launch,
     required bool checkBaselineNow,
+    required String requesterId,
+    bool awaitLaunch = false,
   }) async {
     var existing = store.task(taskId);
     if (existing == null) {
@@ -1080,9 +1200,16 @@ class TaskOrchestrator {
     }
     final state = _readState();
     final currentMeta = state.tasks[taskId] ?? _synthesizeMeta(existing);
-    if (currentMeta.ownerId != defaultOwnerId) {
-      // Host operations run as the orchestrator's owner; a task created by
-      // another owner needs that owner to start it.
+    if (currentMeta.ownerId != requesterId) {
+      throw OrchestrationError(
+        OrchestrationErrorCode.notOwned,
+        'task $taskId belongs to ${currentMeta.ownerId}, not $requesterId',
+        details: {
+          'taskId': taskId,
+          'ownerId': currentMeta.ownerId,
+          'requesterId': requesterId,
+        },
+      );
     }
     if (launch != null) _launchers[taskId] = launch;
     switch (existing.phase) {
@@ -1151,7 +1278,7 @@ class TaskOrchestrator {
           taskId,
           code: parent.phase == DeliveryPhase.cancelled
               ? OrchestrationFailureCode.parentCancelled
-              : OrchestrationFailureCode.dependencyFailed,
+              : OrchestrationFailureCode.parentFailed,
           reason: 'parent task $parentId is ${parent.phase.wire}',
           propagate: true,
         );
@@ -1173,6 +1300,7 @@ class TaskOrchestrator {
       createdTask: false,
       writeDuplicate: false,
       checkBaselineNow: checkBaselineNow,
+      awaitLaunch: awaitLaunch,
     );
   }
 
@@ -1184,6 +1312,7 @@ class TaskOrchestrator {
     required bool createdTask,
     required bool writeDuplicate,
     bool checkBaselineNow = true,
+    bool awaitLaunch = false,
   }) async {
     final view = store.load();
     final byId = {for (final task in view.taskList) task.taskId: task};
@@ -1207,6 +1336,28 @@ class TaskOrchestrator {
       return result;
     }
 
+    final meta = _readState().tasks[taskId] ?? _synthesizeMeta(delivery);
+    if (meta.parentTaskId case final parentId?) {
+      final parent = byId[parentId];
+      if (parent != null && parent.isTerminal) {
+        final failed = await _failTaskInternal(
+          taskId,
+          code: parent.phase == DeliveryPhase.cancelled
+              ? OrchestrationFailureCode.parentCancelled
+              : OrchestrationFailureCode.parentFailed,
+          reason: 'parent task $parentId is ${parent.phase.wire}',
+          propagate: true,
+        );
+        _recordOperation(
+          key: key,
+          operation: operation,
+          fingerprint: fingerprint,
+          taskId: taskId,
+          result: failed.toJson(),
+        );
+        return failed;
+      }
+    }
     // Dependencies: failed/cancelled propagate; pending/missing wait.
     for (final depId in delivery.dependencies) {
       final dep = byId[depId];
@@ -1276,30 +1427,33 @@ class TaskOrchestrator {
         return failed;
       }
     }
-    // Conflicts may have appeared since creation.
-    try {
-      checkConflicts(
-        worktreeRoot: currentMeta.worktreeRoot,
-        files: currentMeta.files,
-        dependencies: delivery.dependencies,
-        parentTaskId: currentMeta.parentTaskId,
-        ignoreTaskId: taskId,
-      );
-    } on OrchestrationError catch (error) {
-      final failed = await _failTaskInternal(
-        taskId,
-        code: error.code,
-        reason: error.message,
-        propagate: true,
-      );
-      _recordOperation(
-        key: key,
-        operation: operation,
-        fingerprint: fingerprint,
-        taskId: taskId,
-        result: failed.toJson(),
-      );
-      return failed;
+    // Conflicts may have appeared since creation (unless this task's scope
+    // explicitly opts out, e.g. conversation handoffs/parallel siblings).
+    if (currentMeta.enforceConflicts) {
+      try {
+        checkConflicts(
+          worktreeRoot: currentMeta.worktreeRoot,
+          files: currentMeta.files,
+          dependencies: delivery.dependencies,
+          parentTaskId: currentMeta.parentTaskId,
+          ignoreTaskId: taskId,
+        );
+      } on OrchestrationError catch (error) {
+        final failed = await _failTaskInternal(
+          taskId,
+          code: error.code,
+          reason: error.message,
+          propagate: true,
+        );
+        _recordOperation(
+          key: key,
+          operation: operation,
+          fingerprint: fingerprint,
+          taskId: taskId,
+          result: failed.toJson(),
+        );
+        return failed;
+      }
     }
 
     // Unified resource budget: one slot per task (resource key) shared
@@ -1333,22 +1487,29 @@ class TaskOrchestrator {
     final deadline = currentMeta.timeoutMs == null
         ? null
         : clock().millisecondsSinceEpoch + currentMeta.timeoutMs!;
-    final write = store.transition(
-      taskId: taskId,
-      to: DeliveryPhase.running,
-      actor: DeliveryActor.host,
-      idempotencyKey: 'orch:start:$taskId',
-      reason: 'orchestration start',
-    );
-    _saveMeta(
-      currentMeta.copyWith(
-        deadlineAt: deadline,
-        clearRemaining: true,
-        clearWaiting: true,
-        updatedAt: now,
-      ),
-    );
-    final result = OrchestrationResult(
+    DeliveryTaskWriteResult write;
+    var keepLease = false;
+    try {
+      write = store.transition(
+        taskId: taskId,
+        to: DeliveryPhase.running,
+        actor: DeliveryActor.host,
+        idempotencyKey: 'orch:start:$taskId',
+        reason: 'orchestration start',
+      );
+      _saveMeta(
+        currentMeta.copyWith(
+          deadlineAt: deadline,
+          clearRemaining: true,
+          clearWaiting: true,
+          updatedAt: now,
+        ),
+      );
+      keepLease = true;
+    } finally {
+      if (!keepLease) _releaseLease(taskId);
+    }
+    var result = OrchestrationResult(
       operation: operation,
       status: 'started',
       task: _view(taskId),
@@ -1362,7 +1523,32 @@ class TaskOrchestrator {
       taskId: taskId,
       result: result.toJson(),
     );
-    _invokeLauncher(taskId);
+    if (awaitLaunch) {
+      await _invokeLauncher(taskId);
+      final after = _view(taskId);
+      if (after != null && after.isTerminal) {
+        result = OrchestrationResult(
+          operation: operation,
+          status: after.phase.wire,
+          task: after,
+          duplicate: result.duplicate,
+          eventId: result.eventId,
+          message: after.finalReason,
+        );
+      } else if (after != null) {
+        result = OrchestrationResult(
+          operation: operation,
+          status: result.status,
+          task: after,
+          duplicate: result.duplicate,
+          eventId: result.eventId,
+          message: result.message,
+          details: result.details,
+        );
+      }
+    } else {
+      unawaited(_invokeLauncher(taskId));
+    }
     return result;
   }
 
@@ -1376,6 +1562,7 @@ class TaskOrchestrator {
     required String taskId,
     required String idempotencyKey,
     required String message,
+    String? requesterId,
     Future<void> Function(OrchestratedTask task, String message)? deliver,
   }) async {
     final key = _requireKey(idempotencyKey);
@@ -1383,6 +1570,7 @@ class TaskOrchestrator {
       'op': 'send',
       'taskId': taskId,
       'message': message,
+      'requesterId': requesterId ?? defaultOwnerId,
     });
     return _singleFlight(key, 'send', fingerprint, () async {
       final replay = _replayOperation(key, 'send', fingerprint);
@@ -1392,6 +1580,18 @@ class TaskOrchestrator {
         throw OrchestrationError(
           OrchestrationErrorCode.taskNotFound,
           'task $taskId does not exist',
+        );
+      }
+      final requester = requesterId ?? defaultOwnerId;
+      if (view.ownerId != requester) {
+        throw OrchestrationError(
+          OrchestrationErrorCode.notOwned,
+          'task $taskId belongs to ${view.ownerId}, not $requester',
+          details: {
+            'taskId': taskId,
+            'ownerId': view.ownerId,
+            'requesterId': requester,
+          },
         );
       }
       if (view.isTerminal) {
@@ -1418,7 +1618,46 @@ class TaskOrchestrator {
         );
         return result;
       }
-      if (deliver != null) await deliver(view, message);
+      if (deliver != null) {
+        // Record the attempt before any side effect. A crash or a failure
+        // after delivery starts leaves the receipt indeterminate, so the
+        // same key never delivers a second time; an explicit
+        // [OrchestrationDeliveryRejected] proves nothing was sent and
+        // removes the receipt so a later retry may deliver.
+        _recordOperation(
+          key: key,
+          operation: 'send',
+          fingerprint: fingerprint,
+          taskId: taskId,
+          result: {
+            'operation': 'send',
+            'status': 'delivering',
+            'duplicate': false,
+            'taskId': taskId,
+          },
+        );
+        try {
+          await deliver(view, message);
+        } on OrchestrationDeliveryRejected {
+          _deleteOperation(key);
+          rethrow;
+        } on Object catch (error) {
+          _recordOperation(
+            key: key,
+            operation: 'send',
+            fingerprint: fingerprint,
+            taskId: taskId,
+            result: {
+              'operation': 'send',
+              'status': 'delivery_indeterminate',
+              'duplicate': false,
+              'taskId': taskId,
+              'message': '$error',
+            },
+          );
+          rethrow;
+        }
+      }
       final result = OrchestrationResult(
         operation: 'send',
         status: 'sent',
@@ -1498,11 +1737,14 @@ class TaskOrchestrator {
         );
         return result;
       }
-      final cancelledIds = <String>[taskId];
       final children = cascadeChildren
           ? _descendantTaskIds(taskId)
           : const <String>[];
-      cancelledIds.addAll(children);
+      // Children (deepest first) are cancelled before the parent, and
+      // dependents are propagated only after every owned descendant is
+      // already explicitly cancelled: a child that also depends on its
+      // parent must end as parent_cancelled, not dependency_cancelled.
+      final cancelledIds = <String>[...children.reversed, taskId];
       String? eventId;
       for (final id in cancelledIds) {
         final current = _view(id);
@@ -1533,9 +1775,10 @@ class TaskOrchestrator {
               _synthesizeMeta(write.task),
         );
         _cancelBoundWork(id, why);
+      }
+      for (final id in cancelledIds) {
         await _propagateDependents(id, cancelled: true);
       }
-      await _propagateDependents(taskId, cancelled: true);
       final result = OrchestrationResult(
         operation: 'stop',
         status: 'cancelled',
@@ -1572,12 +1815,18 @@ class TaskOrchestrator {
     String? cwd,
     DeliveryBaseline? baseline,
     Duration? timeout,
+    bool awaitLaunch = false,
+    Future<void> Function(OrchestratedTask, CancelToken)? launch,
   }) async {
     final key = _requireKey(idempotencyKey);
     final fingerprint = _fingerprint({
       'op': 'retry',
       'taskId': taskId,
       'ownerId': ownerId ?? defaultOwnerId,
+      'cwd': cwd,
+      'baseline': _baselineFingerprint(baseline),
+      'timeoutMs': timeout?.inMilliseconds,
+      'awaitLaunch': awaitLaunch,
     });
     return _singleFlight(key, 'retry', fingerprint, () async {
       final replay = _replayOperation(key, 'retry', fingerprint);
@@ -1620,12 +1869,76 @@ class TaskOrchestrator {
       final retryId = '${taskId}_retry_$attempt';
       final storeView = store.load();
       _rejectUntrusted(storeView);
+      final rootId = original.meta.rootTaskId ?? taskId;
+      final effectiveCwd = cwd ?? original.meta.cwd;
       final existing = storeView.tasks[retryId];
       if (existing != null) {
-        // Crash between task creation and operation receipt: adopt it.
-        final view =
-            _view(retryId) ??
-            OrchestratedTask(task: existing, meta: _synthesizeMeta(existing));
+        // Crash between task creation and operation receipt: adopt it and
+        // drive it through scheduling instead of leaving it stuck ready.
+        var meta = _readState().tasks[retryId];
+        if (meta == null) {
+          meta = OrchestrationMeta(
+            taskId: retryId,
+            parentTaskId: original.parentTaskId,
+            retryOf: taskId,
+            rootTaskId: rootId,
+            ownerId: original.ownerId,
+            files: original.files,
+            cwd: effectiveCwd,
+            worktreeRoot: original.meta.worktreeRoot,
+            worktreeVersion: original.task.worktree.version,
+            capturedBaseline: original.meta.capturedBaseline,
+            enforceConflicts: original.meta.enforceConflicts,
+            timeoutMs: original.meta.timeoutMs,
+            attempt: attempt,
+            maxAttempts: original.maxAttempts,
+            createdAt: existing.createdAt,
+            updatedAt: nowIso(),
+          );
+          _saveMeta(meta);
+        }
+        if (launch != null) _launchers[retryId] = launch;
+        if (existing.phase == DeliveryPhase.ready ||
+            existing.phase == DeliveryPhase.draft) {
+          final scheduled = await _scheduleAndStart(
+            retryId,
+            operation: 'retry',
+            key: key,
+            fingerprint: fingerprint,
+            createdTask: false,
+            writeDuplicate: true,
+            awaitLaunch: awaitLaunch,
+          );
+          final result = OrchestrationResult(
+            operation: 'retry',
+            status:
+                scheduled.status == 'started' ||
+                    scheduled.status == 'queued' ||
+                    scheduled.status == 'waiting' ||
+                    scheduled.status == 'failed'
+                ? 'retried'
+                : scheduled.status,
+            task: scheduled.task,
+            duplicate: true,
+            eventId: scheduled.eventId,
+            message: scheduled.message,
+            details: {
+              ...scheduled.details,
+              'retryOf': taskId,
+              'attempt': attempt,
+              'startStatus': scheduled.status,
+            },
+          );
+          _recordOperation(
+            key: key,
+            operation: 'retry',
+            fingerprint: fingerprint,
+            taskId: retryId,
+            result: result.toJson(),
+          );
+          return result;
+        }
+        final view = _view(retryId)!;
         final result = OrchestrationResult(
           operation: 'retry',
           status: 'retried',
@@ -1642,23 +1955,11 @@ class TaskOrchestrator {
         );
         return result;
       }
-      final rootId = original.meta.rootTaskId ?? taskId;
-      final effectiveCwd = cwd ?? original.meta.cwd;
-      DeliveryBaseline? effectiveBaseline;
-      if (baseline != null) {
-        effectiveBaseline = baseline;
-      } else if (original.task.baseline.usable &&
-          original.meta.capturedBaseline &&
-          !Directory(original.meta.worktreeRoot).existsSync()) {
-        effectiveBaseline = original.task.baseline;
-      } else if (Directory(effectiveCwd).existsSync()) {
-        effectiveBaseline = DeliveryBaseline.capture(
-          cwd: effectiveCwd,
-          source: 'orchestrator_retry',
-        );
-      } else {
-        effectiveBaseline = original.task.baseline;
-      }
+      // Conservative retry baseline: reuse the original baseline unless
+      // the host explicitly supplies a new one; never silently refresh a
+      // stale baseline by re-capturing the current worktree.
+      final DeliveryBaseline effectiveBaseline =
+          baseline ?? original.task.baseline;
       if (!effectiveBaseline.usable) {
         throw OrchestrationError(
           OrchestrationErrorCode.staleBaseline,
@@ -1706,7 +2007,10 @@ class TaskOrchestrator {
         cwd: effectiveCwd,
         worktreeRoot: original.meta.worktreeRoot,
         worktreeVersion: original.task.worktree.version,
-        capturedBaseline: baseline == null,
+        capturedBaseline: baseline == null
+            ? original.meta.capturedBaseline
+            : true,
+        enforceConflicts: original.meta.enforceConflicts,
         timeoutMs: timeout?.inMilliseconds ?? original.meta.timeoutMs,
         attempt: attempt,
         maxAttempts: original.maxAttempts,
@@ -1714,6 +2018,11 @@ class TaskOrchestrator {
         updatedAt: nowIso(),
       );
       _saveMeta(meta);
+      if (launch != null) {
+        _launchers[retryId] = launch;
+      } else if (_launchers[taskId] != null) {
+        _launchers[retryId] = _launchers[taskId]!;
+      }
       // The retry replaces the original in the tree: any descendants that
       // depended on the original were failed with it and stay explicit.
       final scheduled = await _scheduleAndStart(
@@ -1723,6 +2032,7 @@ class TaskOrchestrator {
         fingerprint: fingerprint,
         createdTask: !write.duplicate,
         writeDuplicate: write.duplicate,
+        awaitLaunch: awaitLaunch,
       );
       final result = OrchestrationResult(
         operation: 'retry',
@@ -1768,15 +2078,18 @@ class TaskOrchestrator {
     bool accept = false,
     String? reason,
     String? summary,
+    String? requesterId,
     List<DeliveryEvidenceRef> evidenceRefs = const [],
   }) async {
     final key = _requireKey(idempotencyKey ?? 'orch:complete:$taskId');
+    final requester = requesterId ?? defaultOwnerId;
     final fingerprint = _fingerprint({
       'op': 'complete',
       'taskId': taskId,
       'accept': accept,
       'reason': reason ?? '',
       'summary': summary ?? '',
+      'requesterId': requester,
     });
     return _singleFlight(key, 'complete', fingerprint, () async {
       final replay = _replayOperation(key, 'complete', fingerprint);
@@ -1788,6 +2101,7 @@ class TaskOrchestrator {
           'task $taskId does not exist',
         );
       }
+      _requireOwner(view, requester);
       if (view.phase == DeliveryPhase.accepted ||
           view.phase == DeliveryPhase.done ||
           view.phase == DeliveryPhase.releaseReady ||
@@ -1819,6 +2133,19 @@ class TaskOrchestrator {
         throw OrchestrationError(
           OrchestrationErrorCode.waitingInput,
           'task $taskId waits on input and cannot complete',
+        );
+      }
+      if (view.phase != DeliveryPhase.running &&
+          view.phase != DeliveryPhase.verify) {
+        throw OrchestrationError(
+          OrchestrationErrorCode.illegalTransition,
+          'cannot complete task in phase ${view.phase.wire}',
+        );
+      }
+      if (accept && verifier == null) {
+        throw const OrchestrationError(
+          OrchestrationErrorCode.verifierRequired,
+          'acceptance requires a trusted verifier port (AC2); fail closed',
         );
       }
       if (view.phase == DeliveryPhase.verify) {
@@ -1865,14 +2192,23 @@ class TaskOrchestrator {
         _releaseLease(taskId);
       }
       if (accept) {
-        final accepted = store.transition(
-          taskId: taskId,
-          to: DeliveryPhase.accepted,
-          actor: DeliveryActor.verifier,
-          reason: reason ?? 'accepted by orchestrator verifier',
-          idempotencyKey: 'orch:accept:$taskId',
+        final failed = await _runVerifierAndAccept(
+          taskId,
+          reason: reason,
+          summary: summary,
         );
-        write = accepted;
+        if (failed != null) {
+          _recordOperation(
+            key: key,
+            operation: 'complete',
+            fingerprint: fingerprint,
+            taskId: taskId,
+            result: failed.toJson(),
+          );
+          return failed;
+        }
+        final accepted = store.task(taskId)!;
+        write = DeliveryTaskWriteResult(task: accepted, duplicate: false);
       }
       _saveMeta(
         _readState().tasks[taskId]?.copyWith(
@@ -1908,12 +2244,15 @@ class TaskOrchestrator {
     String? idempotencyKey,
     String? reason,
     String? summary,
+    String? requesterId,
   }) async {
     final key = _requireKey(idempotencyKey ?? 'orch:accept-op:$taskId');
+    final requester = requesterId ?? defaultOwnerId;
     final fingerprint = _fingerprint({
       'op': 'accept',
       'taskId': taskId,
       'reason': reason ?? '',
+      'requesterId': requester,
     });
     return _singleFlight(key, 'complete', fingerprint, () async {
       final replay = _replayOperation(key, 'complete', fingerprint);
@@ -1925,6 +2264,7 @@ class TaskOrchestrator {
           'task $taskId does not exist',
         );
       }
+      _requireOwner(view, requester);
       if (view.phase == DeliveryPhase.accepted ||
           view.phase == DeliveryPhase.done) {
         final result = OrchestrationResult(
@@ -1942,6 +2282,12 @@ class TaskOrchestrator {
         );
         return result;
       }
+      if (verifier == null) {
+        throw const OrchestrationError(
+          OrchestrationErrorCode.verifierRequired,
+          'acceptance requires a trusted verifier port (AC2); fail closed',
+        );
+      }
       if (view.phase == DeliveryPhase.running) {
         store.transition(
           taskId: taskId,
@@ -1957,26 +2303,34 @@ class TaskOrchestrator {
           'cannot accept task in phase ${view.phase.wire}',
         );
       }
-      final write = store.transition(
-        taskId: taskId,
-        to: DeliveryPhase.accepted,
-        actor: DeliveryActor.verifier,
-        idempotencyKey: 'orch:accept:$taskId',
-        reason: reason ?? 'accepted by verifier',
+      final failed = await _runVerifierAndAccept(
+        taskId,
+        reason: reason,
+        summary: summary,
       );
+      if (failed != null) {
+        _recordOperation(
+          key: key,
+          operation: 'complete',
+          fingerprint: fingerprint,
+          taskId: taskId,
+          result: failed.toJson(),
+        );
+        return failed;
+      }
+      final write = store.task(taskId)!;
       _saveMeta(
         _readState().tasks[taskId]?.copyWith(
               lastSummary: summary,
               clearDeadline: true,
               updatedAt: nowIso(),
             ) ??
-            _synthesizeMeta(write.task),
+            _synthesizeMeta(write),
       );
       final result = OrchestrationResult(
         operation: 'complete',
         status: 'accepted',
         task: _view(taskId),
-        eventId: write.eventId,
       );
       _recordOperation(
         key: key,
@@ -1990,6 +2344,49 @@ class TaskOrchestrator {
     });
   }
 
+  Future<OrchestrationResult?> _runVerifierAndAccept(
+    String taskId, {
+    String? reason,
+    String? summary,
+  }) async {
+    final verifier = this.verifier;
+    if (verifier == null) {
+      throw const OrchestrationError(
+        OrchestrationErrorCode.verifierRequired,
+        'acceptance requires a trusted verifier port (AC2); fail closed',
+      );
+    }
+    final view = _view(taskId);
+    if (view == null) return null;
+    bool ok;
+    try {
+      ok = await verifier.verify(view, reason: reason);
+    } on Object catch (error) {
+      return _failTaskInternal(
+        taskId,
+        code: OrchestrationFailureCode.verificationRejected,
+        reason: 'verifier failed: $error',
+        propagate: true,
+      );
+    }
+    if (!ok) {
+      return _failTaskInternal(
+        taskId,
+        code: OrchestrationFailureCode.verificationRejected,
+        reason: reason ?? 'verifier rejected the work',
+        propagate: true,
+      );
+    }
+    store.transition(
+      taskId: taskId,
+      to: DeliveryPhase.accepted,
+      actor: DeliveryActor.verifier,
+      reason: reason ?? 'accepted by trusted verifier',
+      idempotencyKey: 'orch:accept:$taskId',
+    );
+    return null;
+  }
+
   /// Settles an active task as failed with an explicit terminal reason,
   /// preserving the ticket and propagating failure to dependents. Never
   /// settles to `done`.
@@ -1998,18 +2395,29 @@ class TaskOrchestrator {
     required String code,
     String reason = '',
     String? idempotencyKey,
+    String? requesterId,
     List<DeliveryEvidenceRef> evidenceRefs = const [],
   }) async {
+    final requester = requesterId ?? defaultOwnerId;
     final key = _requireKey(idempotencyKey ?? 'orch:fail:$taskId:$code');
     final fingerprint = _fingerprint({
       'op': 'fail',
       'taskId': taskId,
       'code': code,
       'reason': reason,
+      'requesterId': requester,
     });
     return _singleFlight(key, 'fail', fingerprint, () async {
       final replay = _replayOperation(key, 'fail', fingerprint);
       if (replay != null) return replay;
+      final current = _view(taskId);
+      if (current == null) {
+        throw OrchestrationError(
+          OrchestrationErrorCode.taskNotFound,
+          'task $taskId does not exist',
+        );
+      }
+      _requireOwner(current, requester);
       final result = await _failTaskInternal(
         taskId,
         code: code,
@@ -2036,6 +2444,7 @@ class TaskOrchestrator {
     required String error,
     String fallbackCode = OrchestrationFailureCode.modelError,
     String? idempotencyKey,
+    String? requesterId,
   }) {
     final code = classifyResourceFailure(error) ?? fallbackCode;
     return fail(
@@ -2043,6 +2452,7 @@ class TaskOrchestrator {
       code: code,
       reason: error,
       idempotencyKey: idempotencyKey,
+      requesterId: requesterId,
     );
   }
 
@@ -2099,7 +2509,41 @@ class TaskOrchestrator {
           _synthesizeMeta(write.task),
     );
     _cancelBoundWork(taskId, why);
-    if (propagate) await _propagateDependents(taskId, cancelled: false);
+    if (propagate) {
+      final childIds = _descendantTaskIds(taskId);
+      for (final childId in childIds.reversed) {
+        final child = _view(childId);
+        if (child == null || child.isTerminal) continue;
+        final childWhy = '${OrchestrationFailureCode.parentFailed}:$taskId';
+        try {
+          store.transition(
+            taskId: childId,
+            to: DeliveryPhase.failed,
+            actor: DeliveryActor.host,
+            reason: childWhy,
+            finalReason: childWhy,
+            idempotencyKey: 'orch:parentfail:$childId:$taskId',
+          );
+          _releaseLease(childId);
+          _saveMeta(
+            (_readState().tasks[childId] ?? child.meta).copyWith(
+              lastFailureCode: OrchestrationFailureCode.parentFailed,
+              lastFailureReason: childWhy,
+              clearDeadline: true,
+              clearWaiting: true,
+              updatedAt: nowIso(),
+            ),
+          );
+          _cancelBoundWork(childId, childWhy);
+        } on Object {
+          // Already settled; its explicit terminal state remains.
+        }
+      }
+      await _propagateDependents(taskId, cancelled: false);
+      for (final childId in childIds) {
+        await _propagateDependents(childId, cancelled: false);
+      }
+    }
     return OrchestrationResult(
       operation: 'fail',
       status: 'failed',
@@ -2117,10 +2561,35 @@ class TaskOrchestrator {
   void bindWork(String taskId, {String? agentId, String? backgroundTaskId}) {
     final meta = _readState().tasks[taskId];
     if (meta == null) return;
+    final agents = [...meta.agentIds];
+    final backgrounds = [...meta.backgroundTaskIds];
+    if (agentId != null && agentId.isNotEmpty && !agents.contains(agentId)) {
+      agents.add(agentId);
+    }
+    if (backgroundTaskId != null &&
+        backgroundTaskId.isNotEmpty &&
+        !backgrounds.contains(backgroundTaskId)) {
+      backgrounds.add(backgroundTaskId);
+    }
     _saveMeta(
       meta.copyWith(
-        agentId: agentId,
-        backgroundTaskId: backgroundTaskId,
+        agentIds: agents,
+        backgroundTaskIds: backgrounds,
+        updatedAt: nowIso(),
+      ),
+    );
+  }
+
+  /// Removes a finished background task/agent from the task's bindings.
+  void unbindWork(String taskId, {String? agentId, String? backgroundTaskId}) {
+    final meta = _readState().tasks[taskId];
+    if (meta == null) return;
+    final agents = [...meta.agentIds]..remove(agentId);
+    final backgrounds = [...meta.backgroundTaskIds]..remove(backgroundTaskId);
+    _saveMeta(
+      meta.copyWith(
+        agentIds: agents,
+        backgroundTaskIds: backgrounds,
         updatedAt: nowIso(),
       ),
     );
@@ -2142,15 +2611,26 @@ class TaskOrchestrator {
 
   /// Registers a cancellation hook invoked once when the task is cancelled,
   /// fails or times out. It must only stop work this task owns.
-  void registerCancelHandler(
+  int registerCancelHandler(
     String taskId,
     void Function(String reason) handler,
   ) {
-    _cancelHandlers[taskId] = handler;
+    final id = ++_cancelHandlerSeq;
+    (_cancelHandlers[taskId] ??= {})[id] = handler;
+    return id;
   }
 
-  void unregisterCancelHandler(String taskId) {
-    _cancelHandlers.remove(taskId);
+  /// Removes one handler by [handlerId], or all handlers of [taskId] when
+  /// omitted.
+  void unregisterCancelHandler(String taskId, [int? handlerId]) {
+    if (handlerId == null) {
+      _cancelHandlers.remove(taskId);
+      return;
+    }
+    final handlers = _cancelHandlers[taskId];
+    if (handlers == null) return;
+    handlers.remove(handlerId);
+    if (handlers.isEmpty) _cancelHandlers.remove(taskId);
   }
 
   /// Records a subagent's report as evidence on the task and moves a
@@ -2301,6 +2781,7 @@ class TaskOrchestrator {
       code: code,
       reason: error ?? reason ?? 'subagent $agentId failed',
       idempotencyKey: key,
+      requesterId: view.ownerId,
     );
   }
 
@@ -2310,71 +2791,80 @@ class TaskOrchestrator {
   /// (permission/questions). Its timeout clock is suspended and recovery
   /// will not close it. Calling again while already waiting is a no-op.
   bool markWaitingInput(String taskId, String reason) {
-    try {
-      final view = _view(taskId);
-      if (view == null || view.isTerminal) return false;
-      if (view.phase == DeliveryPhase.waitingInput) return true;
-      if (view.phase != DeliveryPhase.running) return false;
-      final meta = view.meta;
-      final nowMs = clock().millisecondsSinceEpoch;
-      final remaining = meta.deadlineAt == null
-          ? meta.remainingMs
-          : (meta.deadlineAt! - nowMs).clamp(0, 1 << 40);
-      final waitSeq = meta.waitSeq + 1;
-      store.transition(
-        taskId: taskId,
-        to: DeliveryPhase.waitingInput,
-        actor: DeliveryActor.host,
-        reason: reason,
-        idempotencyKey: 'orch:wait:$taskId:$waitSeq',
-      );
+    final view = _view(taskId);
+    if (view == null || view.isTerminal) return false;
+    final meta = view.meta;
+    if (view.phase == DeliveryPhase.waitingInput) {
+      // A second concurrent permission/question wait on the same task: keep
+      // the task parked until every waiter answers.
       _saveMeta(
         meta.copyWith(
-          waitingReason: reason,
-          remainingMs: remaining,
-          clearDeadline: true,
-          waitSeq: waitSeq,
+          waitingCount: (meta.waitingCount <= 0 ? 1 : meta.waitingCount) + 1,
           updatedAt: nowIso(),
         ),
       );
       return true;
-    } on Object {
-      return false;
     }
+    if (view.phase != DeliveryPhase.running) return false;
+    final nowMs = clock().millisecondsSinceEpoch;
+    final remaining = meta.deadlineAt == null
+        ? meta.remainingMs
+        : (meta.deadlineAt! - nowMs).clamp(0, 1 << 40);
+    final waitSeq = meta.waitSeq + 1;
+    store.transition(
+      taskId: taskId,
+      to: DeliveryPhase.waitingInput,
+      actor: DeliveryActor.host,
+      reason: reason,
+      idempotencyKey: 'orch:wait:$taskId:$waitSeq',
+    );
+    _saveMeta(
+      meta.copyWith(
+        waitingReason: reason,
+        waitingCount: 1,
+        remainingMs: remaining,
+        clearDeadline: true,
+        waitSeq: waitSeq,
+        updatedAt: nowIso(),
+      ),
+    );
+    return true;
   }
 
-  /// Resumes a `waiting_input` task after the user answered, restoring its
-  /// suspended timeout deadline.
+  /// Resumes a `waiting_input` task after the last user answer, restoring
+  /// its suspended timeout deadline.
   bool resumeInput(String taskId, {String? reason}) {
-    try {
-      final view = _view(taskId);
-      if (view == null || view.phase != DeliveryPhase.waitingInput) {
-        return false;
-      }
-      final meta = view.meta;
-      final nowMs = clock().millisecondsSinceEpoch;
-      final restoredDeadline = meta.remainingMs == null
-          ? null
-          : nowMs + meta.remainingMs!;
-      store.transition(
-        taskId: taskId,
-        to: DeliveryPhase.running,
-        actor: DeliveryActor.host,
-        reason: reason ?? 'user answered; work resumes',
-        idempotencyKey: 'orch:resume:$taskId:${meta.waitSeq}',
-      );
-      _saveMeta(
-        meta.copyWith(
-          clearWaiting: true,
-          clearRemaining: true,
-          deadlineAt: restoredDeadline,
-          updatedAt: nowIso(),
-        ),
-      );
-      return true;
-    } on Object {
+    final view = _view(taskId);
+    if (view == null || view.phase != DeliveryPhase.waitingInput) {
       return false;
     }
+    final meta = view.meta;
+    final waiting = meta.waitingCount <= 0 ? 1 : meta.waitingCount;
+    if (waiting > 1) {
+      _saveMeta(meta.copyWith(waitingCount: waiting - 1, updatedAt: nowIso()));
+      return true;
+    }
+    final nowMs = clock().millisecondsSinceEpoch;
+    final restoredDeadline = meta.remainingMs == null
+        ? null
+        : nowMs + meta.remainingMs!;
+    store.transition(
+      taskId: taskId,
+      to: DeliveryPhase.running,
+      actor: DeliveryActor.host,
+      reason: reason ?? 'user answered; work resumes',
+      idempotencyKey: 'orch:resume:$taskId:${meta.waitSeq}',
+    );
+    _saveMeta(
+      meta.copyWith(
+        clearWaiting: true,
+        clearRemaining: true,
+        waitingCount: 0,
+        deadlineAt: restoredDeadline,
+        updatedAt: nowIso(),
+      ),
+    );
+    return true;
   }
 
   /// Fails running tasks whose deadline passed. Tasks in `waiting_input`
@@ -2465,6 +2955,38 @@ class TaskOrchestrator {
           task.phase != DeliveryPhase.draft) {
         continue;
       }
+      final meta = state.tasks[task.taskId] ?? _synthesizeMeta(task);
+      final parentId = meta.parentTaskId;
+      final parent = parentId == null ? null : byId[parentId];
+      if (parent != null && parent.isTerminal) {
+        final code = parent.phase == DeliveryPhase.cancelled
+            ? OrchestrationFailureCode.parentCancelled
+            : OrchestrationFailureCode.parentFailed;
+        final why = '$code:$parentId';
+        try {
+          store.transition(
+            taskId: task.taskId,
+            to: DeliveryPhase.failed,
+            actor: DeliveryActor.host,
+            reason: why,
+            finalReason: why,
+            idempotencyKey: 'orch:parentfail:${task.taskId}:$parentId',
+          );
+          _saveMeta(
+            meta.copyWith(
+              lastFailureCode: code,
+              lastFailureReason: why,
+              clearDeadline: true,
+              clearWaiting: true,
+              updatedAt: nowIso(),
+            ),
+          );
+          propagated.add(task.taskId);
+        } on Object {
+          // Ignore an individual transition failure.
+        }
+        continue;
+      }
       final failedDep = [
         for (final depId in task.dependencies)
           if (byId[depId] != null &&
@@ -2528,6 +3050,25 @@ class TaskOrchestrator {
       final byId = {for (final task in all) task.taskId: task};
       for (final task in all) {
         if (task.phase != DeliveryPhase.ready) continue;
+        final meta = task.meta;
+        // Parent terminal -> explicit failure, never start an orphan child.
+        if (meta.parentTaskId case final parentId?) {
+          final parent = byId[parentId];
+          if (parent != null && parent.isTerminal) {
+            results.add(
+              await _failTaskInternal(
+                task.taskId,
+                code: parent.phase == DeliveryPhase.cancelled
+                    ? OrchestrationFailureCode.parentCancelled
+                    : OrchestrationFailureCode.parentFailed,
+                reason: 'parent task $parentId is ${parent.phase.wire}',
+                propagate: true,
+              ),
+            );
+            progress = true;
+            continue;
+          }
+        }
         // Dependencies failed/cancelled -> explicit failure.
         final broken = [
           for (final depId in task.dependencies)
@@ -2552,32 +3093,74 @@ class TaskOrchestrator {
           continue;
         }
         if (!_dependenciesSatisfied(task, byId)) continue;
-        final meta = task.meta;
+        // The same stale-baseline and conflict gates as an explicit start:
+        // pump cannot bypass them.
+        final stale = _baselineProblem(task);
+        if (stale != null) {
+          results.add(
+            await _failTaskInternal(
+              task.taskId,
+              code: OrchestrationFailureCode.staleBaseline,
+              reason: stale,
+              propagate: true,
+            ),
+          );
+          progress = true;
+          continue;
+        }
+        if (meta.enforceConflicts) {
+          try {
+            checkConflicts(
+              worktreeRoot: meta.worktreeRoot,
+              files: meta.files,
+              dependencies: task.dependencies,
+              parentTaskId: meta.parentTaskId,
+              ignoreTaskId: task.taskId,
+            );
+          } on OrchestrationError catch (error) {
+            results.add(
+              await _failTaskInternal(
+                task.taskId,
+                code: error.code,
+                reason: error.message,
+                propagate: true,
+              ),
+            );
+            progress = true;
+            continue;
+          }
+        }
         final lease = _leaseFor(
           taskId: task.taskId,
           ownerId: meta.ownerId,
           kind: 'task',
         );
         if (lease == null) continue;
-        final current = task.task;
-        final write = store.transition(
-          taskId: task.taskId,
-          to: DeliveryPhase.running,
-          actor: DeliveryActor.host,
-          idempotencyKey: 'orch:pump:${task.taskId}',
-          reason: 'dependencies satisfied; pump started task',
-        );
         final deadline = meta.timeoutMs == null
             ? null
             : clock().millisecondsSinceEpoch + meta.timeoutMs!;
-        _saveMeta(
-          meta.copyWith(
-            deadlineAt: deadline,
-            clearRemaining: true,
-            clearWaiting: true,
-            updatedAt: nowIso(),
-          ),
-        );
+        DeliveryTaskWriteResult write;
+        var keepLease = false;
+        try {
+          write = store.transition(
+            taskId: task.taskId,
+            to: DeliveryPhase.running,
+            actor: DeliveryActor.host,
+            idempotencyKey: 'orch:pump:${task.taskId}',
+            reason: 'dependencies satisfied; pump started task',
+          );
+          _saveMeta(
+            meta.copyWith(
+              deadlineAt: deadline,
+              clearRemaining: true,
+              clearWaiting: true,
+              updatedAt: nowIso(),
+            ),
+          );
+          keepLease = true;
+        } finally {
+          if (!keepLease) _releaseLease(task.taskId);
+        }
         results.add(
           OrchestrationResult(
             operation: 'start',
@@ -2587,8 +3170,7 @@ class TaskOrchestrator {
           ),
         );
         progress = true;
-        _invokeLauncher(task.taskId);
-        if (current.phase != DeliveryPhase.ready) break;
+        unawaited(_invokeLauncher(task.taskId));
       }
     }
     return results;
@@ -2628,6 +3210,20 @@ class TaskOrchestrator {
   }
 
   String nowIso() => clock().toUtc().toIso8601String();
+
+  void _requireOwner(OrchestratedTask view, String requesterId) {
+    if (view.ownerId != requesterId) {
+      throw OrchestrationError(
+        OrchestrationErrorCode.notOwned,
+        'task ${view.taskId} belongs to ${view.ownerId}, not $requesterId',
+        details: {
+          'taskId': view.taskId,
+          'ownerId': view.ownerId,
+          'requesterId': requesterId,
+        },
+      );
+    }
+  }
 
   OrchestratedTask? _view(String taskId) {
     final delivery = store.task(taskId);
@@ -2708,9 +3304,23 @@ class TaskOrchestrator {
         },
       );
     }
+    final storedStatus = asText(record.result['status']) ?? 'duplicate';
+    if (storedStatus == 'delivering' ||
+        storedStatus == 'delivery_indeterminate') {
+      throw OrchestrationError(
+        OrchestrationErrorCode.deliveryIndeterminate,
+        'delivery for idempotency key "$key" was attempted but its outcome '
+        'is unknown; use a new idempotency key rather than risk a duplicate',
+        details: {
+          'key': key,
+          'operation': record.operation,
+          'status': storedStatus,
+        },
+      );
+    }
     final storedTaskId = record.taskId ?? asText(record.result['taskId']) ?? '';
     final current = storedTaskId.isEmpty ? null : _view(storedTaskId);
-    final status = asText(record.result['status']) ?? 'duplicate';
+    final status = storedStatus;
     return OrchestrationResult(
       operation: operation,
       status: status,
@@ -2753,6 +3363,12 @@ class TaskOrchestrator {
         at: nowIso(),
       );
       _writeState(state);
+    });
+  }
+
+  void _deleteOperation(String key) {
+    _withStateLock((state) {
+      if (state.operations.remove(key) != null) _writeState(state);
     });
   }
 
@@ -2937,7 +3553,17 @@ class TaskOrchestrator {
     return state;
   }
 
+  static const int maxOperationRecords = 512;
+
   void _writeState(_SidecarState state) {
+    if (state.operations.length > maxOperationRecords) {
+      final entries = state.operations.entries.toList()
+        ..sort((a, b) => a.value.at.compareTo(b.value.at));
+      final drop = entries.length - maxOperationRecords;
+      for (var i = 0; i < drop; i++) {
+        state.operations.remove(entries[i].key);
+      }
+    }
     final map = <String, Object?>{
       'schemaVersion': sidecarSchemaVersion,
       'sessionId': sessionId,
@@ -3009,42 +3635,45 @@ class TaskOrchestrator {
     if (lease != null && lease.active) lease.release();
   }
 
-  void _invokeLauncher(String taskId) {
+  Future<void> _invokeLauncher(String taskId) async {
     final launch = _launchers[taskId];
     if (launch == null) return;
     final view = _view(taskId);
     if (view == null) return;
     final token = _tokens[taskId] ??= CancelToken();
-    unawaited(
-      Future<void>.sync(() => launch(view, token)).catchError((Object error) {
-        final code =
-            classifyResourceFailure('$error') ??
-            OrchestrationFailureCode.launchFailed;
-        unawaited(
-          fail(
-            taskId: taskId,
-            code: code,
-            reason: '$error',
-            idempotencyKey: 'orch:launch-fail:$taskId',
-          ).catchError(
-            (_) =>
-                const OrchestrationResult(operation: 'fail', status: 'failed'),
-          ),
+    try {
+      await Future<void>.sync(() => launch(view, token));
+    } on Object catch (error) {
+      final code =
+          classifyResourceFailure('$error') ??
+          OrchestrationFailureCode.launchFailed;
+      try {
+        await fail(
+          taskId: taskId,
+          code: code,
+          reason: '$error',
+          requesterId: view.ownerId,
+          idempotencyKey: 'orch:launch-fail:$taskId',
         );
-      }),
-    );
+      } on Object {
+        // The launch failure is already reported through the task state if
+        // possible; never leave the caller with an unhandled future.
+      }
+    }
   }
 
   void _cancelBoundWork(String taskId, String reason) {
     final token = _tokens.remove(taskId);
     token?.cancel(reason);
     if (_notifiedCancel.add(taskId)) {
-      final handler = _cancelHandlers.remove(taskId);
-      if (handler != null) {
-        try {
-          handler(reason);
-        } on Object {
-          // A failing hook must not leave cancellation half done.
+      final handlers = _cancelHandlers.remove(taskId);
+      if (handlers != null) {
+        for (final handler in [...handlers.values]) {
+          try {
+            handler(reason);
+          } on Object {
+            // A failing hook must not leave cancellation half done.
+          }
         }
       }
     }
@@ -3155,10 +3784,12 @@ class TaskOrchestrator {
     List<String> deps,
     String otherTaskId,
     List<OrchestratedTask> all, {
-    String? ignoreTaskId,
+    String? proposedTaskId,
   }) {
     final byId = {for (final task in all) task.taskId: task};
+    // Whether [from] depends (directly or transitively) on [target].
     bool reaches(String from, String target, Set<String> seen) {
+      if (from == target) return true;
       if (!seen.add(from)) return false;
       final task = byId[from];
       if (task == null) return false;
@@ -3168,8 +3799,15 @@ class TaskOrchestrator {
       return false;
     }
 
+    // `other` is upstream of this proposed task (its dependency or an
+    // ancestor of one), so this task waits for it: sequential.
     for (final dep in deps) {
       if (dep == otherTaskId || reaches(dep, otherTaskId, {})) return true;
+    }
+    // `other` is downstream: it already depends on this proposed task and
+    // will not run until this one settles.
+    if (proposedTaskId != null && reaches(otherTaskId, proposedTaskId, {})) {
+      return true;
     }
     return false;
   }
@@ -3304,6 +3942,19 @@ class _PendingOperation {
   _PendingOperation(this.fingerprint, this.future);
   final String fingerprint;
   final Future<OrchestrationResult> future;
+}
+
+Map<String, Object?>? _baselineFingerprint(DeliveryBaseline? baseline) {
+  if (baseline == null) return null;
+  return {
+    'status': baseline.status.wire,
+    'source': baseline.source,
+    'root': baseline.worktree?.root,
+    'version': baseline.worktree?.version,
+    'manifestDigest': baseline.manifestDigest,
+    'truncated': baseline.truncated,
+    'issues': baseline.issues,
+  };
 }
 
 String _canonicalJson(Object? value) {

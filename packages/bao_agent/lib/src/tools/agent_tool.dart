@@ -7,6 +7,7 @@ import 'package:path/path.dart' as p;
 import '../config/extensions.dart';
 import '../engine/acceptance_guard.dart';
 import '../engine/delivery_ledger.dart' show DeliveryWorktree;
+import '../engine/delivery_state.dart' show DeliveryPhase;
 import '../engine/agent_loop.dart';
 import '../engine/agent_run.dart';
 import '../engine/done_checks.dart';
@@ -509,7 +510,7 @@ When the task fits a kind of agent; when there is work to run side by side; or w
       orchestrator = session.orchestrator;
     }
     if (explicitTaskId != null && explicitTaskId.isNotEmpty) {
-      final view = orchestrator!.task(explicitTaskId);
+      var view = orchestrator!.task(explicitTaskId);
       if (view == null) {
         return ToolOutput.error(
           'No delivery task "$explicitTaskId" to dispatch.',
@@ -518,6 +519,34 @@ When the task fits a kind of agent; when there is work to run side by side; or w
       if (view.isTerminal) {
         return ToolOutput.error(
           'Delivery task "$explicitTaskId" is already ${view.phase.wire}.',
+        );
+      }
+      if (view.phase == DeliveryPhase.ready) {
+        final started = await orchestrator.startTask(
+          explicitTaskId,
+          idempotencyKey: 'agent:dispatch:$explicitTaskId:${context.toolUseId}',
+          requesterId: view.ownerId,
+        );
+        view = started.task ?? orchestrator.task(explicitTaskId) ?? view;
+        if (view.phase != DeliveryPhase.running) {
+          return ToolOutput.error(
+            'Delivery task "$explicitTaskId" cannot start yet '
+            '(${started.status}; phase ${view.phase.wire}'
+            '${started.message == null ? '' : ': ${started.message}'}).',
+            result: {
+              'status': 'waiting',
+              'reason': 'task_not_running',
+              'taskId': explicitTaskId,
+              'phase': view.phase.wire,
+              'orchestrationStatus': started.status,
+            },
+          );
+        }
+      } else if (view.phase != DeliveryPhase.running &&
+          view.phase != DeliveryPhase.verify) {
+        return ToolOutput.error(
+          'Delivery task "$explicitTaskId" cannot be dispatched in phase '
+          '${view.phase.wire}.',
         );
       }
     } else if (parentTaskId != null) {
@@ -648,7 +677,9 @@ When the task fits a kind of agent; when there is work to run side by side; or w
       job.budgetLease = budgetLease;
     }
     if (job.taskId != null) {
-      orchestrator!.registerCancelHandler(job.taskId!, (reason) {
+      job._cancelHandlerId = orchestrator!.registerCancelHandler(job.taskId!, (
+        reason,
+      ) {
         final running = session.tasks[job.agentId];
         if (running != null && !running.status.done) {
           running.cancel.cancel(reason);
@@ -676,7 +707,10 @@ When the task fits a kind of agent; when there is work to run side by side; or w
         job.holdsSlot = false;
         job.releaseBudget();
         if (job.taskId != null) {
-          orchestrator?.unregisterCancelHandler(job.taskId!);
+          orchestrator?.unregisterCancelHandler(
+            job.taskId!,
+            job._cancelHandlerId,
+          );
         }
         session.subagents.remove(job.agentId);
         if (childTaskCreated && job.taskId != null) {
@@ -720,6 +754,10 @@ When the task fits a kind of agent; when there is work to run side by side; or w
       ]);
       if (outcome is SubagentOutcome) return outcome.output(job);
       // Sent to the background: it tells of itself once done.
+    } else if (job.taskId != null) {
+      // A background dispatch linked to a task reports once its task is
+      // actually running and its agent bound (so a host send finds it).
+      await job.bound.future;
     }
     return launched(job, task);
   }
@@ -953,6 +991,25 @@ class SubagentJob {
   /// A cancellation requested before its background task existed.
   String? _cancelledReason;
 
+  /// Its own cancel-handler registration id (several agents may share a
+  /// task; each unregisters only its own handler).
+  int? _cancelHandlerId;
+
+  /// Completes once the linked delivery task is running and this agent is
+  /// bound to it (or its start failed).
+  final Completer<void> bound = Completer<void>();
+
+  void _markBound() {
+    if (!bound.isCompleted) bound.complete();
+  }
+
+  void _unregisterCancelHandler() {
+    if (taskId != null && _cancelHandlerId != null) {
+      session.orchestrator.unregisterCancelHandler(taskId!, _cancelHandlerId);
+      _cancelHandlerId = null;
+    }
+  }
+
   /// Counts its runs (initial and resumed) so each report gets its own
   /// evidence reference.
   int _runCount = 0;
@@ -1138,6 +1195,7 @@ class SubagentJob {
               '${session.resourceBudget.totalLimit}).',
         );
         session.tasks.finish(task, TaskStatus.failed, result: failed.error);
+        _markBound();
         AgentTool._pumpQueue(session);
         return SubagentOutcome(failed, Duration.zero);
       }
@@ -1151,11 +1209,18 @@ class SubagentJob {
           linkedTaskId,
           idempotencyKey: 'agent:start:$linkedTaskId:$_runCount',
         );
-        final current = started.task;
-        if (current != null && current.isTerminal) {
+        final current = started.task ?? orchestrator.task(linkedTaskId);
+        final canRun =
+            current != null &&
+            (current.phase == DeliveryPhase.running ||
+                (current.phase == DeliveryPhase.verify && this.run != null));
+        if (!canRun) {
           running = false;
           holdsSlot = false;
+          status = 'failed';
           releaseBudget();
+          _unregisterCancelHandler();
+          _markBound();
           final failed = LoopResult(
             reason: 'error',
             lastText: '',
@@ -1163,12 +1228,12 @@ class SubagentJob {
             usage: const {},
             apiDuration: Duration.zero,
             error:
-                'Delivery task $linkedTaskId is ${current.phase.wire}: '
-                '${current.cancelReason ?? current.finalReason ?? ''}',
+                'Delivery task $linkedTaskId did not start '
+                '(${started.status}; phase '
+                '${current?.phase.wire ?? 'missing'}'
+                '${started.message == null ? '' : ': ${started.message}'}).',
           );
           session.tasks.finish(task, TaskStatus.failed, result: failed.error);
-          status = 'failed';
-          releaseBudget();
           AgentTool._pumpQueue(session);
           return SubagentOutcome(failed, Duration.zero);
         }
@@ -1179,6 +1244,8 @@ class SubagentJob {
         holdsSlot = false;
         status = 'failed';
         releaseBudget();
+        _unregisterCancelHandler();
+        _markBound();
         final failed = LoopResult(
           reason: 'error',
           lastText: '',
@@ -1196,6 +1263,9 @@ class SubagentJob {
         agentId: agentId,
         backgroundTaskId: task.id,
       );
+      _markBound();
+    } else {
+      _markBound();
     }
     if (_cancelledReason case final reason?) task.cancel.cancel(reason);
     final started = DateTime.now();
@@ -1485,7 +1555,9 @@ class SubagentJob {
       } on Object {
         // Reporting/tracking failure never erases the agent's own report.
       }
-      orchestrator.unregisterCancelHandler(linkedTaskId);
+      orchestrator.unregisterCancelHandler(linkedTaskId, _cancelHandlerId);
+      _cancelHandlerId = null;
+      orchestrator.unbindWork(linkedTaskId, backgroundTaskId: task.id);
     }
     releaseBudget();
     // The place this one held is free: the next queued agent takes it.

@@ -3,12 +3,19 @@
 /// (Stash #20 AC4).
 ///
 /// One slot is taken per unit of work. A unit that is shared under the same
-/// [resourceKey] (a single-flight tool call, or a subagent working on a task
-/// whose lease the orchestrator already took) holds the same slot instead of
-/// taking another, but every participant keeps a reference so the slot lives
-/// until the last one releases it. The budget is in-memory for the running
-/// session; durable task state lives in [DeliveryTaskStore] and the
-/// orchestration sidecar, and crash recovery clears in-flight leases.
+/// [resourceKey] (a single-flight tool call, a tool running inside its task,
+/// or a subagent/background task working on a task whose lease the
+/// orchestrator already took) holds the same slot instead of taking another,
+/// but every participant keeps a typed reference so the slot lives until the
+/// last one releases it. Per-kind caps are enforced on every acquisition,
+/// including joins to an existing slot: a `subagent` or `background` lease
+/// cannot smuggle work past a `task` cap by sharing a `task:<id>` slot, and
+/// vice versa. The per-owner limit callback lets the app keep its per-caller
+/// handed-work cap on the same budget.
+///
+/// The budget is in-memory for the running session; durable task state lives
+/// in [DeliveryTaskStore] and the orchestration sidecar, and crash recovery
+/// clears in-flight leases.
 library;
 
 import 'dart:async';
@@ -45,10 +52,24 @@ class ResourceBudgetSnapshot {
 
 /// One holder's reference to a budget slot. [release] is idempotent.
 class ResourceLease {
-  ResourceLease._(this._budget, this._slot, {required this.shared});
+  ResourceLease._(
+    this._budget,
+    this._slot, {
+    required this.kind,
+    required this.ownerId,
+    required this.shared,
+  });
 
   final ResourceBudget _budget;
   final _BudgetSlot _slot;
+
+  /// The kind this lease was acquired as. A slot can carry several kinds
+  /// (for example `task` and `subagent` sharing one task unit), and each
+  /// kind's cap counts the leases of that kind.
+  final String kind;
+
+  /// Who owns this lease (per-owner limits use it).
+  final String ownerId;
 
   /// Whether this lease joined a slot another holder already took.
   final bool shared;
@@ -56,8 +77,6 @@ class ResourceLease {
   bool _released = false;
 
   String get id => _slot.id;
-  String get kind => _slot.kind;
-  String get ownerId => _slot.ownerId;
   String? get resourceKey => _slot.resourceKey;
   bool get active => !_released;
   int get refCount => _slot.refCount;
@@ -72,28 +91,40 @@ class ResourceLease {
 class _BudgetSlot {
   _BudgetSlot({
     required this.id,
-    required this.kind,
     required this.ownerId,
     required this.resourceKey,
   });
 
   final String id;
-  final String kind;
+
+  /// The owner that first took the slot.
   final String ownerId;
   final String? resourceKey;
+
+  /// Total leases holding this slot.
   int refCount = 1;
+
+  /// Leases of each kind holding this slot (per-kind caps count these).
+  final Map<String, int> kindRefs = {};
+
+  /// Leases of each owner holding this slot (per-owner caps count these).
+  final Map<String, int> ownerRefs = {};
 }
 
 /// The session's unified concurrent-work budget.
 ///
-/// [totalLimit] caps all kinds together. [kindLimits] may cap individual
-/// kinds lower (subagents usually use `subagentMaxConcurrent`). Callers that
-/// need to wait for a free slot can poll [tryAcquire] or use [acquireNowait]
-/// result; orchestration queues ready tasks instead of bypassing the limit.
+/// [totalLimit] caps all slots together. [kindLimits] may cap individual
+/// kinds lower (subagents usually use `subagentMaxConcurrent`, background
+/// tasks `backgroundMaxConcurrent`, delivery tasks `taskMaxConcurrent`).
+/// [ownerLimit] may impose a per-owner cap (the app's handed-work limit).
+/// Callers that need to wait for a free slot poll [tryAcquire] or use
+/// [ResourceBudgetExceeded]; orchestration queues ready tasks instead of
+/// bypassing the limit.
 class ResourceBudget {
   ResourceBudget({
     this.totalLimit = defaultTotalLimit,
     Map<String, int> kindLimits = const {},
+    this.ownerLimit,
     this.clock,
   }) : kindLimits = {...kindLimits};
 
@@ -141,6 +172,9 @@ class ResourceBudget {
   /// Per-kind caps (a kind without an entry is bounded only by [totalLimit]).
   final Map<String, int> kindLimits;
 
+  /// Optional per-owner cap on active leases. Null means no owner cap.
+  int? Function(String ownerId)? ownerLimit;
+
   final List<_BudgetSlot> _slots = [];
   final Map<String, _BudgetSlot> _byResourceKey = {};
   final Map<String, Future<Object?>> _flights = {};
@@ -148,51 +182,103 @@ class ResourceBudget {
 
   int get active => _slots.length;
 
-  int countOfKind(String kind) =>
-      _slots.where((slot) => slot.kind == kind).length;
+  /// Active leases of [kind] (a slot shared by a task and a subagent counts
+  /// one lease of each kind).
+  int countOfKind(String kind) {
+    var total = 0;
+    for (final slot in _slots) {
+      total += slot.kindRefs[kind] ?? 0;
+    }
+    return total;
+  }
+
+  int countOfOwner(String ownerId) {
+    var total = 0;
+    for (final slot in _slots) {
+      total += slot.ownerRefs[ownerId] ?? 0;
+    }
+    return total;
+  }
 
   ResourceBudgetSnapshot snapshot() => ResourceBudgetSnapshot(
     totalLimit: totalLimit,
     active: _slots.length,
     sharedParticipants: _slots.fold(0, (sum, slot) => sum + slot.refCount),
-    byKind: {for (final slot in _slots) slot.kind: countOfKind(slot.kind)},
+    byKind: {
+      for (final slot in _slots)
+        for (final kind in slot.kindRefs.keys) kind: countOfKind(kind),
+    },
     kindLimits: Map.unmodifiable(kindLimits),
   );
 
   /// Takes a slot, or joins the live slot for [resourceKey] without taking
-  /// another. Returns null when [totalLimit] or the kind's cap would be
-  /// exceeded (a join on an existing [resourceKey] always succeeds: the
-  /// work is already running and cannot bypass the cap again).
+  /// another. The requested [kind]'s cap and [ownerLimit] are checked even
+  /// when joining: sharing a slot does not let a new kind/owner bypass its
+  /// own cap. Returns null when total, kind or owner capacity is exceeded.
   ResourceLease? tryAcquire({
     required String kind,
     required String ownerId,
     String? resourceKey,
   }) {
     final key = resourceKey?.trim();
-    if (key != null && key.isNotEmpty) {
+    final hasKey = key != null && key.isNotEmpty;
+    final kindCap = kindLimits[kind];
+    final ownerCap = ownerLimit?.call(ownerId);
+
+    if (hasKey) {
       final existing = _byResourceKey[key];
       if (existing != null) {
+        if (kindCap != null && countOfKind(kind) >= kindCap) return null;
+        if (ownerCap != null && countOfOwner(ownerId) >= ownerCap) return null;
         existing.refCount++;
-        return ResourceLease._(this, existing, shared: true);
+        existing.kindRefs[kind] = (existing.kindRefs[kind] ?? 0) + 1;
+        existing.ownerRefs[ownerId] = (existing.ownerRefs[ownerId] ?? 0) + 1;
+        return ResourceLease._(
+          this,
+          existing,
+          kind: kind,
+          ownerId: ownerId,
+          shared: true,
+        );
       }
     }
     if (_slots.length >= totalLimit) return null;
-    final kindLimit = kindLimits[kind];
-    if (kindLimit != null && countOfKind(kind) >= kindLimit) return null;
-    final slot = _BudgetSlot(
-      id: 'budget_${++_nextId}',
-      kind: kind,
-      ownerId: ownerId,
-      resourceKey: key == null || key.isEmpty ? null : key,
-    );
+    if (kindCap != null && countOfKind(kind) >= kindCap) return null;
+    if (ownerCap != null && countOfOwner(ownerId) >= ownerCap) return null;
+    final slot =
+        _BudgetSlot(
+            id: 'budget_${++_nextId}',
+            ownerId: ownerId,
+            resourceKey: hasKey ? key : null,
+          )
+          ..kindRefs[kind] = 1
+          ..ownerRefs[ownerId] = 1;
     _slots.add(slot);
     if (slot.resourceKey != null) _byResourceKey[slot.resourceKey!] = slot;
-    return ResourceLease._(this, slot, shared: false);
+    return ResourceLease._(
+      this,
+      slot,
+      kind: kind,
+      ownerId: ownerId,
+      shared: false,
+    );
   }
 
   void _release(ResourceLease lease) {
     final slot = lease._slot;
     if (slot.refCount <= 0) return;
+    final kindLeft = (slot.kindRefs[lease.kind] ?? 1) - 1;
+    if (kindLeft <= 0) {
+      slot.kindRefs.remove(lease.kind);
+    } else {
+      slot.kindRefs[lease.kind] = kindLeft;
+    }
+    final ownerLeft = (slot.ownerRefs[lease.ownerId] ?? 1) - 1;
+    if (ownerLeft <= 0) {
+      slot.ownerRefs.remove(lease.ownerId);
+    } else {
+      slot.ownerRefs[lease.ownerId] = ownerLeft;
+    }
     slot.refCount--;
     if (slot.refCount > 0) return;
     _slots.remove(slot);

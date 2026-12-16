@@ -14,12 +14,14 @@ import '../hooks/hooks.dart';
 import '../permissions/shell_command.dart';
 import '../prompts/system_prompt.dart';
 import '../prompts/task_prompts.dart';
+
 import '../tools/agent_tool.dart';
 import '../tools/file_state.dart';
 import '../tools/pdf_info.dart';
 import '../tools/read_tool.dart';
 import '../tools/session_tools.dart';
 import '../tools/skill_tool.dart';
+import '../tools/tool.dart';
 import '../util/cancel.dart';
 import '../util/ids.dart';
 import '../util/json.dart';
@@ -2067,16 +2069,66 @@ class AgentEngine {
   TaskOrchestrator get taskOrchestrator => session.orchestrator;
 
   /// Host-callable session task tools over [taskOrchestrator] (no UI).
+  /// Starting a task really dispatches a background subagent through the
+  /// same Agent tool path; sending requires a live bound agent and fails
+  /// with [OrchestrationDeliveryRejected] otherwise (never a fake `sent`).
   late final HostSessionTools sessionTools = HostSessionTools(
     taskOrchestrator,
     ownerId: session.sessionId,
-    sender: (task, message) async {
-      final agentId = task.agentId;
-      if (agentId == null) return;
-      final job = session.subagents[agentId];
-      if (job != null) job.send(message, 'host');
-    },
+    launcher: _hostLaunchTask,
+    sender: _hostSendTask,
   );
+
+  Future<void> _hostLaunchTask(
+    OrchestratedTask task,
+    CancelToken cancel,
+  ) async {
+    await _ready;
+    if (cancel.isCancelled) throw const Cancelled('task cancelled');
+    final words = task.task.userWords.trim();
+    final userWords = words.isEmpty ? null : words;
+    final prompt = [
+      'HOST-TASK:${task.taskId}',
+      task.task.acceptanceCriteria,
+      if (words.isNotEmpty && words != task.task.acceptanceCriteria)
+        'User words: $words',
+    ].join('\n\n');
+    final output = await const AgentTool().call(
+      {
+        'description': 'host task ${task.taskId}',
+        'prompt': prompt,
+        'task_id': task.taskId,
+        'run_in_background': true,
+        'user_words': ?userWords,
+      },
+      ToolContext(
+        session: session,
+        run: session.mainRun,
+        toolUseId:
+            'host_${task.taskId}_${DateTime.now().microsecondsSinceEpoch}',
+        cancel: cancel,
+      ),
+    );
+    if (output.isError) {
+      throw StateError(output.text);
+    }
+  }
+
+  Future<void> _hostSendTask(OrchestratedTask task, String message) async {
+    await _ready;
+    final jobs = <SubagentJob>[
+      for (final id in task.agentIds)
+        if (session.subagents.containsKey(id)) session.subagents[id]!,
+    ];
+    if (jobs.isEmpty) {
+      throw OrchestrationDeliveryRejected(
+        'No live agent is bound to task ${task.taskId}; not sent.',
+      );
+    }
+    for (final job in jobs) {
+      job.send(message, 'host');
+    }
+  }
 
   /// Host entry: start (or replay) an orchestrated task.
   Future<OrchestrationResult> startTask({
@@ -2097,6 +2149,7 @@ class AgentEngine {
     int? maxAttempts,
     bool checkConflicts = true,
     bool autoStart = true,
+    bool awaitLaunch = true,
     Future<void> Function(OrchestratedTask task, CancelToken cancel)? launch,
   }) => sessionTools.start(
     acceptanceCriteria: acceptanceCriteria,
@@ -2116,6 +2169,7 @@ class AgentEngine {
     maxAttempts: maxAttempts,
     checkConflicts: checkConflicts,
     autoStart: autoStart,
+    awaitLaunch: awaitLaunch,
     launch: launch,
   );
 

@@ -78,6 +78,10 @@ class BackgroundTask {
   /// The unified resource-budget lease held while it runs; released once.
   ResourceLease? budgetLease;
 
+  /// Its own orchestrator cancel-handler registration id, when bound to an
+  /// owning delivery task.
+  int? cancelHandlerId;
+
   final Completer<void> _done = Completer<void>();
 
   /// Completes once it has ended.
@@ -180,6 +184,43 @@ class TaskManager {
     });
   }
 
+  void _bindToOwner(BackgroundTask task) {
+    final owner = task.ownerTaskId;
+    if (owner == null || task.cancelHandlerId != null) return;
+    final orchestrator = session.orchestratorOrNull;
+    if (orchestrator == null) return;
+    try {
+      orchestrator.bindWork(owner, backgroundTaskId: task.id);
+      task.cancelHandlerId = orchestrator.registerCancelHandler(owner, (
+        reason,
+      ) {
+        if (task.status.done) return;
+        task.cancel.cancel(reason);
+        unawaited(stop(task.id));
+      });
+    } on Object {
+      // The task still runs and is tracked; cancellation falls back to its
+      // owner cancellation path.
+    }
+  }
+
+  void _unbindFromOwner(BackgroundTask task) {
+    final owner = task.ownerTaskId;
+    final handlerId = task.cancelHandlerId;
+    task.cancelHandlerId = null;
+    if (owner == null) return;
+    final orchestrator = session.orchestratorOrNull;
+    if (orchestrator == null) return;
+    try {
+      if (handlerId != null) {
+        orchestrator.unregisterCancelHandler(owner, handlerId);
+      }
+      orchestrator.unbindWork(owner, backgroundTaskId: task.id);
+    } on Object {
+      // Best effort; the task has already ended.
+    }
+  }
+
   /// Runs [command] in the background, from [cwd], for [limit] at most.
   Future<BackgroundTask> startShell({
     required String command,
@@ -235,6 +276,7 @@ class TaskManager {
     final sink = File(task.outputFile).openWrite(mode: FileMode.append);
     final output = ProcessOutput(process, sink.add, sink.add);
     _started(task);
+    _bindToOwner(task);
     final timer = limit == null
         ? null
         : Timer(limit, () {
@@ -276,14 +318,42 @@ class TaskManager {
       ..ownerTaskId = command.ownerTaskId;
     command.registered = task;
     _started(task);
+    _bindToOwner(task);
     return task;
   }
 
   /// Takes on a command that was running in the foreground: its output so
   /// far and what follows go to its file.
   BackgroundTask adoptShell(ForegroundCommand command) {
+    final registered = command.registered;
+    var lease = registered?.budgetLease;
+    if (lease == null) {
+      // Take the budget slot before changing any state: a refusal leaves
+      // the foreground command exactly as it was (still foreground, no
+      // untracked background process).
+      lease = session.resourceBudget.tryAcquire(
+        kind: 'background',
+        ownerId: session.sessionId,
+        resourceKey: command.ownerTaskId == null
+            ? null
+            : 'task:${command.ownerTaskId}',
+      );
+      if (lease == null) {
+        throw ToolFailure(
+          'Background task refused: concurrency budget exhausted '
+          '(${session.resourceBudget.active}/'
+          '${session.resourceBudget.totalLimit}).',
+          result: {
+            'status': 'rejected',
+            'reason': 'resource_budget',
+            ...session.resourceBudget.snapshot().toJson(),
+          },
+        );
+      }
+    }
     final BackgroundTask task;
-    if (command.registered case final registered?) {
+    if (registered != null) {
+      registered.budgetLease ??= lease;
       task = registered..backgrounded = true;
       command.background(task);
       session.emitSystem('task_updated', {
@@ -299,32 +369,12 @@ class TaskManager {
       );
       task
         ..process = command.process
-        ..ownerTaskId = command.ownerTaskId;
+        ..ownerTaskId = command.ownerTaskId
+        ..budgetLease = lease;
       command.background(task);
       _started(task);
     }
-    if (task.budgetLease == null) {
-      final lease = session.resourceBudget.tryAcquire(
-        kind: 'background',
-        ownerId: session.sessionId,
-        resourceKey: task.ownerTaskId == null
-            ? null
-            : 'task:${task.ownerTaskId}',
-      );
-      if (lease == null) {
-        throw ToolFailure(
-          'Background task refused: concurrency budget exhausted '
-          '(${session.resourceBudget.active}/'
-          '${session.resourceBudget.totalLimit}).',
-          result: {
-            'status': 'rejected',
-            'reason': 'resource_budget',
-            ...session.resourceBudget.snapshot().toJson(),
-          },
-        );
-      }
-      task.budgetLease = lease;
-    }
+    _bindToOwner(task);
     session.emitSystem('background_tasks_changed', {
       'tasks': [
         for (final t in running) {'task_id': t.id},
@@ -377,6 +427,7 @@ class TaskManager {
     task.ended = DateTime.now();
     task.budgetLease?.release();
     task.budgetLease = null;
+    _unbindFromOwner(task);
     if (result != null) task.result = result;
     if (!task._done.isCompleted) task._done.complete();
     final summary = _summary(task);
