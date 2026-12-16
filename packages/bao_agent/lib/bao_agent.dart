@@ -27,6 +27,33 @@ export 'src/engine/engine.dart'
     show AgentEngine, BuiltInCommand, builtInCommands, engineVersion;
 export 'src/engine/isolate.dart' show AgentIsolate;
 export 'src/engine/session.dart' show EngineOptions, MissingCredentials;
+export 'src/engine/delivery_ledger.dart' show DeliveryWorktree;
+export 'src/engine/delivery_state.dart'
+    show
+        DeliveryActor,
+        DeliveryBaseline,
+        DeliveryBaselineStatus,
+        DeliveryBudget,
+        DeliveryEvidenceRef,
+        DeliveryPhase,
+        DeliveryStateMachine,
+        DeliveryTask,
+        deliveryActorsForTransition,
+        deliveryTaskSchemaVersion,
+        deliveryTransitionActors,
+        isDeliveryActorAllowed,
+        isDeliveryTransitionLegal;
+export 'src/engine/delivery_task_store.dart'
+    show
+        DeliveryBridgeReport,
+        DeliveryMigrationResult,
+        DeliveryTaskError,
+        DeliveryTaskErrorCode,
+        DeliveryTaskStore,
+        DeliveryTaskStoreView,
+        DeliveryTaskWriteResult,
+        maxDeliveryStateEvents,
+        maxDeliveryStateFileBytes;
 export 'src/engine/session_store.dart' show SessionStore, agentVersion;
 export 'src/prompts/system_prompt.dart' show defaultCoreSystemPrompt;
 export 'src/tools/file_index.dart' show FileIndex;

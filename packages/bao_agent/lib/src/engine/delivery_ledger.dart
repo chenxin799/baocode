@@ -407,6 +407,9 @@ class DeliveryLedger {
   /// The file a session's ticket is kept in.
   static String fileFor(AgentSession session) => _fileFor(session);
 
+  /// The file a host-declared task (`declareTask`) is kept in.
+  static String taskFileFor(AgentSession session) => _taskFileFor(session);
+
   /// The atomic text write shared with host declarations.
   static void _writeAtomicText(String path, String text) {
     final target = File(path);

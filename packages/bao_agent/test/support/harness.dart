@@ -280,14 +280,20 @@ class Harness {
     ];
   }
 
-  /// The session's file.
+  /// The session's file, not a sidecar kept beside it.
   String get sessionFile {
     final projects = Directory(p.join(config, 'projects'));
-    return projects
-        .listSync(recursive: true)
-        .whereType<File>()
+    final files = projects.listSync(recursive: true).whereType<File>().toList();
+    final id = engine.session.sessionId;
+    for (final file in files) {
+      if (p.basename(file.path) == '$id.jsonl') return file.path;
+    }
+    return files
         .firstWhere(
-          (f) => f.path.endsWith('.jsonl') && !f.path.contains('subagents'),
+          (f) =>
+              f.path.endsWith('.jsonl') &&
+              !f.path.contains('subagents') &&
+              !p.basename(f.path).contains('.delivery-'),
         )
         .path;
   }

@@ -28,6 +28,8 @@ import 'agent_run.dart';
 import 'compaction.dart';
 import 'context.dart';
 import 'delivery_ledger.dart';
+import 'delivery_state.dart';
+import 'delivery_task_store.dart';
 import 'goal_contract.dart';
 import 'goal_state_store.dart';
 import 'goal_verifier.dart';
@@ -291,6 +293,7 @@ class AgentEngine {
         gitBranch: branch,
       );
     }
+    _migrateLegacyDeliveryTask();
     _mcpReady = session.mcp.start().catchError((Object _) {});
     session.scheduler.load();
     for (final file in session.memory) {
@@ -2044,19 +2047,107 @@ class AgentEngine {
     ),
   );
 
+  /// The persistent delivery state store of this session, shared by the
+  /// host/session tools, agents and an independent verifier.
+  DeliveryTaskStore get deliveryTaskStore =>
+      DeliveryTaskStore.forSession(session);
+
+  /// The active non-terminal delivery task, if any.
+  DeliveryTask? get currentDeliveryTask => deliveryTaskStore.activeTask;
+
   /// Host entry point for a non-`/goal` explicit delivery AC (AC4): declares
   /// the task for this session and persists it beside the conversation so
-  /// it survives process restart, compaction and resume.
-  void declareTask(String acceptanceCriteria, {String source = 'host'}) {
-    DeliveryLedger.declareTask(
-      session,
-      acceptanceCriteria,
-      source: source,
-    );
+  /// it survives process restart, compaction and resume. The state machine
+  /// record is the authoritative lifecycle; the legacy DeliveryLedger
+  /// declaration is kept in sync with the same AC so the edit gate and
+  /// bridge stay consistent.
+  DeliveryTask declareTask(
+    String acceptanceCriteria, {
+    String source = 'host',
+    String? userWords,
+    List<String> dependencies = const [],
+    String? idempotencyKey,
+  }) {
+    final ac = sanitizeDeliveryText(acceptanceCriteria);
+    if (ac.trim().isEmpty) {
+      throw ArgumentError.value(
+        acceptanceCriteria,
+        'acceptanceCriteria',
+        'must not be empty',
+      );
+    }
+    final store = deliveryTaskStore;
+    final active = store.activeTask;
+    var writeDeclaration = true;
+    DeliveryTask task;
+    if (active != null &&
+        normalizeDeliveryAc(active.acceptanceCriteria) ==
+            normalizeDeliveryAc(ac)) {
+      task = active;
+      // Keep the original declaration binding/worktree when the task is
+      // already declared: re-resolving the current HEAD here would create a
+      // contradictory double-write against the task's original worktree.
+      if (task.origin == 'declared' &&
+          File(DeliveryLedger.taskFileFor(session)).existsSync()) {
+        writeDeclaration = false;
+      }
+    } else {
+      if (active != null) {
+        store.cancelTask(
+          taskId: active.taskId,
+          reason: 'superseded by a new declared task',
+          actor: DeliveryActor.host,
+        );
+      }
+      final words = userWords?.trim().isNotEmpty == true
+          ? userWords!.trim()
+          : (DeliveryTaskStore.lastUserPrompt(session) ?? ac);
+      final key = idempotencyKey?.trim().isNotEmpty == true
+          ? idempotencyKey!.trim()
+          : 'declare:${session.sessionId}:${DateTime.now().microsecondsSinceEpoch}:'
+                '${randomId(8)}';
+      task = store
+          .createTask(
+            acceptanceCriteria: ac,
+            userWords: words,
+            idempotencyKey: key,
+            actor: DeliveryActor.host,
+            dependencies: dependencies,
+            origin: 'declared',
+            cwd: session.cwd,
+          )
+          .task;
+    }
+    if (writeDeclaration) {
+      DeliveryLedger.declareTask(
+        session,
+        acceptanceCriteria,
+        source: source,
+      );
+    }
+    return task;
   }
 
-  /// Clears a task declared by [declareTask]; a `/goal` is unaffected.
+  /// Clears a task declared by [declareTask]; a `/goal` is unaffected. An
+  /// active declared task is cancelled (terminal) rather than left active
+  /// without a declaration; completion never happens automatically.
   void clearDeclaredTask() {
+    try {
+      final store = deliveryTaskStore;
+      final active = store.activeTask;
+      if (active != null &&
+          (active.origin == 'declared' ||
+              active.migratedFrom == 'legacy_declaration')) {
+        store.cancelTask(
+          taskId: active.taskId,
+          reason: 'declared task cleared by the host',
+          actor: DeliveryActor.host,
+        );
+      }
+    } on Object {
+      // A broken state store still clears the declaration; the task cannot
+      // auto-complete because it has no valid state record transition.
+    }
     DeliveryLedger.clearDeclaredTask(session);
   }
 
@@ -2113,6 +2204,210 @@ class AgentEngine {
         baseline: _goalWorktreeBaseline!,
         baselineFailures: _goalBaselineFailures,
       );
+    }
+    _ensureGoalDeliveryTask(condition, recordUuid);
+  }
+
+  /// Creates the shared state-machine task for a delivery goal (the same
+  /// scope DeliveryLedger treats as an explicit delivery AC). A declaration
+  /// or an existing active task takes precedence; no task is created for
+  /// ordinary Q&A or a vague progress goal, and failures here leave the #19
+  /// goal semantics untouched while keeping state-machine completion closed.
+  void _ensureGoalDeliveryTask(String condition, String? recordUuid) {
+    try {
+      final store = deliveryTaskStore;
+      final active = store.activeTask;
+      if (active != null) {
+        if (active.origin != 'goal' &&
+            active.migratedFrom != 'legacy_goal_state') {
+          // A host declaration takes precedence (matching DeliveryLedger's
+          // active scope); don't create a second contradicting task.
+          return;
+        }
+        if (normalizeDeliveryAc(active.acceptanceCriteria) ==
+            normalizeDeliveryAc(sanitizeDeliveryText(condition))) {
+          return;
+        }
+        store.cancelTask(
+          taskId: active.taskId,
+          reason: 'superseded by a new goal',
+          actor: DeliveryActor.host,
+        );
+      }
+      if (!DeliveryLedger.hasActiveTask(session)) return;
+      final worktree = DeliveryWorktree.resolve(session.cwd);
+      final snapshot = _goalWorktreeBaseline;
+      final baseline = snapshot == null
+          ? DeliveryBaseline.capture(cwd: session.cwd, source: 'goal_state')
+          : DeliveryBaseline.fromSnapshot(
+              worktree: worktree,
+              snapshot: snapshot,
+              source: 'goal_state',
+              startIndex: _goalStartIndex,
+              goalRecordUuid: recordUuid,
+              conditionDigest: deliveryDigest(condition),
+              baselineFailuresDigest: baselineFailuresDigestFor(
+                _goalBaselineFailures,
+              ),
+            );
+      final words = DeliveryTaskStore.lastUserPrompt(session) ?? condition;
+      final digest = deliveryDigest(
+        '${recordUuid ?? ''}\u0000${normalizeDeliveryAc(condition)}',
+      );
+      store.createTask(
+        acceptanceCriteria: condition,
+        userWords: words,
+        idempotencyKey: 'goal:${session.sessionId}:${digest.substring(0, 16)}',
+        actor: DeliveryActor.host,
+        sessionId: session.sessionId,
+        baseline: baseline,
+        worktree: worktree,
+        origin: 'goal',
+      );
+    } on Object {
+      // Goal behavior is governed by the existing #19 gates; a task that
+      // could not be recorded never auto-completes.
+    }
+  }
+
+  /// Migrates a legacy #19 declaration/goal into the state machine on
+  /// session start without altering the legacy files.
+  void _migrateLegacyDeliveryTask() {
+    try {
+      deliveryTaskStore.migrateLegacy(session);
+    } on Object {
+      // A broken sidecar never stops the conversation; completion stays
+      // fail-closed through the state machine.
+    }
+  }
+
+  /// Mirrors an existing #19 goal settlement into the state-machine task.
+  /// This never changes whether the goal itself is met: it records the
+  /// already-settled verdict through legal transitions, so a model claim
+  /// can only reach `verify` and the verifier/host gates own `accepted` and
+  /// release settlement. A missing or unusable baseline keeps the task
+  /// unaccepted (fail closed) instead of auto-completing it.
+  void _syncDeliveryTaskOnGoalEnd({
+    required bool met,
+    required bool sentinel,
+    required bool failed,
+    required bool needsHuman,
+    String? reason,
+  }) {
+    try {
+      final store = deliveryTaskStore;
+      DeliveryTask? task;
+      for (final candidate in store.activeTasks.reversed) {
+        if (candidate.origin == 'goal' ||
+            candidate.migratedFrom == 'legacy_goal_state') {
+          task = candidate;
+          break;
+        }
+      }
+      if (task == null) return;
+      if (sentinel) {
+        final why = met ? 'goal_cleared' : 'conversation_cleared';
+        _driveDeliveryTask(
+          store,
+          task,
+          DeliveryPhase.cancelled,
+          DeliveryActor.host,
+          reason: why,
+          cancelReason: why,
+        );
+        return;
+      }
+      if (met) {
+        DeliveryTask? current = task;
+        for (var i = 0; i < 6 && current != null; i++) {
+          if (current.phase == DeliveryPhase.accepted ||
+              current.phase.isTerminal) {
+            return;
+          }
+          switch (current.phase) {
+            case DeliveryPhase.draft:
+              current = _driveDeliveryTask(
+                store,
+                current,
+                DeliveryPhase.ready,
+                DeliveryActor.host,
+              );
+            case DeliveryPhase.ready:
+              current = _driveDeliveryTask(
+                store,
+                current,
+                DeliveryPhase.running,
+                DeliveryActor.host,
+              );
+            case DeliveryPhase.waitingInput:
+              current = _driveDeliveryTask(
+                store,
+                current,
+                DeliveryPhase.running,
+                DeliveryActor.host,
+              );
+            case DeliveryPhase.running:
+              current = _driveDeliveryTask(
+                store,
+                current,
+                DeliveryPhase.verify,
+                DeliveryActor.host,
+              );
+            case DeliveryPhase.verify:
+              _driveDeliveryTask(
+                store,
+                current,
+                DeliveryPhase.accepted,
+                DeliveryActor.verifier,
+                reason: reason?.trim().isNotEmpty == true
+                    ? reason
+                    : 'goal verified by the host gate',
+              );
+              return;
+            default:
+              return;
+          }
+        }
+        return;
+      }
+      if (!failed && !needsHuman) return;
+      if (task.phase.isTerminal) return;
+      final cleanup = reason?.trim() ?? '';
+      final why = needsHuman
+          ? 'needs_human${cleanup.isEmpty ? '' : ': $cleanup'}'
+          : (cleanup.isEmpty ? 'goal_failed' : cleanup);
+      _driveDeliveryTask(
+        store,
+        task,
+        DeliveryPhase.failed,
+        DeliveryActor.host,
+        reason: why,
+      );
+    } on Object {
+      // Never alters #19 goal settlement; the task simply stays unaccepted.
+    }
+  }
+
+  DeliveryTask? _driveDeliveryTask(
+    DeliveryTaskStore store,
+    DeliveryTask task,
+    DeliveryPhase to,
+    DeliveryActor actor, {
+    String? reason,
+    String? cancelReason,
+  }) {
+    try {
+      return store
+          .transition(
+            taskId: task.taskId,
+            to: to,
+            actor: actor,
+            reason: reason,
+            cancelReason: cancelReason,
+          )
+          .task;
+    } on Object {
+      return null;
     }
   }
 
@@ -2172,6 +2467,13 @@ class AgentEngine {
       },
       ...?details,
     });
+    _syncDeliveryTaskOnGoalEnd(
+      met: met,
+      sentinel: sentinel,
+      failed: failed,
+      needsHuman: needsHuman,
+      reason: reason,
+    );
     session.goal = null;
     session.goalSetAt = null;
     session.goalBudget = null;
