@@ -923,6 +923,20 @@ class AgentSession {
     return cost;
   }
 
+  /// Bounded diagnostics from host fact/evidence persistence failures. A
+  /// write failure is never silently swallowed: acceptance fails closed with
+  /// these issues surfaced when anything could not be recorded.
+  final List<String> hostEvidenceIssues = [];
+
+  void noteHostEvidenceIssue(String issue) {
+    final text = issue.trim();
+    if (text.isEmpty) return;
+    if (hostEvidenceIssues.length >= 20) {
+      hostEvidenceIssues.removeAt(0);
+    }
+    hostEvidenceIssues.add(text.length > 400 ? text.substring(0, 400) : text);
+  }
+
   /// The models' usage as the result reports it.
   Map<String, Object?> modelUsageReport() => {
     for (final MapEntry(key: model, value: usage) in modelUsage.entries)

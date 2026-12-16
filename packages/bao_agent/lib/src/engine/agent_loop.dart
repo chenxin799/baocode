@@ -1371,8 +1371,11 @@ class AgentLoop {
           isMain: isMain,
         );
       }
-    } on Object {
-      // Missing host facts fail closed at acceptance, not at tool result.
+    } on Object catch (error) {
+      // Host fact recording is best-effort for the tool result itself, but
+      // the failure is surfaced and fails acceptance closed instead of being
+      // swallowed.
+      session.noteHostEvidenceIssue('tool_result ${call.id}: $error');
     }
     if (emitResult) {
       _emit({
@@ -1692,9 +1695,10 @@ class AgentLoop {
         agentId: isMain ? null : run.agentId,
         message: message,
       );
-    } on Object {
-      // Host fact recording is best-effort; a missing fact fails closed at
-      // acceptance instead of blocking the tool result itself.
+    } on Object catch (error) {
+      // A missing permission fact fails closed at authorization; keep the
+      // tool flow going but surface the write failure explicitly.
+      session.noteHostEvidenceIssue('permission ${call.id}: $error');
     }
   }
 

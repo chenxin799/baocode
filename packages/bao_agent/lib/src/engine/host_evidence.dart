@@ -32,7 +32,13 @@ import 'goal_verifier.dart';
 import 'session.dart';
 
 const hostEvidenceSchemaVersion = 1;
-const maxHostFacts = 512;
+
+/// Kept for callers that read the per-segment bound; the journal rotates
+/// bounded segments and archives key facts instead of rejecting a long task.
+const maxHostFacts = maxHostFactsPerSegment;
+const int maxHostFactsPerSegment = 512;
+const int maxHostFactSegments = 16;
+const int maxHostKeyFacts = 256;
 const maxHostEvidenceFileBytes = 512 * 1024;
 const maxHostFactStringChars = 1200;
 const defaultHostEvidenceTtl = Duration(minutes: 30);
@@ -436,12 +442,118 @@ class HostEvidenceJournal {
 
   static int _tmpCounter = 0;
 
+  File get _keysFile => File('$file.keys.jsonl');
+
+  String _segmentPath(int index) => index == 0 ? file : '$file.$index';
+
+  /// Existing segment files oldest first: `.N` ... `.1`, then the active base
+  /// file. Bounded to [maxHostFactSegments] files.
+  List<File> _segmentFilesOldestFirst() {
+    final indexed = <(int, File)>[];
+    for (var i = 1; i < maxHostFactSegments; i++) {
+      final segment = File(_segmentPath(i));
+      if (segment.existsSync()) indexed.add((i, segment));
+    }
+    final base = File(file);
+    if (base.existsSync()) indexed.add((0, base));
+    indexed.sort((a, b) => b.$1.compareTo(a.$1));
+    return [for (final entry in indexed) entry.$2];
+  }
+
   HostEvidenceJournalView load() {
-    final target = File(file);
     final issues = <String>[];
     final records = <HostEvidenceRecord>[];
+    final seenIds = <String>{};
     var lastSeq = 0;
-    if (!target.existsSync()) {
+    var started = false;
+    var anyFile = false;
+    final segments = _segmentFilesOldestFirst();
+    for (final target in segments) {
+      anyFile = true;
+      List<int> bytes;
+      try {
+        bytes = target.readAsBytesSync();
+      } on FileSystemException {
+        issues.add('host_facts_unreadable');
+        continue;
+      }
+      if (bytes.length > maxHostEvidenceFileBytes) {
+        issues.add('host_facts_file_too_large');
+        continue;
+      }
+      final text = utf8.decode(bytes, allowMalformed: true);
+      for (final line in const LineSplitter().convert(text)) {
+        if (line.trim().isEmpty) continue;
+        Object? decoded;
+        try {
+          decoded = jsonDecode(line);
+        } on FormatException {
+          issues.add('host_facts_corrupt_line');
+          continue;
+        }
+        final record = HostEvidenceRecord.fromJson(decoded);
+        if (record == null) {
+          issues.add('host_facts_invalid_record');
+          continue;
+        }
+        if (!record.integrityValid) {
+          issues.add('host_facts_integrity_mismatch:${record.id}');
+        }
+        if (!started) {
+          started = true;
+          lastSeq = record.seq;
+        } else if (record.seq != lastSeq + 1) {
+          issues.add(
+            record.seq <= lastSeq
+                ? 'host_facts_out_of_order:${record.seq}'
+                : 'host_facts_missing_seq:${record.seq}',
+          );
+          if (record.seq > lastSeq) lastSeq = record.seq;
+        } else {
+          lastSeq = record.seq;
+        }
+        if (!seenIds.add(record.id)) {
+          issues.add('host_facts_duplicate_id:${record.id}');
+        }
+        records.add(record);
+      }
+    }
+    final keys = _keysFile;
+    if (keys.existsSync()) {
+      anyFile = true;
+      try {
+        final bytes = keys.readAsBytesSync();
+        if (bytes.length > maxHostEvidenceFileBytes) {
+          issues.add('host_facts_keys_too_large');
+        } else {
+          final text = utf8.decode(bytes, allowMalformed: true);
+          for (final line in const LineSplitter().convert(text)) {
+            if (line.trim().isEmpty) continue;
+            Object? decoded;
+            try {
+              decoded = jsonDecode(line);
+            } on FormatException {
+              issues.add('host_facts_keys_corrupt_line');
+              continue;
+            }
+            final record = HostEvidenceRecord.fromJson(decoded);
+            if (record == null) {
+              issues.add('host_facts_keys_invalid_record');
+              continue;
+            }
+            if (!record.integrityValid) {
+              issues.add('host_facts_keys_integrity_mismatch:${record.id}');
+            }
+            if (!seenIds.add(record.id)) continue;
+            records.add(record);
+            if (record.seq > lastSeq) lastSeq = record.seq;
+          }
+        }
+      } on FileSystemException {
+        issues.add('host_facts_keys_unreadable');
+      }
+    }
+    if (!anyFile) {
       return HostEvidenceJournalView(
         records: const [],
         lastSeq: 0,
@@ -449,61 +561,7 @@ class HostEvidenceJournal {
         untrusted: false,
       );
     }
-    List<int> bytes;
-    try {
-      bytes = target.readAsBytesSync();
-    } on FileSystemException {
-      return HostEvidenceJournalView(
-        records: const [],
-        lastSeq: 0,
-        issues: const ['host_facts_unreadable'],
-        untrusted: true,
-      );
-    }
-    if (bytes.length > maxHostEvidenceFileBytes) {
-      return HostEvidenceJournalView(
-        records: const [],
-        lastSeq: 0,
-        issues: const ['host_facts_file_too_large'],
-        untrusted: true,
-      );
-    }
-    final text = utf8.decode(bytes, allowMalformed: true);
-    final seenIds = <String>{};
-    for (final line in const LineSplitter().convert(text)) {
-      if (line.trim().isEmpty) continue;
-      Object? decoded;
-      try {
-        decoded = jsonDecode(line);
-      } on FormatException {
-        issues.add('host_facts_corrupt_line');
-        continue;
-      }
-      final record = HostEvidenceRecord.fromJson(decoded);
-      if (record == null) {
-        issues.add('host_facts_invalid_record');
-        continue;
-      }
-      if (!record.integrityValid) {
-        issues.add('host_facts_integrity_mismatch:${record.id}');
-      }
-      if (record.seq != lastSeq + 1) {
-        issues.add(
-          record.seq <= lastSeq
-              ? 'host_facts_out_of_order:${record.seq}'
-              : 'host_facts_missing_seq:${record.seq}',
-        );
-      }
-      if (!seenIds.add(record.id)) {
-        issues.add('host_facts_duplicate_id:${record.id}');
-      }
-      lastSeq = record.seq > lastSeq ? record.seq : lastSeq;
-      records.add(record);
-      if (records.length > maxHostFacts) {
-        issues.add('host_facts_too_many');
-        break;
-      }
-    }
+    records.sort((a, b) => a.seq.compareTo(b.seq));
     return HostEvidenceJournalView(
       records: List.unmodifiable(records),
       lastSeq: lastSeq,
@@ -512,10 +570,91 @@ class HostEvidenceJournal {
     );
   }
 
+  /// Archives key facts (verifier runs and permission events) from an old
+  /// segment before rotation drops it. The archive is bounded and keeps the
+  /// newest [maxHostKeyFacts] key facts so long tasks keep their verifier and
+  /// authorization references.
+  void _archiveKeyFacts(File segment) {
+    final keyRecords = <HostEvidenceRecord>[];
+    try {
+      final text = utf8.decode(segment.readAsBytesSync(), allowMalformed: true);
+      for (final line in const LineSplitter().convert(text)) {
+        if (line.trim().isEmpty) continue;
+        try {
+          final record = HostEvidenceRecord.fromJson(jsonDecode(line));
+          if (record == null) continue;
+          if (record.kind == HostEvidenceKind.verifierRun ||
+              record.kind == HostEvidenceKind.permissionEvent) {
+            keyRecords.add(record);
+          }
+        } on FormatException {
+          // A corrupt segment is not trusted; load fails closed on it.
+        }
+      }
+    } on FileSystemException {
+      return;
+    }
+    if (keyRecords.isEmpty) return;
+    final existing = <String, HostEvidenceRecord>{};
+    final keys = _keysFile;
+    if (keys.existsSync()) {
+      try {
+        final text = utf8.decode(keys.readAsBytesSync(), allowMalformed: true);
+        for (final line in const LineSplitter().convert(text)) {
+          if (line.trim().isEmpty) continue;
+          try {
+            final record = HostEvidenceRecord.fromJson(jsonDecode(line));
+            if (record != null) existing[record.id] = record;
+          } on FormatException {
+            // Rebuilt by the rewrite below.
+          }
+        }
+      } on FileSystemException {
+        // Rebuilt below.
+      }
+    }
+    for (final record in keyRecords) {
+      existing[record.id] = record;
+    }
+    final bounded = existing.values.toList()
+      ..sort((a, b) => a.seq.compareTo(b.seq));
+    final kept = bounded.length <= maxHostKeyFacts
+        ? bounded
+        : bounded.sublist(bounded.length - maxHostKeyFacts);
+    final content = kept.map((r) => jsonEncode(r.toJson())).join('\n');
+    final tmp = File('${keys.path}.tmp.$pid.${_tmpCounter++}');
+    keys.parent.createSync(recursive: true);
+    tmp.writeAsStringSync(kept.isEmpty ? '' : '$content\n', flush: true);
+    try {
+      tmp.renameSync(keys.path);
+    } on FileSystemException {
+      if (keys.existsSync()) keys.deleteSync();
+      tmp.renameSync(keys.path);
+    }
+  }
+
+  void _rotateSegments() {
+    final oldest = File(_segmentPath(maxHostFactSegments - 1));
+    if (oldest.existsSync()) {
+      _archiveKeyFacts(oldest);
+      oldest.deleteSync();
+    }
+    for (var i = maxHostFactSegments - 2; i >= 1; i--) {
+      final from = File(_segmentPath(i));
+      if (!from.existsSync()) continue;
+      from.renameSync(_segmentPath(i + 1));
+    }
+    final base = File(file);
+    if (base.existsSync()) {
+      base.renameSync(_segmentPath(1));
+    }
+  }
+
   /// Appends one host-generated fact. Deterministic ids make a replay of the
   /// same source idempotent while conflicting reuse is rejected. Under lock
   /// the journal is re-read so seq assignment is serialized and out-of-order
-  /// writes cannot slip in.
+  /// writes cannot slip in. Segments rotate at [maxHostFactsPerSegment] and
+  /// key facts are archived so long tasks are not permanently locked out.
   HostEvidenceRecord append({
     required HostEvidenceKind kind,
     required DeliveryTask task,
@@ -562,24 +701,13 @@ class HostEvidenceJournal {
           'host evidence journal is untrusted: ${view.issues.join('; ')}',
         );
       }
-      if (view.records.length >= maxHostFacts) {
-        throw const HostEvidenceError(
-          'journal_full',
-          'host evidence journal reached its record limit',
-        );
-      }
       final prefix = switch (kind) {
         HostEvidenceKind.toolResult => 'hev_tool',
         HostEvidenceKind.fileDiff => 'hev_diff',
         HostEvidenceKind.permissionEvent => 'hev_perm',
         HostEvidenceKind.verifierRun => 'hev_vrun',
       };
-      final recordId =
-          id ??
-          newDeliveryId(
-            prefix,
-            length: 16,
-          );
+      final recordId = id ?? newDeliveryId(prefix, length: 16);
       final deterministicId = id != null
           ? recordId
           : '${prefix}_${_sha256Text('${task.taskId}\u0000$trimmedSource').substring(0, 20)}';
@@ -612,7 +740,8 @@ class HostEvidenceJournal {
         fixture: fixture,
       );
       final line = '${jsonEncode(record.toJson())}\n';
-      if (utf8.encode(line).length > maxHostEvidenceFileBytes) {
+      final lineBytes = utf8.encode(line);
+      if (lineBytes.length > maxHostEvidenceFileBytes) {
         throw const HostEvidenceError(
           'record_too_large',
           'host evidence record exceeds the journal size limit',
@@ -620,23 +749,26 @@ class HostEvidenceJournal {
       }
       final target = File(file);
       target.parent.createSync(recursive: true);
-      final existingLength = target.existsSync() ? target.lengthSync() : 0;
-      if (existingLength + utf8.encode(line).length >
-          maxHostEvidenceFileBytes) {
-        throw const HostEvidenceError(
-          'journal_full',
-          'host evidence journal exceeds its size limit',
-        );
+      final activeExists = target.existsSync();
+      final activeText = activeExists ? target.readAsStringSync() : '';
+      final activeCount = const LineSplitter()
+          .convert(activeText)
+          .where((line) => line.trim().isNotEmpty)
+          .length;
+      final activeLength = activeExists ? target.lengthSync() : 0;
+      if (activeCount > 0 &&
+          (activeCount >= maxHostFactsPerSegment ||
+              activeLength + lineBytes.length > maxHostEvidenceFileBytes)) {
+        _rotateSegments();
       }
+      final base = File(file);
+      final existingText = base.existsSync() ? base.readAsStringSync() : '';
       final tmp = File('$file.tmp.$pid.${_tmpCounter++}');
-      tmp.writeAsStringSync(
-        target.existsSync() ? '${target.readAsStringSync()}$line' : line,
-        flush: true,
-      );
+      tmp.writeAsStringSync('$existingText$line', flush: true);
       try {
         tmp.renameSync(file);
       } on FileSystemException {
-        if (target.existsSync()) target.deleteSync();
+        if (base.existsSync()) base.deleteSync();
         tmp.renameSync(file);
       }
       return record;
@@ -695,6 +827,30 @@ class HostFactRecorder {
 
   static String inputDigest(Map<String, Object?> input) =>
       _sha256Text(canonicalHostJson(input));
+  static const int maxAttachedHostFacts = 120;
+
+  static void _attachTaskRef(
+    AgentSession session,
+    DeliveryTask task,
+    HostEvidenceRecord record,
+  ) {
+    try {
+      final store = DeliveryTaskStore.forSession(session);
+      final current = store.task(task.taskId);
+      if (current == null || current.isTerminal) return;
+      if (current.evidenceRefs.length >= maxAttachedHostFacts) return;
+      if (current.evidenceRefs.any((ref) => ref.id == record.id)) return;
+      store.addEvidenceRefs(
+        taskId: task.taskId,
+        refs: [record.toDeliveryEvidenceRef()],
+        actor: DeliveryActor.system,
+        idempotencyKey: 'hostfact:${record.id}',
+      );
+    } on Object catch (error) {
+      session.noteHostEvidenceIssue('attach ${record.id}: $error');
+    }
+  }
+
 
   static HostEvidenceRecord? recordToolResult({
     required AgentSession session,
@@ -711,7 +867,7 @@ class HostFactRecorder {
     final task = activeTaskFor(session, cwd: cwd);
     if (task == null || resultEntryUuid == null) return null;
     final resultMap = asMap(result);
-    return HostEvidenceJournal.forSession(session).append(
+    final record = HostEvidenceJournal.forSession(session).append(
       kind: HostEvidenceKind.toolResult,
       task: task,
       sourceId: toolUseId,
@@ -727,6 +883,8 @@ class HostFactRecorder {
       },
       now: now,
     );
+    _attachTaskRef(session, task, record);
+    return record;
   }
 
   static HostEvidenceRecord? recordFileDiff({
@@ -767,7 +925,7 @@ class HostFactRecorder {
         'resultEntryUuid': resultEntryUuid,
       }),
     );
-    return HostEvidenceJournal.forSession(session).append(
+    final record = HostEvidenceJournal.forSession(session).append(
       kind: HostEvidenceKind.fileDiff,
       task: task,
       sourceId: toolUseId,
@@ -783,6 +941,8 @@ class HostFactRecorder {
       },
       now: now,
     );
+    _attachTaskRef(session, task, record);
+    return record;
   }
 
   static HostEvidenceRecord? recordPermissionDecision({
@@ -801,7 +961,7 @@ class HostFactRecorder {
   }) {
     final task = activeTaskFor(session, cwd: cwd);
     if (task == null) return null;
-    return HostEvidenceJournal.forSession(session).append(
+    final record = HostEvidenceJournal.forSession(session).append(
       kind: HostEvidenceKind.permissionEvent,
       task: task,
       sourceId: toolUseId,
@@ -822,6 +982,8 @@ class HostFactRecorder {
       },
       now: now,
     );
+    _attachTaskRef(session, task, record);
+    return record;
   }
 
   static HostEvidenceRecord? recordVerifierRun({

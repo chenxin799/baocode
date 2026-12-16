@@ -22,6 +22,7 @@ import '../util/json.dart';
 import 'acceptance_guard.dart';
 import 'delivery_ledger.dart';
 import 'delivery_state.dart';
+import 'delivery_task_store.dart';
 import 'done_checks.dart';
 import 'goal_state_store.dart';
 import 'goal_verifier.dart';
@@ -130,6 +131,43 @@ class HostAcceptanceGate {
           'acceptance_task_terminal',
           'task ${task.taskId} is terminal (${task.phase.wire}) and cannot '
               'settle again',
+        ),
+      );
+    }
+    final deliveryView = DeliveryTaskStore.forSession(session).load();
+    if (deliveryView.untrusted) {
+      violations.add(
+        HostEvidenceViolation(
+          'delivery_state_untrusted',
+          'delivery task state is untrusted: '
+              '${deliveryView.issues.join('; ')}',
+        ),
+      );
+    }
+    if (deliveryView.degraded) {
+      violations.add(
+        HostEvidenceViolation(
+          'delivery_state_degraded',
+          'delivery task state is degraded: '
+              '${deliveryView.issues.join('; ')}',
+        ),
+      );
+    }
+    if (deliveryView.writeBlocked) {
+      violations.add(
+        const HostEvidenceViolation(
+          'delivery_state_write_blocked',
+          'delivery task state is damaged with no usable backup; writes are '
+              'refused',
+        ),
+      );
+    }
+    if (deliveryView.tasks[task.taskId] == null) {
+      violations.add(
+        HostEvidenceViolation(
+          'acceptance_task_missing',
+          'delivery task ${task.taskId} is not present in the current state '
+              'store',
         ),
       );
     }
@@ -287,11 +325,12 @@ class HostAcceptanceGate {
         ),
       );
     }
-    if (independent && record.facts['independent'] != true) {
+    if (record.facts['independent'] != true) {
       violations.add(
         const HostEvidenceViolation(
           'verifier_not_independent',
-          'the host verifier run was not an independent verification',
+          'a delivery task acceptance needs an independent read-only verifier '
+              'run; quick non-independent verdicts cannot promote accepted',
         ),
       );
     }
@@ -311,15 +350,14 @@ class HostAcceptanceGate {
         ? null
         : VerifierRunReport.fromJson(rawReport);
     if (rawReport == null) {
-      if (independent) {
-        violations.add(
-          const HostEvidenceViolation(
-            'verifier_run_missing_report',
-            'the independent verifier run has no executed run report; a '
-                'verifier fixture or bare model claim fails closed',
-          ),
-        );
-      }
+      violations.add(
+        const HostEvidenceViolation(
+          'verifier_run_missing_report',
+          'the verifier run has no executed read-only clean report; a quick '
+              'non-independent verdict or bare model claim cannot accept a '
+              'delivery task',
+        ),
+      );
     } else if (report == null) {
       violations.add(
         const HostEvidenceViolation(
@@ -390,7 +428,16 @@ class HostAcceptanceGate {
     if (violations.isNotEmpty) return null;
     final view = HostEvidenceJournal.forSession(session).load();
     if (view.untrusted) return null;
-    return view.byId[verifierRunId.trim()];
+    final id = verifierRunId.trim();
+    final direct = view.byId[id];
+    if (direct != null) return direct;
+    for (final candidate in view.records) {
+      if (candidate.kind == HostEvidenceKind.verifierRun &&
+          asText(candidate.facts['runId']) == id) {
+        return candidate;
+      }
+    }
+    return null;
   }
 
   HostAcceptanceOutcome evaluate({
@@ -405,6 +452,7 @@ class HostAcceptanceGate {
     bool requireVerifierRun = false,
     List<HostEvidenceProposal>? evidenceProposals,
     HostAuthorizationProposal? authorizationProposal,
+    List<HostAuthorizationProposal> authorizationProposals = const [],
     String? expectedEvidenceDigest,
     List<HostEvidenceViolation> extraViolations = const [],
     DateTime? now,
@@ -414,6 +462,54 @@ class HostAcceptanceGate {
     HostEvidenceRecord? verifierRecord;
     HostEvidenceAdjudication? adjudication;
     HostAuthorizationResult? authorization;
+
+    for (final issue in session.hostEvidenceIssues) {
+      hostViolations.add(
+        HostEvidenceViolation(
+          'host_evidence_write_failed',
+          'host fact/evidence persistence failed: $issue',
+        ),
+      );
+    }
+    if (task == null) {
+      final deliveryView = DeliveryTaskStore.forSession(session).load();
+      if (deliveryView.untrusted) {
+        hostViolations.add(
+          HostEvidenceViolation(
+            'delivery_state_untrusted',
+            'delivery task state is untrusted: '
+                '${deliveryView.issues.join('; ')}',
+          ),
+        );
+      }
+      if (deliveryView.degraded) {
+        hostViolations.add(
+          HostEvidenceViolation(
+            'delivery_state_degraded',
+            'delivery task state is degraded: '
+                '${deliveryView.issues.join('; ')}',
+          ),
+        );
+      }
+      if (deliveryView.writeBlocked) {
+        hostViolations.add(
+          const HostEvidenceViolation(
+            'delivery_state_write_blocked',
+            'delivery task state is damaged with no usable backup; writes '
+                'are refused',
+          ),
+        );
+      }
+      if (DeliveryLedger.hasActiveTask(session)) {
+        hostViolations.add(
+          const HostEvidenceViolation(
+            'acceptance_task_missing',
+            'an active delivery task is required for acceptance but no task '
+                'record is available (missing/corrupt sidecar)',
+          ),
+        );
+      }
+    }
 
     if (task != null) {
       hostViolations.addAll(
@@ -437,26 +533,32 @@ class HostAcceptanceGate {
         refs: task.evidenceRefs,
         now: at,
         cwd: cwd,
+        checkExpiry: false,
       );
       hostViolations.addAll(observationAudit.violations);
-      if (authorizationProposal != null) {
-        authorization = HostAuthorizationGate(
+      final authorizations = [
+        ?authorizationProposal,
+        ...authorizationProposals,
+      ];
+      for (final proposal in authorizations) {
+        final result = HostAuthorizationGate(
           now: at,
           allowFixtures: allowFixtures,
         ).authorize(
           session: session,
           task: task,
-          proposal: authorizationProposal,
+          proposal: proposal,
           cwd: cwd,
           now: at,
         );
-        if (!authorization.allowed) {
-          hostViolations.addAll(authorization.violations);
+        authorization = result;
+        if (!result.allowed) {
+          hostViolations.addAll(result.violations);
         }
       }
       final needsRun =
           requireVerifierRun ||
-          (verdict.kind == VerdictKind.met && task.phase == DeliveryPhase.verify);
+          (verdict.kind == VerdictKind.met);
       if (needsRun || verifierRunId != null) {
         final runViolations = _validateVerifierRun(
           session: session,

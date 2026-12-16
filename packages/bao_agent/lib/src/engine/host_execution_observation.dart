@@ -217,20 +217,104 @@ class HostExecutionObservation {
     return observation;
   }
 
-  DeliveryEvidenceRef toDeliveryRef({DateTime? recordedAt}) =>
-      DeliveryEvidenceRef(
-        id: id,
-        kind: kind,
-        ref: jsonEncode(toJson()),
-        actor: DeliveryActor.system,
-        recordedAt:
-            (recordedAt ?? DateTime.now()).toUtc().toIso8601String(),
-        taskId: taskId,
-        note:
-            'host execution observation (not a declarative evidence claim, '
-            'authorization or acceptance); consume as observation/gate '
-            'parameters, not a HostEvidenceProposal',
-      );
+  DeliveryEvidenceRef toDeliveryRef({DateTime? recordedAt}) {
+    var facts = _boundedFacts(this.facts);
+    Map<String, Object?> payload() => {
+      'id': id,
+      'kind': kind,
+      'taskId': taskId,
+      'worktree': worktreeRoot,
+      'version': worktreeVersion,
+      'baselineDigest': baselineDigest,
+      'sourceId': sourceId,
+      'recordedAt': this.recordedAt,
+      'expiresAt': expiresAt,
+      'facts': facts,
+    };
+    String encode() {
+      final base = payload();
+      final digestNow = hostExecutionObservationDigest(base);
+      return jsonEncode({...base, 'digest': digestNow});
+    }
+
+    const maxRefChars = 760;
+    var text = encode();
+    if (text.length > maxRefChars) {
+      // Compact facts before touching the binding fields: lists become a
+      // bounded first item plus a summary marker; the digest is recomputed
+      // over the compact payload. The live execution report (gate parameters)
+      // remains the authoritative risk input, not the historical ref detail.
+      Map<String, Object?> compact(Map<String, Object?> input, int keepItems) {
+        Object? shrink(Object? value) {
+          if (value is String) {
+            return value.length <= 120
+                ? value
+                : '${value.substring(0, 117)}...';
+          }
+          if (value is num || value is bool || value == null) return value;
+          if (value is List) {
+            if (value.length <= keepItems) {
+              return [for (final item in value) shrink(item)];
+            }
+            return [
+              for (final item in value.take(keepItems)) shrink(item),
+              '...(${value.length - keepItems} more)',
+            ];
+          }
+          if (value is Map) {
+            return {
+              for (final entry in value.entries.take(12))
+                '${entry.key}': shrink(entry.value),
+            };
+          }
+          return shrink('$value');
+        }
+
+        return {
+          for (final entry in input.entries)
+            entry.key: shrink(entry.value),
+        };
+      }
+
+      for (final keep in const [2, 1, 0]) {
+        facts = compact(_boundedFacts(this.facts), keep);
+        text = encode();
+        if (text.length <= maxRefChars) break;
+      }
+      if (text.length > maxRefChars) {
+        facts = {
+          for (final key in const [
+            'tool',
+            'toolUseId',
+            'agentId',
+            'status',
+            'complete',
+          ])
+            if (_boundedFacts(this.facts).containsKey(key))
+              key: _boundedFacts(this.facts)[key],
+          'clipped': true,
+        };
+        text = encode();
+      }
+      if (text.length > maxRefChars) {
+        facts = const {'clipped': true};
+        text = encode();
+      }
+    }
+    return DeliveryEvidenceRef(
+      id: id,
+      kind: kind,
+      ref: text,
+      actor: DeliveryActor.system,
+      recordedAt:
+          (recordedAt ?? DateTime.now()).toUtc().toIso8601String(),
+      taskId: taskId,
+      note:
+          'host execution observation (not a declarative evidence claim, '
+          'authorization or acceptance); consume as observation/gate '
+          'parameters, not a HostEvidenceProposal',
+    );
+  }
 
   /// Same checks as the AC3 observation contract (taskId, worktree, cwd,
   /// version, baseline, expiry). Empty means a current, well-formed
@@ -279,6 +363,10 @@ HostExecutionObservation? hostExecutionObservationFromRef(
 }) {
   if (!hostIsExecutionObservationRef(ref)) return null;
   if (hostExecutionObservationLegacyKinds.contains(ref.kind)) return null;
+  if (ref.kind != hostExecutionObservationKind &&
+      ref.kind != hostExecutionObservationOverflowKind) {
+    return null;
+  }
   Object? decoded;
   try {
     decoded = jsonDecode(ref.ref);
@@ -290,6 +378,11 @@ HostExecutionObservation? hostExecutionObservationFromRef(
     verifyDigest: verifyDigest,
   );
   if (observation == null) return null;
+  if (observation.kind != ref.kind) return null;
+  if (observation.kind != hostExecutionObservationKind &&
+      observation.kind != hostExecutionObservationOverflowKind) {
+    return null;
+  }
   if (ref.taskId != null && ref.taskId != observation.taskId) return null;
   if (ref.id.isNotEmpty && ref.id != observation.id) return null;
   return observation;
@@ -318,7 +411,7 @@ HostExecutionObservationAudit hostAuditExecutionObservations({
   required Iterable<DeliveryEvidenceRef> refs,
   DateTime? now,
   String? cwd,
-  bool checkExpiry = true,
+  bool checkExpiry = false,
 }) {
   final observations = <HostExecutionObservation>[];
   final violations = <HostEvidenceViolation>[];
@@ -327,6 +420,87 @@ HostExecutionObservationAudit hostAuditExecutionObservations({
     if (!hostIsExecutionObservationRef(ref)) continue;
     if (hostExecutionObservationLegacyKinds.contains(ref.kind)) {
       legacyCount++;
+      Object? decoded;
+      try {
+        decoded = jsonDecode(ref.ref);
+      } on Object {
+        violations.add(
+          HostEvidenceViolation(
+            'execution_observation_legacy_malformed',
+            'legacy execution observation ${ref.id} is not valid JSON',
+          ),
+        );
+        continue;
+      }
+      if (decoded is! Map) {
+        violations.add(
+          HostEvidenceViolation(
+            'execution_observation_legacy_malformed',
+            'legacy execution observation ${ref.id} is not a JSON object',
+          ),
+        );
+        continue;
+      }
+      final payload = decoded.cast<String, Object?>();
+      violations.add(
+        HostEvidenceViolation(
+          'execution_observation_legacy_unverified',
+          'legacy execution observation ${ref.id} lacks the standard '
+              'task/worktree/baseline/expiry/digest binding and cannot be '
+              'trusted as acceptance evidence',
+        ),
+      );
+      final legacyTask = payload['task'];
+      if (legacyTask is String &&
+          legacyTask.isNotEmpty &&
+          legacyTask != task.taskId) {
+        violations.add(
+          HostEvidenceViolation(
+            'execution_observation_task_mismatch',
+            'legacy execution observation ${ref.id} belongs to task '
+                '$legacyTask, not ${task.taskId}',
+          ),
+        );
+      }
+      final unknown = payload['unknown'];
+      if (unknown is List && unknown.isNotEmpty) {
+        violations.add(
+          HostEvidenceViolation(
+            'workspace_change_unknown',
+            'legacy execution observation ${ref.id} recorded unknown '
+                'changes',
+          ),
+        );
+      }
+      final transient = payload['transient'];
+      if (transient is List && transient.isNotEmpty) {
+        violations.add(
+          HostEvidenceViolation(
+            'execution_observation_legacy_transient',
+            'legacy execution observation ${ref.id} recorded transient '
+                'changes; consume live execution gate parameters to attribute '
+                'them',
+          ),
+        );
+      }
+      if (payload['complete'] == false) {
+        violations.add(
+          HostEvidenceViolation(
+            'execution_observation_legacy_incomplete',
+            'legacy execution observation ${ref.id} is incomplete',
+          ),
+        );
+      }
+      final issues = payload['issues'];
+      if (issues is List && issues.isNotEmpty) {
+        violations.add(
+          HostEvidenceViolation(
+            'execution_observation_legacy_issues',
+            'legacy execution observation ${ref.id} has issues: '
+                '${issues.take(3).join('; ')}',
+          ),
+        );
+      }
       continue;
     }
     final observation = hostExecutionObservationFromRef(ref);

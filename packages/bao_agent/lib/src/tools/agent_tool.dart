@@ -6,7 +6,9 @@ import 'package:path/path.dart' as p;
 
 import '../config/extensions.dart';
 import '../engine/acceptance_guard.dart';
+import '../engine/goal_verifier.dart';
 import '../engine/host_acceptance.dart';
+import '../engine/host_evidence.dart';
 import '../engine/agent_loop.dart';
 import '../engine/agent_run.dart';
 import '../engine/done_checks.dart';
@@ -1077,7 +1079,8 @@ class SubagentJob {
     final snapshot = AcceptanceSnapshot.fromCondition(
       subagentAc.trim().isEmpty ? report : subagentAc,
     );
-    final assessment = HostAcceptanceGate().assess(
+    final acceptanceGate = HostAcceptanceGate();
+    final assessment = acceptanceGate.assess(
       snapshot: snapshot,
       entries: store.chain,
       cwd: checkBase,
@@ -1087,11 +1090,30 @@ class SubagentJob {
       worktreeSnapshotTruncated:
           baselineSnapshot.truncated || afterSnapshot.truncated,
     );
-    final delivered = assessment.delivered;
-    final evidence = assessment.testEvidence;
-    _riskMatrix = assessment.matrix;
+    // Subagent completion goes through the same host acceptance port as the
+    // main agent: task/baseline/evidence binding, observation audit and
+    // verifier-run policy apply whenever an active delivery task exists.
+    final activeDeliveryTask = HostFactRecorder.activeTaskFor(
+      session,
+      cwd: checkBase,
+    );
+    final outcome = acceptanceGate.evaluate(
+      session: session,
+      cwd: checkBase,
+      assessment: assessment,
+      verdict: const VerifierVerdict(
+        VerdictKind.met,
+        reason: 'subagent report',
+      ),
+      verifierIndependent: false,
+      task: activeDeliveryTask,
+    );
+    final reviewedAssessment = outcome.assessment;
+    final delivered = reviewedAssessment.delivered;
+    final evidence = reviewedAssessment.testEvidence;
+    _riskMatrix = reviewedAssessment.matrix;
     final rejections = <String>[
-      for (final violation in assessment.violations)
+      for (final violation in reviewedAssessment.violations)
         '${violation.code}: ${violation.detail}',
       if (evidence.any((run) => run.stale))
         'stale_evidence: a recorded test run predates the last Bash/Edit '

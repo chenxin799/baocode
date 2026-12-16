@@ -209,6 +209,14 @@ class _Queued {
   }
 }
 
+class _DeliverySyncResult {
+  const _DeliverySyncResult({required this.ok, this.error, this.task});
+
+  final bool ok;
+  final String? error;
+  final DeliveryTask? task;
+}
+
 /// A turn under way.
 class _Turn {
   final CancelToken cancel = CancelToken();
@@ -2463,9 +2471,11 @@ class AgentEngine {
     try {
       final norm = normalizeDeliveryAc(sanitizeDeliveryText(condition));
       for (final task in deliveryTaskStore.activeTasks.reversed) {
-        if ((task.origin == 'goal' ||
-                task.migratedFrom == 'legacy_goal_state') &&
-            normalizeDeliveryAc(task.acceptanceCriteria) == norm) {
+        if (normalizeDeliveryAc(task.acceptanceCriteria) == norm &&
+            (task.origin == 'goal' ||
+                task.origin == 'declared' ||
+                task.migratedFrom == 'legacy_goal_state' ||
+                task.migratedFrom == 'legacy_declaration')) {
           return task;
         }
       }
@@ -2476,136 +2486,197 @@ class AgentEngine {
   }
 
   /// Mirrors an existing #19 goal settlement into the state-machine task.
-  /// This never changes whether the goal itself is met: it records the
-  /// already-settled verdict through legal transitions, so a model claim
-  /// can only reach `verify` and the verifier/host gates own `accepted` and
-  /// release settlement. A missing or unusable baseline keeps the task
-  /// unaccepted (fail closed) instead of auto-completing it.
-  void _syncDeliveryTaskOnGoalEnd({
+  /// It never decides the phase by itself: every transition goes through the
+  /// AC1 store, and for a delivery goal `met` is true only after the task was
+  /// actually written as `accepted` with a host-recorded independent verifier
+  /// run. Transition/store errors are returned to the caller, never swallowed.
+  _DeliverySyncResult _syncDeliveryTaskOnGoalEnd({
     required bool met,
     required bool sentinel,
     required bool failed,
     required bool needsHuman,
     String? reason,
     String? verifierRunId,
+    String? condition,
   }) {
     try {
       final store = deliveryTaskStore;
-      DeliveryTask? task;
-      for (final candidate in store.activeTasks.reversed) {
-        if (candidate.origin == 'goal' ||
-            candidate.migratedFrom == 'legacy_goal_state') {
-          task = candidate;
-          break;
+      final task = condition == null
+          ? (() {
+              for (final candidate in store.activeTasks.reversed) {
+                if (candidate.origin == 'goal' ||
+                    candidate.origin == 'declared' ||
+                    candidate.migratedFrom == 'legacy_goal_state' ||
+                    candidate.migratedFrom == 'legacy_declaration') {
+                  return candidate;
+                }
+              }
+              return null;
+            })()
+          : _goalDeliveryTaskFor(condition);
+      if (task == null) {
+        if (!met &&
+            (sentinel ||
+                !DeliveryLedger.hasActiveTask(session))) {
+          return const _DeliverySyncResult(ok: true);
         }
+        if (met && !sentinel && DeliveryLedger.hasActiveTask(session)) {
+          return const _DeliverySyncResult(
+            ok: false,
+            error: 'acceptance_task_missing: delivery task record is missing '
+                'while a delivery acceptance criterion is active',
+          );
+        }
+        return const _DeliverySyncResult(ok: true);
       }
-      if (task == null) return;
       if (sentinel) {
         final why = met ? 'goal_cleared' : 'conversation_cleared';
-        _driveDeliveryTask(
-          store,
-          task,
-          DeliveryPhase.cancelled,
-          DeliveryActor.host,
-          reason: why,
-          cancelReason: why,
-        );
-        return;
+        try {
+          _driveDeliveryTask(
+            store,
+            task,
+            DeliveryPhase.cancelled,
+            DeliveryActor.host,
+            reason: why,
+            cancelReason: why,
+          );
+          return _DeliverySyncResult(ok: true, task: task);
+        } on Object catch (error) {
+          return _DeliverySyncResult(ok: false, error: '$error', task: task);
+        }
       }
       if (met) {
         DeliveryTask? current = task;
-        for (var i = 0; i < 6 && current != null; i++) {
-          if (current.phase == DeliveryPhase.accepted ||
-              current.phase.isTerminal) {
-            return;
+        for (var i = 0; i < 8 && current != null; i++) {
+          if (current.phase == DeliveryPhase.accepted) {
+            return _DeliverySyncResult(ok: true, task: current);
           }
-          switch (current.phase) {
-            case DeliveryPhase.draft:
-              current = _driveDeliveryTask(
-                store,
-                current,
-                DeliveryPhase.ready,
-                DeliveryActor.host,
-              );
-            case DeliveryPhase.ready:
-              current = _driveDeliveryTask(
-                store,
-                current,
-                DeliveryPhase.running,
-                DeliveryActor.host,
-              );
-            case DeliveryPhase.waitingInput:
-              current = _driveDeliveryTask(
-                store,
-                current,
-                DeliveryPhase.running,
-                DeliveryActor.host,
-              );
-            case DeliveryPhase.running:
-              current = _driveDeliveryTask(
-                store,
-                current,
-                DeliveryPhase.verify,
-                DeliveryActor.host,
-              );
-            case DeliveryPhase.verify:
-              final gate = HostAcceptanceGate(
-                allowFixtures: trustInjectedGoalVerifier,
-              );
-              final runRecord = gate.verifiedVerifierRunRecord(
-                session: session,
-                task: current,
-                verifierRunId: verifierRunId,
-                cwd: session.cwd,
-                independent: false,
-              );
-              if (runRecord == null) {
-                _driveDeliveryTask(
+          if (current.phase.isTerminal) {
+            return _DeliverySyncResult(
+              ok: false,
+              error: 'task_terminal: task ${current.taskId} is '
+                  '${current.phase.wire}',
+              task: current,
+            );
+          }
+          try {
+            switch (current.phase) {
+              case DeliveryPhase.draft:
+                current = _driveDeliveryTask(
                   store,
                   current,
-                  DeliveryPhase.failed,
+                  DeliveryPhase.ready,
                   DeliveryActor.host,
-                  reason: 'verifier_run_invalid: no host-recorded verifier '
-                      'run for task ${current.taskId}',
                 );
-                return;
-              }
-              _driveDeliveryTask(
-                store,
-                current,
-                DeliveryPhase.accepted,
-                DeliveryActor.verifier,
-                reason: reason?.trim().isNotEmpty == true
-                    ? reason
-                    : 'goal verified by the host gate',
-                evidenceRefs: [runRecord.toDeliveryEvidenceRef()],
-              );
-              return;
-            default:
-              return;
+              case DeliveryPhase.ready:
+                current = _driveDeliveryTask(
+                  store,
+                  current,
+                  DeliveryPhase.running,
+                  DeliveryActor.host,
+                );
+              case DeliveryPhase.waitingInput:
+                current = _driveDeliveryTask(
+                  store,
+                  current,
+                  DeliveryPhase.running,
+                  DeliveryActor.host,
+                );
+              case DeliveryPhase.running:
+                current = _driveDeliveryTask(
+                  store,
+                  current,
+                  DeliveryPhase.verify,
+                  DeliveryActor.host,
+                );
+              case DeliveryPhase.verify:
+                final gate = HostAcceptanceGate(
+                  allowFixtures: trustInjectedGoalVerifier,
+                );
+                final runRecord = gate.verifiedVerifierRunRecord(
+                  session: session,
+                  task: current,
+                  verifierRunId: verifierRunId,
+                  cwd: session.cwd,
+                  independent: true,
+                );
+                if (runRecord == null) {
+                  final error = 'verifier_run_invalid: no valid host-recorded '
+                      'independent verifier run for task ${current.taskId}';
+                  try {
+                    _driveDeliveryTask(
+                      store,
+                      current,
+                      DeliveryPhase.failed,
+                      DeliveryActor.host,
+                      reason: error,
+                    );
+                  } on Object {
+                    // The original error is returned below.
+                  }
+                  return _DeliverySyncResult(ok: false, error: error, task: current);
+                }
+                final accepted = _driveDeliveryTask(
+                  store,
+                  current,
+                  DeliveryPhase.accepted,
+                  DeliveryActor.verifier,
+                  reason: reason?.trim().isNotEmpty == true
+                      ? reason
+                      : 'goal verified by the host gate',
+                  evidenceRefs: [runRecord.toDeliveryEvidenceRef()],
+                );
+                return _DeliverySyncResult(ok: true, task: accepted);
+              default:
+                return _DeliverySyncResult(
+                  ok: false,
+                  error: 'illegal_phase: ${current.phase.wire}',
+                  task: current,
+                );
+            }
+          } on DeliveryTaskError catch (error) {
+            return _DeliverySyncResult(
+              ok: false,
+              error: '${error.code}: ${error.message}',
+              task: current,
+            );
+          } on Object catch (error) {
+            return _DeliverySyncResult(ok: false, error: '$error', task: current);
           }
         }
-        return;
+        return const _DeliverySyncResult(
+          ok: false,
+          error: 'transition loop exhausted',
+        );
       }
-      if (!failed && !needsHuman) return;
-      if (task.phase.isTerminal) return;
+      if (!failed && !needsHuman) {
+        return _DeliverySyncResult(ok: true, task: task);
+      }
+      if (task.phase.isTerminal) {
+        return _DeliverySyncResult(ok: true, task: task);
+      }
       final cleanup = reason?.trim() ?? '';
       final why = needsHuman
           ? 'needs_human${cleanup.isEmpty ? '' : ': $cleanup'}'
           : (cleanup.isEmpty ? 'goal_failed' : cleanup);
-      _driveDeliveryTask(
-        store,
-        task,
-        DeliveryPhase.failed,
-        DeliveryActor.host,
-        reason: why,
-      );
-    } on Object {
-      // Never alters #19 goal settlement; the task simply stays unaccepted.
+      try {
+        final updated = _driveDeliveryTask(
+          store,
+          task,
+          DeliveryPhase.failed,
+          DeliveryActor.host,
+          reason: why,
+        );
+        return _DeliverySyncResult(ok: true, task: updated);
+      } on Object catch (error) {
+        return _DeliverySyncResult(ok: false, error: '$error', task: task);
+      }
+    } on Object catch (error) {
+      return _DeliverySyncResult(ok: false, error: '$error');
     }
   }
 
-  DeliveryTask? _driveDeliveryTask(
+  DeliveryTask _driveDeliveryTask(
     DeliveryTaskStore store,
     DeliveryTask task,
     DeliveryPhase to,
@@ -2613,22 +2684,16 @@ class AgentEngine {
     String? reason,
     String? cancelReason,
     List<DeliveryEvidenceRef> evidenceRefs = const [],
-  }) {
-    try {
-      return store
-          .transition(
-            taskId: task.taskId,
-            to: to,
-            actor: actor,
-            reason: reason,
-            cancelReason: cancelReason,
-            evidenceRefs: evidenceRefs,
-          )
-          .task;
-    } on Object {
-      return null;
-    }
-  }
+  }) => store
+      .transition(
+        taskId: task.taskId,
+        to: to,
+        actor: actor,
+        reason: reason,
+        cancelReason: cancelReason,
+        evidenceRefs: evidenceRefs,
+      )
+      .task;
 
   int get _tokensSoFar => session.modelUsage.values.fold(
     0,
@@ -2648,6 +2713,10 @@ class AgentEngine {
   }
 
   /// Ends the goal: met (or cleared, as a [sentinel]), or given up on.
+  /// A delivery goal settles `met=true` only after the AC1 task was actually
+  /// written to `accepted`; a transition/store failure turns the settlement
+  /// into an explicit failed/needs_human outcome instead of a contradictory
+  /// met goal.
   void _endGoal({
     required bool met,
     bool sentinel = false,
@@ -2657,26 +2726,57 @@ class AgentEngine {
     List<String> residualRisks = const [],
     Map<String, Object?>? details,
     String? verifierRunId,
+    bool skipDeliverySync = false,
   }) {
     final condition = session.goal;
     if (condition == null) return;
     session.hooks.sessionHooks.removeWhere(
       (hook) => hook.source == 'sessionHook' && hook.event == HookEvent.stop,
     );
+    var finalMet = met;
+    var finalFailed = failed;
+    var finalNeedsHuman = needsHuman;
+    var finalReason = reason;
+    final finalDetails = <String, Object?>{...?details};
+    if (!skipDeliverySync) {
+      final sync = _syncDeliveryTaskOnGoalEnd(
+        met: met,
+        sentinel: sentinel,
+        failed: failed,
+        needsHuman: needsHuman,
+        reason: reason,
+        verifierRunId: verifierRunId,
+        condition: condition,
+      );
+      if (!sync.ok) {
+        final error = sync.error ?? 'unknown_delivery_sync_error';
+        finalDetails['deliverySyncError'] = error;
+        if (met && !sentinel) {
+          finalMet = false;
+          finalFailed = true;
+          finalNeedsHuman = true;
+          finalReason = 'delivery_acceptance_failed: $error';
+        } else if (finalReason != null) {
+          finalReason = '$finalReason (delivery_sync_failed: $error)';
+        } else {
+          finalReason = 'delivery_sync_failed: $error';
+        }
+      }
+    }
     _goalRecord({
       'condition': condition,
-      'met': met,
+      'met': finalMet,
       if (sentinel) 'sentinel': true,
-      if (failed) 'failed': true,
-      if (needsHuman) 'needsHuman': true,
+      if (finalFailed) 'failed': true,
+      if (finalNeedsHuman) 'needsHuman': true,
       'status': sentinel
-          ? (met ? 'cleared' : 'active')
-          : met
+          ? (finalMet ? 'cleared' : 'active')
+          : finalMet
           ? 'met'
-          : needsHuman
+          : finalNeedsHuman
           ? 'needs_human'
           : 'failed',
-      'reason': ?reason,
+      'reason': ?finalReason,
       if (residualRisks.isNotEmpty) 'residualRisks': residualRisks,
       if (session.goalBudget case final budget?) 'budget': budget.toJson(),
       if (!sentinel) ...{
@@ -2685,16 +2785,8 @@ class AgentEngine {
           'durationMs': DateTime.now().difference(at).inMilliseconds,
         'tokens': _tokensSoFar - session.goalTokensAtStart,
       },
-      ...?details,
+      if (finalDetails.isNotEmpty) ...finalDetails,
     });
-    _syncDeliveryTaskOnGoalEnd(
-      met: met,
-      sentinel: sentinel,
-      failed: failed,
-      needsHuman: needsHuman,
-      reason: reason,
-      verifierRunId: verifierRunId,
-    );
     session.goal = null;
     session.goalSetAt = null;
     session.goalBudget = null;
@@ -2907,8 +2999,9 @@ class AgentEngine {
               (injectedVerifier ? 'injected-verifier' : null),
         );
         verifierRunId = runRecord?.id;
-      } on Object {
+      } on Object catch (error) {
         verifierRunId = null;
+        session.noteHostEvidenceIssue('verifier_run: $error');
       }
     }
     _lastVerifierRunId = verifierRunId;
@@ -2920,6 +3013,18 @@ class AgentEngine {
             cwd: session.cwd,
             ledger: ledger,
           );
+    final authorizationProposals = <HostAuthorizationProposal>[
+      if (assessment.delivery case final delivery? when delivery.active)
+        for (final exemption in delivery.exemptions)
+          if (asText(exemption['kind']) == 'userAuthorizedMechanical')
+            HostAuthorizationProposal(
+              authorizationText: asText(exemption['authorization']),
+              toolName: asText(exemption['tool']),
+              toolUseId: asText(exemption['toolUseId']),
+              inputDigest: asText(exemption['inputDigest']),
+              mechanicalExemptionOnly: true,
+            ),
+    ];
     final outcome = acceptanceGate.evaluate(
       session: session,
       cwd: session.cwd,
@@ -2932,9 +3037,66 @@ class AgentEngine {
       requireVerifierRun:
           deliveryTask != null && verdict.kind == VerdictKind.met,
       expectedEvidenceDigest: _lastVerifierEvidenceDigest,
+      authorizationProposals: authorizationProposals,
       extraViolations: legacyViolations,
     );
     final decision = outcome.decision;
+
+    if (verdict.kind == VerdictKind.met &&
+        deliveryTask != null &&
+        !decision.settleMet &&
+        _injectedGoalVerifier == null &&
+        !_lastVerifierIndependent &&
+        _lastVerifierRun == null &&
+        !requiresIndependent &&
+        !envSubagent &&
+        assessment.violations.isEmpty &&
+        outcome.hostViolations.isNotEmpty &&
+        outcome.hostViolations.every(
+          (v) =>
+              v.code == 'verifier_run_missing_report' ||
+              v.code == 'verifier_not_independent',
+        )) {
+      // #19 low-cost quick verifier factual path: it may settle a non-delivery
+      // goal, but it can never promote a delivery task to accepted. Keep the
+      // task explicitly out of accepted and let the host gate own delivery
+      // acceptance.
+      try {
+        deliveryTaskStore.cancelTask(
+          taskId: deliveryTask.taskId,
+          reason: 'quick_verifier_not_independent: delivery acceptance needs '
+              'an independent read-only verifier run report',
+          actor: DeliveryActor.host,
+        );
+        session.resetGoalCircuitBreaker();
+        _replyFingerprintTracker.reset();
+        _endGoal(
+          met: true,
+          reason: reason,
+          residualRisks: decision.residualRisks,
+          details: {
+            ..._assessmentDetails(assessment, verdict: verdict),
+            'hostAcceptance': outcome.toJson(),
+            'quickFactualPath': true,
+          },
+          skipDeliverySync: true,
+        );
+      } on Object catch (error) {
+        _replyFingerprintTracker.reset();
+        _endGoal(
+          met: false,
+          failed: true,
+          needsHuman: true,
+          reason: 'delivery_acceptance_failed: quick verifier cannot accept '
+              'delivery task: $error',
+          details: {
+            ..._assessmentDetails(assessment, verdict: verdict),
+            'hostAcceptance': outcome.toJson(),
+          },
+        );
+      }
+      return const HookResult();
+    }
 
     if (verdict.kind == VerdictKind.met) {
       if (decision.settleMet) {

@@ -1121,6 +1121,7 @@ class DeliveryLedger {
         'kind': parsed.kind,
         'reason': parsed.reason,
         if (parsed.authorization != null) 'authorization': parsed.authorization,
+        'inputDigest': _canonicalDigest(input),
         'boundedCount': used + 1,
         'limit': maxExemptions,
       });
@@ -2076,6 +2077,19 @@ class DeliveryLedger {
 
   static String _digest(String text) =>
       sha256.convert(utf8.encode(text)).toString();
+
+  static String _canonicalDigest(Object? value) {
+    Object? normalize(Object? item) {
+      if (item is Map) {
+        final keys = [for (final key in item.keys) '$key']..sort();
+        return {for (final key in keys) key: normalize(item[key])};
+      }
+      if (item is List) return [for (final entry in item) normalize(entry)];
+      return item;
+    }
+
+    return _digest(jsonEncode(normalize(value)));
+  }
 
   static String _digestOrAbsent(String? content) =>
       content == null ? 'absent' : _digest(content);

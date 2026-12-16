@@ -68,7 +68,10 @@ export 'src/engine/host_evidence.dart'
         HostEvidenceViolation,
         HostFactRecorder,
         defaultHostEvidenceTtl,
-        hostEvidenceSchemaVersion;
+        hostEvidenceSchemaVersion,
+        maxHostFactSegments,
+        maxHostFactsPerSegment,
+        maxHostKeyFacts;
 export 'src/engine/host_execution_observation.dart'
     show
         HostExecutionObservation,

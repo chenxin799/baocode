@@ -32,6 +32,7 @@ class HostAuthorizationProposal {
     this.toolName,
     this.toolUseId,
     this.inputDigest,
+    this.mechanicalExemptionOnly = false,
   });
 
   factory HostAuthorizationProposal.fromJson(Object? raw) {
@@ -57,6 +58,13 @@ class HostAuthorizationProposal {
   final String? toolName;
   final String? toolUseId;
   final String? inputDigest;
+
+  /// True only for the #19 Edit/Write userAuthorizedMechanical exemption
+  /// path: a real user consent quote may authorize that concrete mechanical
+  /// edit while headless, still bound to tool/toolUseId/inputDigest, explicit
+  /// consent and a short-lived host fact. General authorization proposals
+  /// default to false and are denied headless.
+  final bool mechanicalExemptionOnly;
 }
 
 class HostAuthorizationResult {
@@ -89,40 +97,39 @@ class HostAuthorizationResult {
 String normalizeHostAuthorizationText(String text) =>
     text.trim().toLowerCase().replaceAll(RegExp(r'\s+'), ' ');
 
-/// Whether [quote] appears verbatim (modulo whitespace/case) in user prompt
-/// records kept by the host. Meta reminders, tool results and model text are
-/// not prompts and can never authorize anything.
-bool hostUserQuoteAuthorized(AgentSession session, String quote) {
+const int minHostAuthorizationQuoteChars = 12;
+const Duration hostAuthorizationGrantTtl = Duration(minutes: 10);
+
+final RegExp _explicitConsentPattern = RegExp(
+  r'\b(?:approve|approved|authorize|authorized|permission|allowed|allow|'
+  r'yes|proceed|go ahead|you may|do it|ok to|consent|confirm)\b|'
+  r'同意|授权|允许|批准|确认|照做|去做|执行吧|可以修改|可以做',
+  caseSensitive: false,
+);
+
+/// Whether [quote] is an explicit consent phrase (not just any short phrase
+/// from a user message). Still only a proposal component; the host matches it
+/// to the actual prompt and binds it to the concrete action scope.
+bool hostQuoteHasExplicitConsent(String quote) {
   final normalized = normalizeHostAuthorizationText(quote);
-  if (normalized.length < 4) return false;
-  try {
-    for (final entry in session.store.prompts) {
-      final content = asMap(entry['message'])['content'];
-      final parts = <String>[];
-      if (content is String) {
-        parts.add(content);
-      } else {
-        for (final raw in asList(content)) {
-          final block = asMap(raw);
-          if (block['type'] == 'text') parts.add('${block['text'] ?? ''}');
-        }
-      }
-      if (normalizeHostAuthorizationText(parts.join(' ')).contains(normalized)) {
-        return true;
-      }
-    }
-  } on Object {
-    return false;
-  }
-  return false;
+  if (normalized.length < minHostAuthorizationQuoteChars) return false;
+  return _explicitConsentPattern.hasMatch(normalized);
 }
 
-String? _matchingUserPromptUuid(
-  AgentSession session,
-  String quote,
-) {
+/// Whether [quote] appears verbatim (modulo whitespace/case) in user prompt
+/// records kept by the host AND is an explicit consent phrase. Meta
+/// reminders, tool results and model text are not prompts and can never
+/// authorize anything. Kept for compatibility; [HostAuthorizationGate]
+/// additionally binds the action/toolUseId/inputDigest scope and records a
+/// host fact.
+bool hostUserQuoteAuthorized(AgentSession session, String quote) {
+  if (!hostQuoteHasExplicitConsent(quote)) return false;
+  return _matchingUserPrompt(session, quote) != null;
+}
+
+String? _matchingUserPrompt(AgentSession session, String quote) {
   final normalized = normalizeHostAuthorizationText(quote);
-  if (normalized.length < 4) return null;
+  if (normalized.length < minHostAuthorizationQuoteChars) return null;
   try {
     for (final entry in session.store.prompts) {
       final content = asMap(entry['message'])['content'];
@@ -145,6 +152,9 @@ String? _matchingUserPromptUuid(
   }
   return null;
 }
+
+String claimedToolName(HostAuthorizationProposal proposal) =>
+    proposal.toolName?.trim() ?? '';
 
 class HostAuthorizationGate {
   HostAuthorizationGate({
@@ -206,20 +216,57 @@ class HostAuthorizationGate {
         );
       }
     }
+    // Headless default: no interactive authorization; no model-authored
+    // phrase can substitute for a headed host permission answer. The #19
+    // mechanical Edit/Write exemption may still use a scoped real user quote.
+    final mechanicalEdit =
+        proposal.mechanicalExemptionOnly &&
+        (claimedToolName(proposal) == 'Edit' ||
+            claimedToolName(proposal) == 'Write' ||
+            claimedToolName(proposal) == 'NotebookEdit');
+    if (!session.options.canAsk && !mechanicalEdit) {
+      violations.add(
+        const HostEvidenceViolation(
+          'authorization_headless_default_deny',
+          'headless sessions default to no authorization; interactive '
+              'permission events and quote grants are denied',
+        ),
+      );
+      return HostAuthorizationResult(allowed: false, violations: violations);
+    }
+    if (violations.isNotEmpty) {
+      return HostAuthorizationResult(allowed: false, violations: violations);
+    }
 
+    final claimedTool = proposal.toolName?.trim() ?? '';
+    final claimedUse = proposal.toolUseId?.trim() ?? '';
+    final claimedDigest = proposal.inputDigest?.trim() ?? '';
+    final scopeMissing =
+        claimedTool.isEmpty ||
+        claimedUse.isEmpty ||
+        claimedDigest.isEmpty;
     final eventId = proposal.permissionEventId?.trim() ?? '';
+    if (scopeMissing && eventId.isEmpty) {
+      return const HostAuthorizationResult(
+        allowed: false,
+        violations: [
+          HostEvidenceViolation(
+            'authorization_scope_missing',
+            'authorization must name the concrete toolName, toolUseId and '
+                'inputDigest it is scoped to',
+          ),
+        ],
+      );
+    }
     if (eventId.isNotEmpty) {
-      if (!session.options.canAsk) {
+      if (scopeMissing) {
         violations.add(
           const HostEvidenceViolation(
-            'authorization_headless_default_deny',
-            'headless sessions do not authorize by interactive permission '
-                'events; no UI prompt is created',
+            'authorization_scope_missing',
+            'authorization must name the concrete toolName, toolUseId and '
+                'inputDigest it is scoped to',
           ),
         );
-      }
-      if (violations.isNotEmpty) {
-        return HostAuthorizationResult(allowed: false, violations: violations);
       }
       final journal = HostEvidenceJournal.forSession(session);
       final view = journal.load();
@@ -250,8 +297,7 @@ class HostAuthorizationGate {
           violations: [
             HostEvidenceViolation(
               'authorization_event_missing',
-              'permission event $eventId was not recorded by the host '
-                  'permission flow',
+              'permission event $eventId was not recorded by the host',
             ),
           ],
         );
@@ -299,7 +345,7 @@ class HostAuthorizationGate {
         );
       }
       final origin = asText(record.facts['origin']);
-      if (origin != 'user') {
+      if (origin != 'user' && origin != 'user_words') {
         violations.add(
           HostEvidenceViolation(
             'authorization_not_user_permission',
@@ -317,9 +363,19 @@ class HostAuthorizationGate {
           ),
         );
       }
-      final claimedTool = proposal.toolName?.trim() ?? '';
       final actualTool = asText(record.facts['toolName']) ?? '';
-      if (claimedTool.isNotEmpty && claimedTool != actualTool) {
+      final actualUse = asText(record.facts['toolUseId']) ?? '';
+      final actualDigest = asText(record.facts['inputDigest']) ?? '';
+      if (actualTool.isEmpty || actualUse.isEmpty || actualDigest.isEmpty) {
+        violations.add(
+          const HostEvidenceViolation(
+            'authorization_event_scope_missing',
+            'the host permission event does not carry a complete concrete '
+                'action scope (toolName/toolUseId/inputDigest)',
+          ),
+        );
+      }
+      if (claimedTool != actualTool) {
         violations.add(
           HostEvidenceViolation(
             'authorization_scope_mismatch',
@@ -327,9 +383,7 @@ class HostAuthorizationGate {
           ),
         );
       }
-      final claimedUse = proposal.toolUseId?.trim() ?? '';
-      final actualUse = asText(record.facts['toolUseId']) ?? '';
-      if (claimedUse.isNotEmpty && claimedUse != actualUse) {
+      if (claimedUse != actualUse) {
         violations.add(
           HostEvidenceViolation(
             'authorization_scope_mismatch',
@@ -338,9 +392,7 @@ class HostAuthorizationGate {
           ),
         );
       }
-      final claimedDigest = proposal.inputDigest?.trim() ?? '';
-      final actualDigest = asText(record.facts['inputDigest']) ?? '';
-      if (claimedDigest.isNotEmpty && claimedDigest != actualDigest) {
+      if (claimedDigest != actualDigest) {
         violations.add(
           const HostEvidenceViolation(
             'authorization_scope_mismatch',
@@ -357,15 +409,12 @@ class HostAuthorizationGate {
       }
       return HostAuthorizationResult(
         allowed: true,
-        origin: 'user_permission',
+        origin: origin == 'user_words' ? 'user_words' : 'user_permission',
         evidenceId: record.id,
         eventRecord: record,
       );
     }
 
-    if (violations.isNotEmpty) {
-      return HostAuthorizationResult(allowed: false, violations: violations);
-    }
     final quote = proposal.authorizationText?.trim() ?? '';
     if (quote.isEmpty) {
       return const HostAuthorizationResult(
@@ -373,13 +422,27 @@ class HostAuthorizationGate {
         violations: [
           HostEvidenceViolation(
             'authorization_missing',
-            'no host permission event id and no user-word authorization quote '
-                'was given',
+            'no host permission event id and no scoped user-word consent '
+                'quote was given',
           ),
         ],
       );
     }
-    final promptUuid = _matchingUserPromptUuid(session, quote);
+    final normalizedQuote = normalizeHostAuthorizationText(quote);
+    if (normalizedQuote.length < minHostAuthorizationQuoteChars ||
+        !_explicitConsentPattern.hasMatch(normalizedQuote)) {
+      return const HostAuthorizationResult(
+        allowed: false,
+        violations: [
+          HostEvidenceViolation(
+            'authorization_quote_not_explicit_consent',
+            'a user-word authorization must be an explicit consent phrase '
+                'for the scoped action, not an arbitrary short phrase',
+          ),
+        ],
+      );
+    }
+    final promptUuid = _matchingUserPrompt(session, quote);
     if (promptUuid == null) {
       return const HostAuthorizationResult(
         allowed: false,
@@ -394,14 +457,51 @@ class HostAuthorizationGate {
       );
     }
     final digest = deliveryDigest(
-      '${task.taskId}\u0000$promptUuid\u0000'
-      '${normalizeHostAuthorizationText(quote)}',
+      '${task.taskId}\u0000$promptUuid\u0000$claimedTool\u0000'
+      '$claimedUse\u0000$claimedDigest\u0000$normalizedQuote',
     );
+    final grantEventId = 'authw_${digest.substring(0, 20)}';
+    HostEvidenceRecord record;
+    try {
+      record = HostEvidenceJournal.forSession(session).append(
+        kind: HostEvidenceKind.permissionEvent,
+        task: task,
+        sourceId: 'quote:$grantEventId',
+        id: 'hev_$grantEventId',
+        facts: {
+          'eventId': grantEventId,
+          'toolName': claimedTool,
+          'toolUseId': claimedUse,
+          'inputDigest': claimedDigest,
+          'decision': 'allow',
+          'origin': 'user_words',
+          'reasonType': 'user_words',
+          'main': true,
+          'promptUuid': promptUuid,
+          'quote': normalizedQuote,
+          'explicitConsent': true,
+        },
+        ttl: hostAuthorizationGrantTtl,
+        now: at,
+      );
+    } on Object catch (error) {
+      session.noteHostEvidenceIssue('authorization fact: $error');
+      return HostAuthorizationResult(
+        allowed: false,
+        violations: [
+          HostEvidenceViolation(
+            'authorization_fact_write_failed',
+            'could not record the scoped authorization host fact: $error',
+          ),
+        ],
+      );
+    }
     return HostAuthorizationResult(
       allowed: true,
       origin: 'user_words',
-      evidenceId: 'authw_${digest.substring(0, 20)}',
+      evidenceId: record.id,
       promptUuid: promptUuid,
+      eventRecord: record,
     );
   }
 }
