@@ -2319,6 +2319,28 @@ void main() {
       expect(parsedLegacy, isNotNull);
       expect(parsedLegacy!.hasLegacyShortTtl, isTrue);
       expect(parsedLegacy.validateForTask(stored2, cwd: h.cwd), isEmpty);
+      // A forged short-TTL observation cannot bypass worktree/version/
+      // baseline binding checks.
+      final forgedLegacy = ExecutionObservation.create(
+        id: 'obs_forged_30m',
+        kind: executionObservationKind,
+        taskId: task.taskId,
+        worktreeRoot: p.join(h.root, 'elsewhere'),
+        worktreeVersion: 'git:deadbeefdeadbeefdeadbeefdeadbeefdeadbeef',
+        baselineDigest: 'wrong-baseline',
+        sourceId: 'op_forged',
+        facts: const {'tool': 'Bash', 'status': 'completed', 'complete': true},
+        recordedAt: DateTime.now().subtract(const Duration(hours: 2)),
+        ttl: const Duration(minutes: 30),
+      );
+      final forgedProblems = forgedLegacy.validateForTask(
+        stored2,
+        cwd: h.cwd,
+      );
+      expect(forgedProblems, contains('observation_worktree_mismatch'));
+      expect(forgedProblems, contains('observation_worktree_version_mismatch'));
+      expect(forgedProblems, contains('observation_baseline_mismatch'));
+      expect(forgedProblems, contains('observation_cwd_outside_worktree'));
     });
 
     test('N4b degraded risk-index overflow is persisted as tombstone and '
@@ -2387,6 +2409,52 @@ void main() {
         cancel: CancelToken(),
       );
       expect(handle, isNull);
+    });
+
+    test('P1 dotted and undotted new-directory transient tamper races are '
+        'never mis-green (repeated runs)', () async {
+      final h = await _boot(files: {'test/counter_test.dart': 'void main() {}\n'});
+      addTearDown(h.dispose);
+      h.engine.declareTask(_ac, source: 'host');
+      for (final dirPrefix in ['newd.v1', 'newd']) {
+        for (var i = 0; i < 8; i++) {
+          final dir = '$dirPrefix$i';
+          final command =
+              'f=foo_test.dart; mkdir -p $dir && printf tamper > $dir/\$f '
+              '&& rm -rf $dir';
+          final id = 'toolu_p1_${dirPrefix.replaceAll('.', '_')}_$i';
+          await _runBash(h, command, id: id);
+          final op = h.engine.session.changeTracker.operations
+              .where((o) => o.toolUseId == id)
+              .single;
+          final target = p.normalize(p.join(h.cwd, dir, 'foo_test.dart'));
+          final decision = _gateFor(
+            h,
+            changed: op.changedPaths,
+            transient: op.transientPaths,
+            unknown: op.unknownPaths,
+            incomplete: !op.complete,
+            issues: op.issues,
+          );
+          expect(
+            decision.settleMet,
+            isFalse,
+            reason:
+                '$dir complete=${op.complete} changed=${op.changedPaths} '
+                'transient=${op.transientPaths} unknown=${op.unknownPaths} '
+                'issues=${op.issues}',
+          );
+          // Either the test path itself was observed, or the operation
+          // failed closed as incomplete/unknown; never a clean silent pass.
+          expect(
+            op.transientPaths.contains(target) ||
+                op.unknownPaths.contains(target) ||
+                !op.complete,
+            isTrue,
+            reason: '$dir issues=${op.issues}',
+          );
+        }
+      }
     });
   });
 }

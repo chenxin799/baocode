@@ -409,11 +409,7 @@ class ExecutionObservation {
     final problems = <String>[];
     if (!digestValid) problems.add('observation_digest_invalid');
     if (taskId != task.taskId) problems.add('observation_task_mismatch');
-    if (hasLegacyShortTtl) {
-      // Migrated historical observation from the old 30m contract: keep
-      // digest/task integrity only, never block current acceptance.
-      return problems;
-    }
+    final legacyShort = hasLegacyShortTtl;
     final taskRoot = p.normalize(p.absolute(task.worktree.root));
     final wt = p.normalize(p.absolute(worktreeRoot));
     final nested = wt != taskRoot && p.isWithin(taskRoot, wt);
@@ -427,7 +423,7 @@ class ExecutionObservation {
           c == wt ||
           p.isWithin(wt, c);
       if (!nested) {
-        if (!(c == wt || p.isWithin(wt, c) || c == taskRoot)) {
+        if (!(c == wt || p.isWithin(wt, c))) {
           problems.add('observation_cwd_outside_worktree');
         }
       } else if (!inTask) {
@@ -481,7 +477,7 @@ class ExecutionObservation {
         problems.add('observation_baseline_mismatch');
       }
     }
-    if (checkExpiry) {
+    if (checkExpiry && !legacyShort) {
       final expiry = DateTime.tryParse(expiresAt)?.toUtc();
       final at = (now ?? DateTime.now()).toUtc();
       if (expiry == null || !expiry.isAfter(at)) {

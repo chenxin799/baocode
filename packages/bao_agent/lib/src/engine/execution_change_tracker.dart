@@ -861,15 +861,12 @@ class _WorktreeWatchHub {
         final knownExistingPath = token.beforeFileRels.contains(rel) ||
             token.beforeDirRels.contains(rel) ||
             _seenDirs.contains(rel);
-        if (type == FileSystemEntityType.notFound &&
-            !knownExistingPath &&
-            !p.basename(rel).contains('.')) {
-          // A created path that vanished before the watcher could attach
-          // looks like a directory that was created and removed inside the
-          // operation; its contents could not be observed (fail closed).
-          // Existing directories deleted/moved by the operation are known
-          // via the before directory set and are not mistaken for lost new
-          // directories.
+        if (type == FileSystemEntityType.notFound && !knownExistingPath) {
+          // A created path that vanished before the watcher could inspect
+          // or attach to it (whether or not its name contains a dot) may
+          // have hidden a directory with transient file changes. Existing
+          // file/dir deletions are known via before sets and do not raise
+          // this; unknown vanished paths fail closed.
           token.issue('watch_directory_vanished:$rel');
         }
       }
