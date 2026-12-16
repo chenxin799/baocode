@@ -347,6 +347,7 @@ class AgentEngine {
     }
     session.scheduler.dispose();
     await session.tasks.stopAll().catchError((Object _) {});
+    await session.changeTracker.dispose().catchError((Object _) {});
     await session.mcp.close().catchError((Object _) {});
     _done.complete();
   }

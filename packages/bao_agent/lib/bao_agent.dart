@@ -59,7 +59,23 @@ export 'src/engine/execution_change_tracker.dart'
         ExecutionChangeReport,
         ExecutionChangeTracker,
         ExecutionOperation,
-        ExecutionOperationStatus;
+        ExecutionOperationHandle,
+        ExecutionOperationStatus,
+        defaultExecutionWatchMaxDirs,
+        trackedExecutionTools;
+export 'src/engine/execution_observation.dart'
+    show
+        ExecutionGateParameters,
+        ExecutionObservation,
+        declarativeEvidenceRefs,
+        executionObservationFromRef,
+        executionObservationKind,
+        executionObservationOverflowKind,
+        executionObservationRefs,
+        executionObservationsFromTask,
+        executionObservationTtl,
+        isExecutionObservationKind,
+        isExecutionObservationRef;
 export 'src/engine/session_store.dart' show SessionStore, agentVersion;
 export 'src/prompts/system_prompt.dart' show defaultCoreSystemPrompt;
 export 'src/tools/file_index.dart' show FileIndex;

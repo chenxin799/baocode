@@ -1762,6 +1762,7 @@ class AgentLoop {
       handle = null;
     }
     try {
+      handle?.markToolStarted();
       output = await tool.call(input, context);
     } on ToolFailure catch (failure) {
       output = ToolOutput.error(failure.message, result: failure.result);

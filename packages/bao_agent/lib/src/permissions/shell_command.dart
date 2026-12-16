@@ -820,9 +820,6 @@ const _readOnlyPrograms = {
   'dust',
   'tokei',
   'cloc',
-  'awk',
-  'gawk',
-  'mawk',
 };
 
 bool _readOnlyGit(List<String> args) {

@@ -7,6 +7,7 @@ import 'package:bao_agent/src/engine/execution_change_tracker.dart';
 import 'package:bao_agent/src/engine/goal_verifier.dart';
 import 'package:bao_agent/src/engine/risk_test_matrix.dart';
 import 'package:bao_agent/src/engine/tasks.dart';
+import 'package:bao_agent/src/permissions/shell_command.dart' show isReadOnlyCommand;
 import 'package:bao_agent/src/hooks/hooks.dart' show HookEvent, HookResult;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
@@ -40,9 +41,7 @@ List<DeliveryEvidenceRef> _execRefs(Harness h, String taskId) {
   final task = DeliveryTaskStore.forSession(h.engine.session).task(taskId);
   return [
     for (final ref in task?.evidenceRefs ?? const <DeliveryEvidenceRef>[])
-      if (ref.kind == 'execution_change' ||
-          ref.kind == 'execution_change_overflow')
-        ref,
+      if (isExecutionObservationKind(ref.kind)) ref,
   ];
 }
 
@@ -139,7 +138,8 @@ void main() {
       expect(File(p.join(h.cwd, 'declared.txt')).readAsStringSync(), 'old\n');
 
       // A direct tracker operation whose Edit declaration names declared.txt
-      // while the real write is elsewhere still records the real change.
+      // while the real write is elsewhere records the real side effect as
+      // unknown/out-of-scope, not as a declared edit.
       final handle = await tracker.beginOperation(
         toolName: 'Edit',
         isReadOnly: false,
@@ -152,30 +152,45 @@ void main() {
         cancel: CancelToken(),
       );
       expect(handle, isNotNull);
+      handle!.markToolStarted();
       File(p.join(h.cwd, 'side-effect.txt')).writeAsStringSync('side\n');
-      await handle!.finish();
+      await handle.finish();
       op = _lastOp(h);
       expect(op.toolUseId, 'toolu_declared_only');
       expect(op.declaredPaths, contains(p.normalize(p.join(h.cwd, 'declared.txt'))));
-      expect(op.changedPaths, contains(p.normalize(p.join(h.cwd, 'side-effect.txt'))));
+      expect(op.unknownPaths, contains(p.normalize(p.join(h.cwd, 'side-effect.txt'))));
+      expect(op.changedPaths, isNot(contains(p.normalize(p.join(h.cwd, 'side-effect.txt')))));
       expect(op.changedPaths, isNot(contains(p.normalize(p.join(h.cwd, 'declared.txt')))));
+      expect(op.issues, contains('unexpected_change_outside_tool_scope'));
 
       final refs = _execRefs(h, task.taskId);
       expect(refs, isNotEmpty);
       for (final ref in refs) {
         expect(ref.taskId, task.taskId);
         expect(ref.actor, DeliveryActor.system);
-        expect(ref.note, contains('not an authorization or acceptance'));
+        expect(ref.note, contains('not a declarative evidence claim'));
+        expect(ref.note, contains('authorization'));
+        expect(ref.kind, anyOf(
+          executionObservationKind,
+          executionObservationOverflowKind,
+        ));
         final payload = jsonDecode(ref.ref) as Map<String, Object?>;
-        expect(payload['task'], task.taskId);
-        expect(payload['agent'], 'main');
+        expect(payload['id'], ref.id);
+        expect(payload['taskId'], task.taskId);
         expect(payload['worktree'], p.normalize(h.cwd));
+        final facts = payload['facts'] as Map;
+        expect(facts['agentId'], 'main');
       }
       // Tracking records evidence references only; it never claims a
       // transition or an authorization on its own.
       final current = DeliveryTaskStore.forSession(h.engine.session).task(task.taskId)!;
       expect(current.phase, DeliveryPhase.ready);
-      expect(current.evidenceRefs.any((r) => r.kind == 'execution_change'), isTrue);
+      expect(
+        current.evidenceRefs.any(
+          (r) => r.kind == executionObservationKind,
+        ),
+        isTrue,
+      );
     });
 
     test('covers tee, external script, subprocess, find-exec, untracked '
@@ -923,7 +938,7 @@ void main() {
       final stored = h.engine.deliveryTaskStore.task(task.taskId)!;
       expect(stored.phase, DeliveryPhase.ready);
       expect(
-        stored.evidenceRefs.any((r) => r.kind == 'execution_change'),
+        stored.evidenceRefs.any((r) => r.kind == executionObservationKind),
         isTrue,
       );
       final result = await _checkGoal(h.engine);
@@ -933,6 +948,672 @@ void main() {
       expect(last['needsHuman'], true);
       expect('${last['reason']}', contains('workspace_change_unknown'));
       expect(verifier.calls, greaterThanOrEqualTo(1));
+    });
+
+    test('H1 awk is not read-only: tracked, transient test tamper recorded, '
+        'and both AC3 and #19 gates reject', () async {
+      final h = await _boot(files: {
+        'test/expected.txt': 'orig\n',
+      });
+      addTearDown(h.dispose);
+      final task = h.engine.declareTask(_ac, source: 'host');
+      final testFile = p.normalize(p.join(h.cwd, 'test', 'expected.txt'));
+      const command =
+          "awk 'BEGIN{system(\"cd test; echo tamper > expected.txt; echo orig > expected.txt\")}'";
+      expect(isReadOnlyCommand(command), isFalse);
+      await _runBash(h, command, id: 'toolu_awk');
+      final op = h.engine.session.changeTracker.operations
+          .where((o) => o.toolUseId == 'toolu_awk')
+          .single;
+      expect(op.taskId, task.taskId);
+      expect(op.toolStarted, isTrue);
+      expect(op.transientPaths, contains(testFile));
+      expect(op.changedPaths, isEmpty);
+      final mutations = extractBashWorkspaceMutations(
+        h.engine.session.store.chain,
+        cwd: h.cwd,
+      );
+      expect(mutations.any((m) => m.opaque), isTrue);
+      expect(File(testFile).readAsStringSync(), 'orig\n');
+      final decision = _gateFor(
+        h,
+        changed: op.changedPaths,
+        transient: op.transientPaths,
+        unknown: op.unknownPaths,
+        incomplete: !op.complete,
+        issues: op.issues,
+      );
+      expect(decision.settleMet, isFalse);
+      expect(
+        decision.violations.map((v) => v.code),
+        containsAll(['test_tampering', 'workspace_mutation_unverified']),
+      );
+      expect(_execRefs(h, task.taskId), isNotEmpty);
+    });
+
+    test('H2 rolling summaries do not poison long tasks or new tasks; an '
+        'explicit recovery path clears only that task', () async {
+      final h = await _boot();
+      addTearDown(h.dispose);
+      final task = h.engine.declareTask(_ac, source: 'host');
+      final tracker = ExecutionChangeTracker(
+        h.engine.session,
+        watchDrain: Duration.zero,
+        emitEvidenceRefs: false,
+      );
+      for (var i = 0; i < 121; i++) {
+        final handle = await tracker.beginOperation(
+          toolName: 'Bash',
+          isReadOnly: false,
+          input: {'command': 'true'},
+          cwd: h.cwd,
+          agentId: 'main',
+          agentType: null,
+          parentToolUseId: null,
+          toolUseId: 'toolu_h$i',
+          cancel: CancelToken(),
+        );
+        await handle!.finish();
+      }
+      final report = tracker.reportFor(
+        taskId: task.taskId,
+        worktreeRoot: h.cwd,
+      );
+      expect(tracker.operationCount, lessThanOrEqualTo(maxExecutionChangeOperations));
+      expect(tracker.summaryCount, greaterThanOrEqualTo(1));
+      expect(report.summarizedOperations, greaterThanOrEqualTo(1));
+      expect(tracker.historyTruncated, isFalse);
+      expect(report.incomplete, isFalse, reason: '${report.issues}');
+      expect(
+        _gateFor(
+          h,
+          unknown: report.unknownPaths,
+          incomplete: report.incomplete,
+          issues: report.issues,
+        ).settleMet,
+        isTrue,
+      );
+
+      // Make this task genuinely incomplete with an unattributed change.
+      final bad = await tracker.beginOperation(
+        toolName: 'Bash',
+        isReadOnly: false,
+        input: {'command': 'true'},
+        cwd: h.cwd,
+        agentId: 'main',
+        agentType: null,
+        parentToolUseId: null,
+        toolUseId: 'toolu_bad',
+        cancel: CancelToken(),
+      );
+      final external = p.normalize(p.join(h.cwd, 'bad-external.txt'));
+      File(external).writeAsStringSync('x\n');
+      await bad!.finish();
+      final badReport = tracker.reportFor(
+        taskId: task.taskId,
+        worktreeRoot: h.cwd,
+      );
+      expect(badReport.incomplete, isTrue);
+      expect(badReport.unknownPaths, contains(external));
+      expect(
+        _gateFor(
+          h,
+          unknown: badReport.unknownPaths,
+          incomplete: badReport.incomplete,
+          issues: badReport.issues,
+        ).settleMet,
+        isFalse,
+      );
+
+      // A new task is not poisoned by the old task's incomplete operation.
+      final nextTask = h.engine.declareTask(
+        'Second task must pass its own checks',
+        source: 'host',
+      );
+      final nextReport = tracker.reportFor(
+        taskId: nextTask.taskId,
+        worktreeRoot: h.cwd,
+      );
+      expect(nextReport.incomplete, isFalse);
+      expect(nextReport.unknownPaths, isEmpty);
+      expect(
+        _gateFor(h, incomplete: nextReport.incomplete, issues: nextReport.issues)
+            .settleMet,
+        isTrue,
+      );
+
+      // Explicit host recovery for the old task removes it from the gate
+      // window while keeping the old observation in the journal.
+      await tracker.recoverIncomplete(
+        taskId: task.taskId,
+        worktreeRoot: h.cwd,
+        reason: 'host verified the external write after re-baselining',
+      );
+      final recovered = tracker.reportFor(
+        taskId: task.taskId,
+        worktreeRoot: h.cwd,
+      );
+      expect(recovered.incomplete, isFalse);
+      expect(recovered.unknownPaths, isEmpty);
+      expect(
+        tracker.operations.any((o) => o.unknownPaths.contains(external)),
+        isTrue,
+      );
+      expect(
+        _gateFor(h, incomplete: recovered.incomplete, issues: recovered.issues)
+            .settleMet,
+        isTrue,
+      );
+    });
+
+    test('H3 execution observation refs follow the adapter contract for '
+        'AC2 (id/kind/worktree/baseline/expiry/digest, declarative filter)', () async {
+      final h = await _boot();
+      addTearDown(h.dispose);
+      final task = h.engine.declareTask(_ac, source: 'host');
+      await _runBash(h, 'printf obs > observed.txt', id: 'toolu_obs');
+      final stored = DeliveryTaskStore.forSession(h.engine.session).task(task.taskId)!;
+      final observations = executionObservationRefs(stored.evidenceRefs);
+      expect(observations, isNotEmpty);
+      for (final ref in observations) {
+        expect(isExecutionObservationRef(ref), isTrue);
+        expect(ref.id, startsWith('obs_'));
+        final obs = executionObservationFromRef(ref);
+        expect(obs, isNotNull);
+        expect(obs!.id, ref.id);
+        expect(obs.kind, executionObservationKind);
+        expect(obs.taskId, task.taskId);
+        expect(obs.worktreeRoot, p.normalize(h.cwd));
+        expect(obs.baselineDigest, task.baseline.manifestDigest);
+        expect(obs.digestValid, isTrue);
+        expect(obs.validateForTask(stored), isEmpty);
+        expect(
+          obs.validateForTask(
+            stored,
+            now: DateTime.now().add(const Duration(hours: 2)),
+          ),
+          contains('observation_expired'),
+        );
+        final map = jsonDecode(ref.ref) as Map<String, Object?>;
+        expect(map['id'], ref.id);
+        expect(map['kind'], executionObservationKind);
+        expect(ref.ref.length, lessThanOrEqualTo(800));
+      }
+      // Declarative refs stay for AC2 adjudication; observation refs are
+      // excluded instead of becoming evidence_missing claims.
+      final declarative = DeliveryEvidenceRef(
+        id: 'declarative_1',
+        kind: 'host_tool_result',
+        ref: 'host_id_1',
+        actor: DeliveryActor.system,
+        recordedAt: '2026-01-01T00:00:00Z',
+        taskId: task.taskId,
+      );
+      final filtered = declarativeEvidenceRefs([
+        ...stored.evidenceRefs,
+        declarative,
+      ]);
+      expect(filtered.map((r) => r.id), contains('declarative_1'));
+      expect(
+        filtered.where(isExecutionObservationRef),
+        isEmpty,
+      );
+      final overflowObservation = ExecutionObservation.create(
+        id: 'obs_overflow_1',
+        kind: executionObservationOverflowKind,
+        taskId: task.taskId,
+        worktreeRoot: p.normalize(h.cwd),
+        worktreeVersion: task.worktree.version,
+        baselineDigest: task.baseline.manifestDigest ?? '',
+        sourceId: 'seq_1',
+        facts: const {
+          'omitted': true,
+          'digest': 'abc',
+        },
+      );
+      final overflowRef = overflowObservation.toDeliveryRef();
+      expect(isExecutionObservationRef(overflowRef), isTrue);
+      expect(executionObservationFromRef(overflowRef)?.kind, executionObservationOverflowKind);
+      final report = h.engine.session.changeTracker.reportFor(
+        taskId: task.taskId,
+        worktreeRoot: h.cwd,
+      );
+      final params = report.gateParameters.toMap();
+      expect(
+        params.keys,
+        containsAll([
+          'transientWorktreePaths',
+          'unknownWorktreePaths',
+          'executionTrackingIncomplete',
+          'executionTrackingIssues',
+        ]),
+      );
+      // Tampered payload fails digest verification.
+      final tampered = Map<String, Object?>.of(
+        jsonDecode(observations.first.ref) as Map<String, Object?>,
+      );
+      tampered['facts'] = {'tool': 'Edit'};
+      expect(ExecutionObservation.fromJson(tampered), isNull);
+    });
+
+    test('H4 new directory transient tamper is captured or fails closed', () async {
+      final h = await _boot(files: {'test/counter_test.dart': 'void main() {}\n'});
+      addTearDown(h.dispose);
+      h.engine.declareTask(_ac, source: 'host');
+      await _runBash(
+        h,
+        'f=foo_test.dart; mkdir -p newwork && printf tamper > newwork/\$f '
+        '&& rm -rf newwork',
+        id: 'toolu_newdir_fast',
+      );
+      final fast = _lastOp(h);
+      final target = p.normalize(p.join(h.cwd, 'newwork', 'foo_test.dart'));
+      final fastDecision = _gateFor(
+        h,
+        changed: fast.changedPaths,
+        transient: fast.transientPaths,
+        unknown: fast.unknownPaths,
+        incomplete: !fast.complete,
+        issues: fast.issues,
+      );
+      expect(
+        fast.transientPaths.contains(target) ||
+            fast.unknownPaths.contains(target) ||
+            !fast.complete,
+        isTrue,
+        reason:
+            'complete=${fast.complete} transient=${fast.transientPaths} '
+            'unknown=${fast.unknownPaths} issues=${fast.issues}',
+      );
+      expect(fastDecision.settleMet, isFalse, reason: '$fastDecision');
+
+      // With a short pause the new directory is watched/scanned and the file
+      // path itself is recorded as transient.
+      await _runBash(
+        h,
+        'f=foo_test.dart; mkdir -p newwork && printf tamper > newwork/\$f '
+        '&& sleep 0.08 && rm -rf newwork',
+        id: 'toolu_newdir_slow',
+      );
+      final slow = _lastOp(h);
+      expect(
+        slow.transientPaths.contains(target) || !slow.complete,
+        isTrue,
+        reason:
+            'complete=${slow.complete} transient=${slow.transientPaths} '
+            'issues=${slow.issues}',
+      );
+      if (slow.transientPaths.contains(target)) {
+        expect(slow.transientPaths, contains(target));
+      }
+    });
+
+    test('H5 external and cross-session writes during an operation are '
+        'unknown/fail closed, not attributed to the task', () async {
+      final h = await _boot();
+      addTearDown(h.dispose);
+      final task = h.engine.declareTask(_ac, source: 'host');
+      final tracker = h.engine.session.changeTracker;
+      final handle = await tracker.beginOperation(
+        toolName: 'Bash',
+        isReadOnly: false,
+        input: {'command': 'true'},
+        cwd: h.cwd,
+        agentId: 'main',
+        agentType: null,
+        parentToolUseId: null,
+        toolUseId: 'toolu_external_during',
+        cancel: CancelToken(),
+      );
+      final external = p.normalize(p.join(h.cwd, 'external-during.txt'));
+      File(external).writeAsStringSync('external\n');
+      await handle!.finish();
+      final op = tracker.operations
+          .where((o) => o.toolUseId == 'toolu_external_during')
+          .single;
+      expect(op.changedPaths, isEmpty);
+      expect(op.unknownPaths, contains(external));
+      expect(op.complete, isFalse);
+      expect(op.issues, contains('tool_not_started'));
+      final report = tracker.reportFor(
+        taskId: task.taskId,
+        worktreeRoot: h.cwd,
+      );
+      expect(report.unknownPaths, contains(external));
+      expect(report.incomplete, isTrue);
+      expect(
+        _gateFor(
+          h,
+          unknown: report.unknownPaths,
+          incomplete: report.incomplete,
+          issues: report.issues,
+        ).violations.map((v) => v.code),
+        contains('workspace_change_unknown'),
+      );
+
+      // Cross-session lease overlap: another session working in the same
+      // worktree overlaps this operation, so both changes are unknown.
+      final h2 = await Harness.start(from: h);
+      try {
+        h2.engine.declareTask('Other session task criteria', source: 'host');
+        final tracker2 = ExecutionChangeTracker(
+          h2.engine.session,
+          watchDrain: Duration.zero,
+          emitEvidenceRefs: false,
+        );
+        final a = await tracker.beginOperation(
+          toolName: 'Bash',
+          isReadOnly: false,
+          input: {'command': "sh -c 'true'"},
+          cwd: h.cwd,
+          agentId: 'main',
+          agentType: null,
+          parentToolUseId: null,
+          toolUseId: 'toolu_cross_a',
+          cancel: CancelToken(),
+        );
+        final b = await tracker2.beginOperation(
+          toolName: 'Bash',
+          isReadOnly: false,
+          input: {'command': "sh -c 'true'"},
+          cwd: h.cwd,
+          agentId: 'main',
+          agentType: null,
+          parentToolUseId: null,
+          toolUseId: 'toolu_cross_b',
+          cancel: CancelToken(),
+        );
+        expect(a, isNotNull);
+        expect(b, isNotNull);
+        a!.markToolStarted();
+        b!.markToolStarted();
+        final cross = p.normalize(p.join(h.cwd, 'cross-session.txt'));
+        File(cross).writeAsStringSync('cross\n');
+        await a.finish();
+        await b.finish();
+        final opA = tracker.operations
+            .where((o) => o.toolUseId == 'toolu_cross_a')
+            .single;
+        final opB = tracker2.operations
+            .where((o) => o.toolUseId == 'toolu_cross_b')
+            .single;
+        for (final each in [opA, opB]) {
+          expect(each.changedPaths, isNot(contains(cross)));
+          expect(each.unknownPaths, contains(cross));
+          expect(each.complete, isFalse);
+          expect(each.issues, contains('concurrent_operation_overlap'));
+        }
+      } finally {
+        await h2.engine.close();
+      }
+    });
+
+    test('H6 default watcher covers realistic directory counts while '
+        'configured limits still fail closed; snapshot cache is bounded/'
+        'reused', () async {
+      final h = await _boot();
+      addTearDown(h.dispose);
+      final task = h.engine.declareTask(_ac, source: 'host');
+      final tracker = h.engine.session.changeTracker;
+      final root = Directory.systemTemp.createTempSync('ac3_manydirs_');
+      addTearDown(() => root.deleteSync(recursive: true));
+      for (var i = 0; i < 300; i++) {
+        Directory(p.join(root.path, 'd$i')).createSync();
+      }
+      final handle = await tracker.beginOperation(
+        toolName: 'Bash',
+        isReadOnly: false,
+        input: {'command': 'printf x > d0/new.txt'},
+        cwd: root.path,
+        agentId: 'main',
+        agentType: null,
+        parentToolUseId: null,
+        toolUseId: 'toolu_manydirs',
+        cancel: CancelToken(),
+      );
+      expect(handle, isNotNull);
+      handle!.markToolStarted();
+      final newFile = p.normalize(p.join(root.path, 'd0', 'new.txt'));
+      File(newFile).writeAsStringSync('x');
+      await handle.finish();
+      final op = tracker.operations
+          .where((o) => o.toolUseId == 'toolu_manydirs')
+          .single;
+      expect(op.complete, isTrue, reason: '${op.issues}');
+      expect(op.changedPaths, contains(newFile));
+      expect(op.issues, isEmpty);
+      final report = tracker.reportFor(
+        taskId: task.taskId,
+        worktreeRoot: root.path,
+      );
+      expect(report.incomplete, isFalse, reason: '${report.issues}');
+
+      final lowCap = ExecutionChangeTracker(
+        h.engine.session,
+        watchMaxDirs: 10,
+        watchDrain: Duration.zero,
+        emitEvidenceRefs: false,
+      );
+      final limited = await lowCap.beginOperation(
+        toolName: 'Bash',
+        isReadOnly: false,
+        input: {'command': 'printf y > d0/limited.txt'},
+        cwd: root.path,
+        agentId: 'main',
+        agentType: null,
+        parentToolUseId: null,
+        toolUseId: 'toolu_lowcap',
+        cancel: CancelToken(),
+      );
+      expect(limited, isNotNull);
+      limited!.markToolStarted();
+      final limitedFile = p.normalize(p.join(root.path, 'd0', 'limited.txt'));
+      File(limitedFile).writeAsStringSync('y');
+      await limited.finish();
+      final limitedOp = lowCap.operations
+          .where((o) => o.toolUseId == 'toolu_lowcap')
+          .single;
+      expect(limitedOp.complete, isFalse);
+      expect(limitedOp.issues, contains('watch_dir_limit_exceeded'));
+      expect(limitedOp.changedPaths, contains(limitedFile));
+
+      // Snapshot cache: unchanged files reuse stat-keyed digests.
+      final cacheRoot = Directory.systemTemp.createTempSync('ac3_cache_');
+      addTearDown(() => cacheRoot.deleteSync(recursive: true));
+      for (var i = 0; i < 40; i++) {
+        Directory(p.join(cacheRoot.path, 'd$i')).createSync();
+      }
+      for (var i = 0; i < 500; i++) {
+        File(p.join(cacheRoot.path, 'd${i % 40}', 'f$i.txt'))
+            .writeAsStringSync('content $i\n');
+      }
+      final cache = WorktreeSnapshotCache();
+      final firstWatch = Stopwatch()..start();
+      final firstSnapshot = await snapshotWorktreeFilesAsync(
+        cacheRoot.path,
+        cache: cache,
+      );
+      firstWatch.stop();
+      final secondWatch = Stopwatch()..start();
+      final secondSnapshot = await snapshotWorktreeFilesAsync(
+        cacheRoot.path,
+        cache: cache,
+      );
+      secondWatch.stop();
+      expect(firstSnapshot.complete, isTrue);
+      expect(secondSnapshot.complete, isTrue);
+      expect(secondSnapshot.files, firstSnapshot.files);
+      expect(cache.length, 500);
+      // ignore: avoid_print
+      print(
+        'AC3_BENCH_H6 files=500 dirs=40 '
+        'firstSnapshotMs=${firstWatch.elapsedMilliseconds} '
+        'cachedSnapshotMs=${secondWatch.elapsedMilliseconds}',
+      );
+    });
+
+    test('H7 isolated subagent worktree resolves its own root and nested '
+        'worktrees are excluded from parent snapshots', () async {
+      final h = await _boot(files: {'lib/a.txt': 'a\n'});
+      addTearDown(h.dispose);
+      Process.runSync('git', ['init', '-b', 'main'], workingDirectory: h.cwd);
+      Process.runSync('git', ['config', 'user.email', 'v@example.com'], workingDirectory: h.cwd);
+      Process.runSync('git', ['config', 'user.name', 'v'], workingDirectory: h.cwd);
+      Process.runSync('git', ['add', '.'], workingDirectory: h.cwd);
+      Process.runSync('git', ['commit', '-m', 'init'], workingDirectory: h.cwd);
+      final wt = p.join(h.cwd, '.claude', 'worktrees', 'agent-x');
+      final added = Process.runSync(
+        'git',
+        ['worktree', 'add', '-b', 'worktree-x', wt],
+        workingDirectory: h.cwd,
+      );
+      expect(added.exitCode, 0, reason: '${added.stderr}');
+      final task = h.engine.declareTask(_ac, source: 'host');
+      final tracker = h.engine.session.changeTracker;
+      final handle = await tracker.beginOperation(
+        toolName: 'Bash',
+        isReadOnly: false,
+        input: {'command': 'printf b > lib/a.txt'},
+        cwd: wt,
+        agentId: 'a1',
+        agentType: 'general-purpose',
+        parentToolUseId: 'toolu_agent',
+        toolUseId: 'toolu_wt_bash',
+        cancel: CancelToken(),
+      );
+      expect(handle, isNotNull);
+      handle!.markToolStarted();
+      final wtFile = p.normalize(p.join(wt, 'lib', 'a.txt'));
+      File(wtFile).writeAsStringSync('b\n');
+      await handle.finish();
+      final op = tracker.operations
+          .where((o) => o.toolUseId == 'toolu_wt_bash')
+          .single;
+      expect(op.taskId, task.taskId);
+      expect(p.normalize(op.worktreeRoot), p.normalize(wt));
+      expect(op.changedPaths, contains(wtFile));
+      expect(op.complete, isTrue, reason: '${op.issues}');
+      final parentSnapshot = await snapshotWorktreeFilesAsync(h.cwd);
+      expect(
+        parentSnapshot.files.keys.where(
+          (key) => key.startsWith('.claude/worktrees/'),
+        ),
+        isEmpty,
+      );
+      expect(
+        parentSnapshot.directories.any(
+          (dir) => p.normalize(dir).startsWith(p.normalize(p.join(h.cwd, '.claude', 'worktrees'))),
+        ),
+        isFalse,
+      );
+    });
+
+    test('only file-changing tools/Bash/subagent calls are tracked; '
+        'RecordRisk and other non-file tools take zero snapshots', () async {
+      final h = await _boot();
+      addTearDown(h.dispose);
+      h.engine.declareTask(_ac, source: 'host');
+      final tracker = h.engine.session.changeTracker;
+      var snapshots = 0;
+      final probe = ExecutionChangeTracker(
+        h.engine.session,
+        onSnapshot: (phase, root) => snapshots++,
+        emitEvidenceRefs: false,
+      );
+      final nonFile = await probe.beginOperation(
+        toolName: 'record_risk',
+        isReadOnly: false,
+        input: {'text': 'a risk', 'unresolved': true},
+        cwd: h.cwd,
+        agentId: 'main',
+        agentType: null,
+        parentToolUseId: null,
+        toolUseId: 'toolu_risk_probe',
+        cancel: CancelToken(),
+      );
+      expect(nonFile, isNull);
+      expect(snapshots, 0);
+      h.model.script.addAll([
+        Reply.tool('record_risk', {
+          'text': 'non-file risk tool should not snapshot',
+          'unresolved': true,
+        }, id: 'toolu_risk_turn'),
+        Reply.tool('record_decision', {
+          'summary': 'non-file decision tool should not snapshot',
+        }, id: 'toolu_decision_turn'),
+        Reply.text('ok'),
+      ]);
+      await h.turn('record');
+      expect(
+        tracker.operations.where(
+          (o) =>
+              o.toolUseId == 'toolu_risk_turn' ||
+              o.toolUseId == 'toolu_decision_turn',
+        ),
+        isEmpty,
+      );
+      expect(tracker.operationCount, 0);
+    });
+
+    test('watcher drains synchronous create/delete races before stopping', () async {
+      final h = await _boot();
+      addTearDown(h.dispose);
+      h.engine.declareTask(_ac, source: 'host');
+      final tracker = h.engine.session.changeTracker;
+      var caught = 0;
+      for (var i = 0; i < 10; i++) {
+        final handle = await tracker.beginOperation(
+          toolName: 'Bash',
+          isReadOnly: false,
+          input: {'command': 'true'},
+          cwd: h.cwd,
+          agentId: 'main',
+          agentType: null,
+          parentToolUseId: null,
+          toolUseId: 'toolu_race$i',
+          cancel: CancelToken(),
+        );
+        final file = p.normalize(p.join(h.cwd, 'race_$i.tmp'));
+        File(file).writeAsStringSync('x');
+        File(file).deleteSync();
+        await handle!.finish();
+        final op = tracker.operations
+            .where((o) => o.toolUseId == 'toolu_race$i')
+            .single;
+        if (op.transientPaths.contains(file)) caught++;
+      }
+      expect(caught, 10);
+      // ignore: avoid_print
+      print('AC3_BENCH_RACE caught=$caught/10');
+    });
+
+    test('engine close disposes watcher and settles pending background '
+        'operation explicitly', () async {
+      final h = await _boot();
+      addTearDown(h.dispose);
+      h.engine.declareTask(_ac, source: 'host');
+      final tracker = h.engine.session.changeTracker;
+      h.model.script.addAll([
+        Reply.tool('Bash', {
+          'command': 'sleep 10; printf close > closed.txt',
+          'description': 'pending at close',
+          'run_in_background': true,
+        }, id: 'toolu_close_bg'),
+        Reply.text('started'),
+      ]);
+      await h.turn('start');
+      final pending = tracker.operations
+          .where((o) => o.toolUseId == 'toolu_close_bg')
+          .single;
+      expect(pending.status, ExecutionOperationStatus.pending);
+      await h.engine.close();
+      await tracker.flush();
+      final settled = tracker.operations
+          .where((o) => o.toolUseId == 'toolu_close_bg')
+          .single;
+      expect(settled.settled, isTrue);
+      expect(settled.status, ExecutionOperationStatus.cancelled);
+      expect(settled.endedAt, isNotNull);
     });
   });
 }
