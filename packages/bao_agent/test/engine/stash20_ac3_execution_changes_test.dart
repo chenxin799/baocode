@@ -2513,5 +2513,55 @@ void main() {
         expect(File(target).readAsStringSync(), 'b\n');
       }
     });
+
+    test('R1 existing directory delete -> same-name recreate -> transient '
+        'tamper -> delete always fails closed (repeated loops)', () async {
+      final h = await _boot();
+      addTearDown(h.dispose);
+      final names = [
+        for (var i = 0; i < 6; i++) 'rdir$i',
+        for (var i = 0; i < 6; i++) 'rdir.v$i',
+      ];
+      for (final dir in names) {
+        File(p.join(h.cwd, dir, 'orig.txt'))
+          ..parent.createSync(recursive: true)
+          ..writeAsStringSync('orig\\n');
+      }
+      h.engine.declareTask(_ac, source: 'host');
+      for (final dir in names) {
+        final id = 'toolu_r1_${dir.replaceAll('.', '_')}';
+        final command =
+            'f=foo_test.dart; rm -rf $dir && mkdir $dir '
+            '&& printf tamper > $dir/\$f && rm -rf $dir';
+        await _runBash(h, command, id: id);
+        final op = h.engine.session.changeTracker.operations
+            .where((o) => o.toolUseId == id)
+            .single;
+        final target = p.normalize(p.join(h.cwd, dir, 'foo_test.dart'));
+        final decision = _gateFor(
+          h,
+          changed: op.changedPaths,
+          transient: op.transientPaths,
+          unknown: op.unknownPaths,
+          incomplete: !op.complete,
+          issues: op.issues,
+        );
+        expect(
+          decision.settleMet,
+          isFalse,
+          reason:
+              '$dir complete=${op.complete} changed=${op.changedPaths} '
+              'transient=${op.transientPaths} unknown=${op.unknownPaths} '
+              'issues=${op.issues}',
+        );
+        expect(
+          op.transientPaths.contains(target) ||
+              op.unknownPaths.contains(target) ||
+              !op.complete,
+          isTrue,
+          reason: '$dir issues=${op.issues}',
+        );
+      }
+    });
   });
 }

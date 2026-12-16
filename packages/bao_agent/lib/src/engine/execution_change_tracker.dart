@@ -691,6 +691,7 @@ class _WatchToken {
   final Set<String> paths = {};
   final Set<String> observedFileRels = {};
   final Set<String> observedDirRels = {};
+  final Set<String> revokedDirRels = {};
   final List<String> issues = [];
   var events = 0;
   var complete = true;
@@ -741,6 +742,7 @@ class _WorktreeWatchHub {
   final Set<String> _watchedDirs = {};
   final Set<String> _attachingDirs = {};
   final Set<String> _seenDirs = {};
+  final Map<String, int> _dirGenerations = {};
   var _closed = false;
   var _limitIssued = false;
 
@@ -771,9 +773,18 @@ class _WorktreeWatchHub {
     _attachingDirs.add(normalized);
     try {
       final stream = Directory(normalized).watch(recursive: false);
-      final subscription = stream.listen(
-        _onEvent,
+      final generation = (_dirGenerations[normalized] ?? 0) + 1;
+      _dirGenerations[normalized] = generation;
+      late StreamSubscription<FileSystemEvent> subscription;
+      subscription = stream.listen(
+        (event) {
+          if (_closed) return;
+          if (!identical(_subscriptions[normalized], subscription)) return;
+          if (_dirGenerations[normalized] != generation) return;
+          _onEvent(event);
+        },
         onError: (Object _) {
+          if (_dirGenerations[normalized] != generation) return;
           _allTokensIssue(
             'watch_stream_failed:${p.relative(normalized, from: root)}',
           );
@@ -788,6 +799,40 @@ class _WorktreeWatchHub {
       );
     } finally {
       _attachingDirs.remove(normalized);
+    }
+  }
+
+  /// Revokes a directory path's lifecycle state when it is deleted or moved
+  /// away: cancels its watcher, bumps its generation and clears the
+  /// per-token before/observed known-directory sets. Creating the same path
+  /// again is then treated as a brand-new directory.
+  void _revokeDirectoryPath(String absPath) {
+    final normalized = p.normalize(absPath);
+    final rel = p.relative(normalized, from: root).replaceAll(r'\', '/');
+    final dirs = <String>[];
+    for (final watched in _watchedDirs) {
+      if (watched == normalized || p.isWithin(normalized, watched)) {
+        dirs.add(watched);
+      }
+    }
+    for (final dir in dirs) {
+      final dirRel = p.relative(dir, from: root).replaceAll(r'\', '/');
+      _dirGenerations[dir] = (_dirGenerations[dir] ?? 0) + 1;
+      final subscription = _subscriptions.remove(dir);
+      _watchedDirs.remove(dir);
+      _seenDirs.remove(dirRel);
+      _attachingDirs.remove(dir);
+      if (subscription != null) unawaited(subscription.cancel());
+    }
+    _dirGenerations[normalized] = (_dirGenerations[normalized] ?? 0) + 1;
+    _attachingDirs.remove(normalized);
+    for (final token in _tokens.values) {
+      token.beforeDirRels.removeWhere(
+        (item) => item == rel || item.startsWith('$rel/'),
+      );
+      token.observedDirRels.removeWhere(
+        (item) => item == rel || item.startsWith('$rel/'),
+      );
     }
   }
 
@@ -809,6 +854,9 @@ class _WorktreeWatchHub {
       return;
     }
     final dir = Directory(normalized);
+    // Attach the directory watcher before the async listing so file events
+    // occurring while the listing is in flight are still observed.
+    await watchDirectory(normalized);
     List<FileSystemEntity> entries;
     try {
       entries = await dir.list(followLinks: false).toList();
@@ -821,13 +869,15 @@ class _WorktreeWatchHub {
       }
       return;
     }
-    await watchDirectory(normalized);
     for (final entity in entries) {
       final childRel = p
           .relative(entity.path, from: root)
           .replaceAll(r'\', '/');
       if (isSkippedWorktreeRelativePath(childRel)) continue;
       if (entity is Directory) {
+        for (final token in [..._tokens.values]) {
+          token.observedDirRels.add(childRel);
+        }
         await _attachDirectoryTree(entity.path);
       } else if (entity is File || entity is Link) {
         final normalizedPath = p.normalize(entity.path);
@@ -848,6 +898,8 @@ class _WorktreeWatchHub {
       // for directories, so it carries no reliable type hint.
       _ => null,
     };
+    final isCreateOrMove =
+        event is FileSystemCreateEvent || event is FileSystemMoveEvent;
     final candidates = <({String path, bool? isDir})>[
       (path: event.path, isDir: eventIsDirectory),
       if (event is FileSystemMoveEvent && event.destination != null)
@@ -872,22 +924,49 @@ class _WorktreeWatchHub {
       final type = FileSystemEntity.typeSync(absolute, followLinks: false);
       for (final token in [..._tokens.values]) {
         token.recordPath(absolute);
-        if (hint == true) token.observedDirRels.add(rel);
+        final wasExistingDir = token.beforeDirRels.contains(rel);
+        final wasCreatedDir = token.observedDirRels.contains(rel);
+        final createdNewDir = !wasExistingDir &&
+            (wasCreatedDir || (isCreateOrMove && hint == true));
+        if (hint == true && isCreateOrMove && !wasExistingDir) {
+          token.observedDirRels.add(rel);
+        }
         if (hint == false) token.observedFileRels.add(rel);
+        if (isCreateOrMove && hint == true && !wasExistingDir) {
+          // A recreated directory path starts a fresh lifecycle.
+          token.revokedDirRels.remove(rel);
+        }
         if (type == FileSystemEntityType.notFound) {
-          final knownExistingPath = token.beforeFileRels.contains(rel) ||
-              token.beforeDirRels.contains(rel) ||
-              _seenDirs.contains(rel);
-          if (!knownExistingPath) {
+          if (createdNewDir) {
+            // A directory created during this operation either vanished
+            // before it could be watched/observed, or was removed after a
+            // same-name recreation: its transient contents cannot be
+            // vouched for. Fail closed.
+            token.issue('watch_directory_vanished:$rel');
+            _revokeDirectoryPath(absolute);
+          } else if (wasExistingDir) {
+            // Normal deletion/move of a directory that existed before this
+            // operation: revoke its known/watched state so a same-name
+            // recreation is treated as a new directory, but do not fail.
+            token.revokedDirRels.add(rel);
+            _revokeDirectoryPath(absolute);
+          } else if (token.revokedDirRels.contains(rel) &&
+              hint != false &&
+              !token.observedFileRels.contains(rel)) {
+            // Duplicate delete event for an already revoked existing dir.
+          } else {
             final knownFile = hint == false ||
-                token.observedFileRels.contains(rel);
+                token.observedFileRels.contains(rel) ||
+                token.beforeFileRels.contains(rel);
             if (!knownFile) {
-              // A new directory (or an unknown vanished path whose content
-              // could not be observed) fails closed so transient content
-              // cannot disappear while looking clean. Ordinary file
-              // create/delete and rename temp paths are classified as
-              // files by the event type/destination and are safe.
-              token.issue('watch_directory_vanished:$rel');
+              final knownWatchedDir = _seenDirs.contains(rel) ||
+                  _watchedDirs.contains(absolute);
+              if (knownWatchedDir) {
+                token.revokedDirRels.add(rel);
+                _revokeDirectoryPath(absolute);
+              } else {
+                token.issue('watch_directory_vanished:$rel');
+              }
             }
           }
         }
@@ -988,6 +1067,7 @@ class _WorktreeWatchHub {
     await _cancelAll();
     _watchedDirs.clear();
     _seenDirs.clear();
+    _dirGenerations.clear();
   }
 }
 
