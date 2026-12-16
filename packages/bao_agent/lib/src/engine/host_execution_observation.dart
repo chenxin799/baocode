@@ -34,6 +34,8 @@
 library;
 
 import 'dart:convert';
+import 'dart:io';
+
 import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
 
@@ -73,6 +75,117 @@ List<DeliveryEvidenceRef> hostExecutionObservationRefs(
   for (final ref in refs)
     if (hostIsExecutionObservationRef(ref)) ref,
 ];
+
+/// Resolves the real immutable commit SHA of a git worktree (including a
+/// linked worktree whose `.git` is a file and whose branch ref lives in the
+/// common git directory), matching AC3's immutable version contract. Falls
+/// back to [DeliveryWorktree.resolve] only if no git HEAD can be resolved.
+String immutableWorktreeVersion(String root) {
+  final canonical = p.normalize(p.absolute(root));
+  String? gitDir;
+  try {
+    final dotGit = p.join(canonical, '.git');
+    final type = FileSystemEntity.typeSync(dotGit, followLinks: false);
+    if (type == FileSystemEntityType.directory) {
+      gitDir = dotGit;
+    } else if (type == FileSystemEntityType.file) {
+      final text = File(dotGit).readAsStringSync();
+      final match = RegExp(
+        r'^\s*gitdir:\s*(.+?)\s*$',
+        multiLine: true,
+      ).firstMatch(text);
+      if (match != null) {
+        final raw = match.group(1)!;
+        gitDir = p.normalize(
+          p.isAbsolute(raw) ? raw : p.join(canonical, raw),
+        );
+      }
+    }
+  } on Object {
+    gitDir = null;
+  }
+  final resolvedGitDir = gitDir;
+  if (resolvedGitDir == null || !Directory(resolvedGitDir).existsSync()) {
+    return DeliveryWorktree.resolve(root).version;
+  }
+  var commonDir = resolvedGitDir;
+  try {
+    final commondir = File(p.join(resolvedGitDir, 'commondir'));
+    if (commondir.existsSync()) {
+      final raw = commondir.readAsStringSync().trim();
+      if (raw.isNotEmpty) {
+        commonDir = p.normalize(
+          p.isAbsolute(raw) ? raw : p.join(resolvedGitDir, raw),
+        );
+      }
+    }
+  } on Object {
+    commonDir = resolvedGitDir;
+  }
+  bool isSha(String value) => RegExp(r'^[0-9a-fA-F]{7,64}$').hasMatch(value);
+  String? resolveRef(String ref) {
+    for (final dir in [resolvedGitDir, commonDir]) {
+      try {
+        final file = File(p.join(dir, ref));
+        if (file.existsSync()) {
+          final value = file.readAsStringSync().trim();
+          if (isSha(value)) return value;
+        }
+      } on Object {
+        // Try next location.
+      }
+    }
+    for (final dir in [resolvedGitDir, commonDir]) {
+      try {
+        final packed = File(p.join(dir, 'packed-refs'));
+        if (!packed.existsSync()) continue;
+        for (final line in packed.readAsLinesSync()) {
+          final trimmed = line.trim();
+          if (trimmed.isEmpty ||
+              trimmed.startsWith('#') ||
+              trimmed.startsWith('^')) {
+            continue;
+          }
+          final parts = trimmed.split(RegExp(r'\s+'));
+          if (parts.length >= 2 && parts[1] == ref && isSha(parts[0])) {
+            return parts[0];
+          }
+        }
+      } on Object {
+        // Try next location.
+      }
+    }
+    return null;
+  }
+
+  try {
+    final headFile = File(p.join(resolvedGitDir, 'HEAD'));
+    if (headFile.existsSync()) {
+      final head = headFile.readAsStringSync().trim();
+      if (isSha(head)) return 'git:$head';
+      if (head.startsWith('ref: ')) {
+        final ref = head.substring(5).trim();
+        final sha = resolveRef(ref);
+        if (sha != null) return 'git:$sha';
+      }
+    }
+  } on Object {
+    // Fall through.
+  }
+  return DeliveryWorktree.resolve(root).version;
+}
+
+/// Legacy observations emitted before the historical audit horizon used a
+/// short TTL (30 minutes). They are historical audit records and their TTL
+/// never permanently vetoes a current delivery; binding (task/worktree/
+/// version/baseline/digest) is still validated and never bypassed.
+bool hostObservationHasLegacyShortTtl(HostExecutionObservation observation) {
+  final recorded = DateTime.tryParse(observation.recordedAt)?.toUtc();
+  final expiry = DateTime.tryParse(observation.expiresAt)?.toUtc();
+  if (recorded == null || expiry == null) return false;
+  final span = expiry.difference(recorded);
+  return span > Duration.zero && span <= const Duration(hours: 1);
+}
 
 String hostExecutionObservationDigest(Map<String, Object?> payload) {
   final withoutDigest = Map<String, Object?>.of(payload)..remove('digest');
@@ -366,13 +479,16 @@ class HostExecutionObservation {
       // Nested worktree observations bind the real child worktree path,
       // HEAD version and child baseline; parent task binding facts must
       // match the owning task when present.
-      if (worktreeVersion.trim().isEmpty || worktreeVersion == 'unknown') {
+      if (worktreeVersion.trim().isEmpty ||
+          worktreeVersion == 'unknown' ||
+          worktreeVersion.startsWith('git:ref:')) {
         problems.add('observation_worktree_version_mismatch');
       } else {
         try {
-          final resolved = DeliveryWorktree.resolve(worktreeRoot);
-          if (resolved.version != 'nogit' &&
-              resolved.version != worktreeVersion) {
+          final current = immutableWorktreeVersion(worktreeRoot);
+          if (!current.startsWith('git:') ||
+              current.startsWith('git:ref:') ||
+              current != worktreeVersion) {
             problems.add('observation_worktree_version_mismatch');
           }
         } on Object {

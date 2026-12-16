@@ -85,7 +85,9 @@ export 'src/engine/host_execution_observation.dart'
         hostExecutionObservationOverflowKind,
         hostExecutionObservationRefs,
         hostExecutionObservationTtl,
+        hostObservationHasLegacyShortTtl,
         hostIsExecutionObservationKind,
+        immutableWorktreeVersion,
         hostIsExecutionObservationRef;
 export 'src/engine/host_authorization.dart'
     show

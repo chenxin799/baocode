@@ -1402,12 +1402,14 @@ void main() {
       final task = h.engine.declareTask(_ac);
       final child = p.join(h.cwd, '.claude', 'worktrees', 'child-1');
       Directory(child).createSync(recursive: true);
+      const childSha = 'cccc111122223333444455556666777788889999';
+      _gitHead(child, 'child', childSha);
       final nested = HostExecutionObservation.create(
         id: 'obs_nested',
         kind: hostExecutionObservationKind,
         taskId: task.taskId,
         worktreeRoot: p.normalize(child),
-        worktreeVersion: 'git:child-head',
+        worktreeVersion: 'git:$childSha',
         baselineDigest: 'child-baseline-digest',
         sourceId: 'op_nested',
         facts: {
@@ -1435,7 +1437,7 @@ void main() {
         kind: hostExecutionObservationKind,
         taskId: task.taskId,
         worktreeRoot: p.normalize(child),
-        worktreeVersion: 'git:child-head',
+        worktreeVersion: 'git:$childSha',
         baselineDigest: 'child-baseline-digest',
         sourceId: 'op_nested_bad',
         facts: {
@@ -1454,6 +1456,163 @@ void main() {
           ).violations,
         ),
         contains('execution_observation_baseline_mismatch'),
+      );
+    });
+
+    test('nested linked git worktree resolves the immutable commit SHA, not '
+        'git:ref, without worktree-version false mismatch', () async {
+      final h = await Harness.start(files: {'a.txt': 'hello'});
+      addTearDown(h.dispose);
+      h.model.script.add(Reply.text('ready'));
+      await h.turn('boot');
+      _gitHead(
+        h.cwd,
+        'main',
+        'aaaa111122223333444455556666777788889999',
+      );
+      final task = h.engine.declareTask(_ac);
+      final child = Directory(
+        p.join(h.cwd, '.claude', 'worktrees', 'child-1'),
+      )..createSync(recursive: true);
+      final childGitDir = Directory(
+        p.join(h.cwd, '.git', 'worktrees', 'child-1'),
+      )..createSync(recursive: true);
+      File(p.join(childGitDir.path, 'commondir'))
+          .writeAsStringSync('../..\n');
+      File(p.join(childGitDir.path, 'HEAD'))
+          .writeAsStringSync('ref: refs/heads/feature-1\n');
+      final childSha = 'bbbb111122223333444455556666777788889999';
+      final childRef = File(
+        p.join(h.cwd, '.git', 'refs', 'heads', 'feature-1'),
+      )..parent.createSync(recursive: true);
+      childRef.writeAsStringSync('$childSha\n');
+      File(p.join(child.path, '.git'))
+          .writeAsStringSync('gitdir: ${childGitDir.path}\n');
+      // Regression: the old resolver follows only the linked worktree's own
+      // gitdir and yields git:ref:..., while immutable SHA is git:<sha>.
+      expect(
+        DeliveryWorktree.resolve(child.path).version,
+        contains('ref:'),
+      );
+      expect(
+        immutableWorktreeVersion(child.path),
+        'git:$childSha',
+      );
+      final nested = HostExecutionObservation.create(
+        id: 'obs_linked',
+        kind: hostExecutionObservationKind,
+        taskId: task.taskId,
+        worktreeRoot: p.normalize(child.path),
+        worktreeVersion: 'git:$childSha',
+        baselineDigest: 'child-baseline-digest',
+        sourceId: 'op_linked',
+        facts: {
+          'nestedWorktree': true,
+          'parentWorktreeVersion': task.worktree.version,
+          'parentBaselineDigest': task.baseline.manifestDigest!,
+          'complete': true,
+        },
+      );
+      final audit = hostAuditExecutionObservations(
+        task: task,
+        refs: [nested.toDeliveryRef()],
+        cwd: h.cwd,
+      );
+      expect(audit.violations, isEmpty);
+
+      final refVersion = HostExecutionObservation.create(
+        id: 'obs_linked_ref',
+        kind: hostExecutionObservationKind,
+        taskId: task.taskId,
+        worktreeRoot: p.normalize(child.path),
+        worktreeVersion: 'git:ref:refs/heads/feature-1',
+        baselineDigest: 'child-baseline-digest',
+        sourceId: 'op_linked_ref',
+        facts: {
+          'nestedWorktree': true,
+          'parentWorktreeVersion': task.worktree.version,
+          'parentBaselineDigest': task.baseline.manifestDigest!,
+          'complete': true,
+        },
+      );
+      expect(
+        _codes(
+          hostAuditExecutionObservations(
+            task: task,
+            refs: [refVersion.toDeliveryRef()],
+            cwd: h.cwd,
+          ).violations,
+        ),
+        contains('execution_observation_worktree_version_mismatch'),
+      );
+    });
+
+    test('legacy short-TTL observations never bypass worktree/version/'
+        'baseline validation, while historical TTL alone does not veto',
+        () async {
+      final h = await Harness.start(files: {'a.txt': 'hello'});
+      addTearDown(h.dispose);
+      h.model.script.add(Reply.text('ready'));
+      await h.turn('boot');
+      final task = h.engine.declareTask(_ac);
+      final old = DateTime.now().toUtc().subtract(const Duration(hours: 2));
+      final badShort = HostExecutionObservation.create(
+        id: 'obs_short_bad',
+        kind: hostExecutionObservationKind,
+        taskId: task.taskId,
+        worktreeRoot: p.normalize(h.cwd),
+        worktreeVersion: 'git:wrong',
+        baselineDigest: 'wrong-baseline',
+        sourceId: 'op_short_bad',
+        facts: const {'complete': true},
+        recordedAt: old,
+        ttl: const Duration(minutes: 30),
+      );
+      expect(hostObservationHasLegacyShortTtl(badShort), isTrue);
+      final badAudit = hostAuditExecutionObservations(
+        task: task,
+        refs: [badShort.toDeliveryRef()],
+        cwd: h.cwd,
+      );
+      expect(
+        _codes(badAudit.violations),
+        containsAll([
+          'execution_observation_worktree_version_mismatch',
+          'execution_observation_baseline_mismatch',
+        ]),
+      );
+
+      final validShort = HostExecutionObservation.create(
+        id: 'obs_short_valid',
+        kind: hostExecutionObservationKind,
+        taskId: task.taskId,
+        worktreeRoot: p.normalize(h.cwd),
+        worktreeVersion: task.worktree.version,
+        baselineDigest: task.baseline.manifestDigest!,
+        sourceId: 'op_short_valid',
+        facts: const {'complete': true},
+        recordedAt: old,
+        ttl: const Duration(minutes: 30),
+      );
+      expect(hostObservationHasLegacyShortTtl(validShort), isTrue);
+      expect(
+        hostAuditExecutionObservations(
+          task: task,
+          refs: [validShort.toDeliveryRef()],
+          cwd: h.cwd,
+        ).violations,
+        isEmpty,
+      );
+      expect(
+        _codes(
+          hostAuditExecutionObservations(
+            task: task,
+            refs: [validShort.toDeliveryRef()],
+            cwd: h.cwd,
+            checkExpiry: true,
+          ).violations,
+        ),
+        contains('execution_observation_expired'),
       );
     });
 
