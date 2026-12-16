@@ -946,12 +946,14 @@ class _WorktreeWatchHub {
           _revokeDirectoryPath(absolute);
           if (type == FileSystemEntityType.directory) {
             // Same-name recreation is already visible while the old
-            // delete/move-away event is processed; record it as a new
-            // directory lifecycle AFTER revoking the old state so its later
-            // deletion cannot be mistaken for the old directory's normal
-            // deletion.
+            // delete/move-away event is processed. The content written
+            // between the old directory's deletion and the new watcher
+            // becoming stable is an unobserved window; fail closed.
             for (final token in tokens) {
               token.observedDirRels.add(rel);
+            }
+            for (final token in existingTokens) {
+              token.issue('watch_directory_recreated_gap:$rel');
             }
             unawaited(_attachDirectoryTree(absolute));
           }
@@ -966,6 +968,13 @@ class _WorktreeWatchHub {
             (wasCreatedDir || (isCreateOrMove && hint == true));
         if (hint == true && isCreateOrMove && !wasExistingDir) {
           token.observedDirRels.add(rel);
+          if (token.revokedDirRels.contains(rel)) {
+            // Same-name directory recreation after an existing directory
+            // was deleted/moved away: the window before its watcher is
+            // stable is unobserved and must fail closed even if the new
+            // directory remains at the end of the operation.
+            token.issue('watch_directory_recreated_gap:$rel');
+          }
         }
         if (hint == false) token.observedFileRels.add(rel);
         if (isCreateOrMove && hint == true && !wasExistingDir) {
