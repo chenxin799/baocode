@@ -95,9 +95,18 @@ class BotGroups extends ChangeNotifier {
   /// ([_wanted]) till this is past.
   Duration askedGap = const Duration(seconds: 20);
 
+  /// How many times within [askedWindow] bot @s in a group may start a
+  /// relay there ([_askedTaken]); past it they do nothing until the
+  /// window has moved on. The user's own messages never count against it.
+  int askedBudget = 6;
+  Duration askedWindow = const Duration(minutes: 10);
+
   /// Each group's last bot @ that gave its conversation to whom it called
   /// on, while that may still keep another from doing so.
   final Map<String, DateTime> _askedAt = {};
+
+  /// Each group's times a bot @ there started a relay in [askedWindow].
+  final Map<String, List<DateTime>> _askedStarts = {};
 
   Workspace get _workspace => bots.workspace;
 
@@ -740,6 +749,7 @@ class BotGroups extends ChangeNotifier {
     }
     _rooms.remove(id)?.asked?.cancel();
     _askedAt.remove(id);
+    _askedStarts.remove(id);
     _groups.removeWhere((g) => g.id == id);
     _messages.remove(id);
     _seen.remove(id);
@@ -1151,9 +1161,7 @@ class BotGroups extends ChangeNotifier {
       member: called,
       from: member,
       seq: message.seq,
-      why: !group.members.contains(called) || bots.byId(called) == null
-          ? 'no longer in the group'
-          : went
+      why: went
           ? 'called now'
           : diverted
           ? 'busy, went to another'
@@ -1161,10 +1169,35 @@ class BotGroups extends ChangeNotifier {
           ? room.holder != null
                 ? 'now held'
                 : 'within ${askedGap.inSeconds}s of the last bot @ here'
+          : !_askedLeft(group.id)
+          ? 'budget spent'
           : room.holder != null && room.left <= 0
           ? 'no passes left'
           : 'not called',
     );
+  }
+
+  /// Whether more bot @s may still have a relay in [group] ([askedBudget]):
+  /// the starts older than [askedWindow] no longer count.
+  bool _askedLeft(String group) {
+    final starts = _askedStarts[group];
+    if (starts == null) return true;
+    final now = bots.now;
+    starts.removeWhere((at) => now.difference(at) >= askedWindow);
+    return starts.length < askedBudget;
+  }
+
+  /// A bot @ here starts a relay in [group]: counted against [askedBudget]
+  /// in [askedWindow] ([bots.now]). False when the budget is spent: the
+  /// turn is not given ([_ask] and [turnEnded] both ask before it).
+  bool _askedTaken(String group) {
+    final starts = _askedStarts[group] ??= [];
+    final now = bots.now;
+    starts.removeWhere((at) => now.difference(at) >= askedWindow);
+    if (starts.length >= askedBudget) return false;
+    starts.add(now);
+    _askedAt[group] = now;
+    return true;
   }
 
   /// [message] [member] said to [group], calling on (@) another of its
@@ -1172,7 +1205,8 @@ class BotGroups extends ChangeNotifier {
   /// passed, the turn goes to whom it called on ([_give]); one speaks
   /// there ([_wanted]), or it is within [askedGap] of the last bot @ here,
   /// it is kept ([_wanted]) with a timer to give it then ([_askDue]); no
-  /// passes left, nothing is forced.
+  /// passes left, nothing is forced. With the bot @ budget spent
+  /// ([askedBudget]) nothing is kept at all.
   void _asked(
     BotGroup group,
     String member,
@@ -1185,10 +1219,11 @@ class BotGroups extends ChangeNotifier {
     if (room.holder != null) {
       // Not interrupting: taken when the turn ends ([turnEnded]); with no
       // passes left the turn stops instead (nothing is forced).
-      if (room.left <= 0) return;
+      if (room.left <= 0 || !_askedLeft(group.id)) return;
       _wanted(room, asked, member, message.seq);
       return;
     }
+    if (!_askedLeft(group.id)) return;
     final wait = _askedFor(group.id);
     if (wait > Duration.zero) {
       _wanted(room, asked, member, message.seq);
@@ -1204,16 +1239,19 @@ class BotGroups extends ChangeNotifier {
 
   /// The turn [group]'s conversation goes to: a bot @ there, from
   /// [member]'s message [seq] ([asked]); a new relay, as after the user
-  /// spoke (left at the group's passes, seq its message). One that cannot
-  /// take it goes to another who is free ([_instead]).
+  /// spoke (left at the group's passes, seq its message), counted against
+  /// [askedBudget]; spent, nothing changes. One that cannot take it goes
+  /// to another who is free ([_instead]).
   void _ask(BotGroup group, String asked, String member, int seq) {
     final room = _room(group.id);
     if (room.holder != null) return;
     if (!group.members.contains(asked) || bots.byId(asked) == null) return;
+    if (!_askedTaken(group.id)) return;
+    // A new relay: nothing awaited before it carries over.
+    _dropWanted(room);
     room
       ..left = group.passes == 0 ? unbounded : group.passes
       ..seq = seq;
-    _askedAt[group.id] = bots.now;
     _give(group, asked, by: _By.asked, from: member);
   }
 
@@ -1227,7 +1265,8 @@ class BotGroups extends ChangeNotifier {
 
   /// [group] no holder now: [room]'s turn awaited goes to whom it is for,
   /// if that may still be ([_ask] does the rest: [_instead] for one busy);
-  /// one no longer in the group is dropped.
+  /// one no longer in the group is dropped, and within the gap another
+  /// timer waits the rest of it.
   void _askDue(String group) {
     final found = byId(group);
     final room = _rooms[group];
@@ -1237,7 +1276,17 @@ class BotGroups extends ChangeNotifier {
     if (!found.members.contains(wanted) || bots.byId(wanted) == null) {
       return _dropWanted(room);
     }
-    if (_askedFor(group) > Duration.zero) return;
+    if (!_askedLeft(group)) return _dropWanted(room);
+    final rest = _askedFor(group);
+    if (rest > Duration.zero) {
+      // The clock was still within the gap when the timer fired (a frozen
+      // clock): wait the rest of it.
+      room.asked = Timer(rest, () {
+        room.asked = null;
+        _askDue(group);
+      });
+      return;
+    }
     final (from, seq) = (room.wantedFrom!, room.wantedSeq!);
     _dropWanted(room);
     _ask(found, wanted, from, seq);
@@ -1257,6 +1306,9 @@ class BotGroups extends ChangeNotifier {
   /// [message], the user's, starts the relay again: given to whom it calls
   /// on, else the bot that spoke last, else one at random.
   void _start(BotGroup group, LinkGroupMessage message) {
+    final room = _room(group.id);
+    // A new relay: nothing awaited before it carries over.
+    if (room.wanted != null) _dropWanted(room);
     final members = [
       for (final id in group.members)
         if (bots.byId(id) != null) id,
@@ -1274,7 +1326,7 @@ class BotGroups extends ChangeNotifier {
       (null, final last) when last != linkGroupUser => (last, _By.last),
       _ => (members[random.nextInt(members.length)], _By.picked),
     };
-    _room(group.id)
+    room
       ..left = group.passes == 0 ? unbounded : group.passes
       ..seq = message.seq;
     _give(group, first, by: by);
@@ -2001,6 +2053,9 @@ class BotGroups extends ChangeNotifier {
           ..stuck?.cancel()
           ..stuck = null
           ..instead = '$meant, but $who $why; with no passes left, it stops';
+        // The turn stopped with it: what was to be awaited by a bot @ is
+        // gone with it.
+        _dropWanted(room);
         // The turn stopped with it: what it was to be told is missed for
         // it (nothing more comes to it), as is what was queued for anyone
         // here (no passes left: no turn is forced for it).
@@ -2264,21 +2319,25 @@ class BotGroups extends ChangeNotifier {
     // With those it sent from files or the web meanwhile.
     images = [...images, ...?_webPictures.remove(member)];
     reply = ChatCodec.sanitizeBotReply(reply, finalReply: true);
+    // The reply's message in the group (when there is one): a bot @ in it
+    // calls on another member, as in [say].
+    LinkGroupMessage? posted;
     if (reply.isNotEmpty || images.isNotEmpty) {
       final seq = _nextSeq(group);
-      _add(
-        found,
-        LinkGroupMessage(
-          seq: seq,
-          at: bots.now,
-          from: member,
-          text: reply,
-          images: _keepImages(group, seq, images),
-        ),
+      posted = LinkGroupMessage(
+        seq: seq,
+        at: bots.now,
+        from: member,
+        text: reply,
+        images: _keepImages(group, seq, images),
       );
+      _add(found, posted);
     }
+    // Whether this turn's end went to someone else (without a bot @).
+    var handed = false;
     if (room.holder == member && failed && !room.again) {
       _instead(found, member, 'ran into an error');
+      handed = true;
     } else if (room.holder == member) {
       room.holder = null;
       final named = next?.trim().replaceFirst(RegExp('^@'), '') ?? '';
@@ -2294,11 +2353,13 @@ class BotGroups extends ChangeNotifier {
         room.again = false;
         final said = _lastMine(group);
         if (said != _none) _start(found, said);
+        handed = true;
       } else if (to != null && room.left > 0) {
         // Its own bot_next first: a bot @ waited for it is dropped.
         _dropWanted(room);
         room.left -= 1;
         _give(found, to, by: _By.passed, from: member);
+        handed = true;
       } else if (missed && room.left > 0) {
         room.left -= 1;
         final others = [
@@ -2312,27 +2373,54 @@ class BotGroups extends ChangeNotifier {
             'Hand it to one of ${others.join(', ')} if they should answer '
             'now, or to no one';
         _give(found, member, by: _By.missed, from: member);
+        handed = true;
       } else if (room.holder == null &&
           !room.again &&
           room.wanted != null &&
           room.left > 0) {
-        // A bot @ here while it was taken: it goes to whom it called on.
+        // A bot @ here while it was taken: it goes to whom it called on,
+        // against the budget as any bot @ relay ([_askedTaken]).
         final wanted = room.wanted!;
         final from = room.wantedFrom!;
         _dropWanted(room);
-        if (found.members.contains(wanted) && bots.byId(wanted) != null) {
+        if (found.members.contains(wanted) &&
+            bots.byId(wanted) != null &&
+            _askedTaken(group)) {
           room.left -= 1;
-          _askedAt[group] = bots.now;
           _give(found, wanted, by: _By.asked, from: from);
         } else {
           _stopQueued(found);
         }
+        handed = true;
       } else if (room.holder == null && !room.again) {
         // No next, or passes spent: the turn stops, and what was queued
         // for anyone in it is not shown by forcing a turn ([_stopQueued]).
         _dropWanted(room);
         _stopQueued(found);
       }
+    }
+    // A bot @ in its reply (what it said in the group): the turn goes to
+    // whom it called on ([_asked]) — unless the user came first, or the
+    // turn ended by a pass to another, or it failed, or it is the answer
+    // to a bot @ (that turn handed on already).
+    if (!failed &&
+        !handed &&
+        room.holder == null &&
+        posted != null &&
+        !room.again &&
+        room.wanted == null) {
+      // What it said in the group (its own tags' words only: a name in a
+      // <bot_next> is a handoff, not a @).
+      final words = [
+        for (final (:tag, :text, ref: _) in ChatCodec.botPartsOf(posted.text))
+          if (tag == ChatCodec.botSayTag || tag == ChatCodec.botNarrateTag)
+            text,
+      ].join('\n');
+      final called = _called(words, [
+        for (final id in found.members)
+          if (id != member && bots.byId(id) != null) id,
+      ]);
+      if (called != null) _asked(found, member, called, posted);
     }
     notifyListeners();
     _caughtUp(member);
@@ -2548,6 +2636,13 @@ class _Room {
       holder = null;
       stuck?.cancel();
       waiting?.cancel();
+      if (wanted != null) {
+        wanted = null;
+        wantedFrom = null;
+        wantedSeq = null;
+        asked?.cancel();
+        asked = null;
+      }
     }
   }
 }

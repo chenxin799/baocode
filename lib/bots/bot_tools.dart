@@ -636,8 +636,8 @@ abstract final class BotTools {
           'reply: send them here with no text. Saying something in a '
           'group with @name (another member there) hands that group\'s '
           'conversation to them, so they read it at once if no one there '
-          'is speaking, or once this turn there ends if one is; the result '
-          'says what happened.',
+          'is speaking, or once this turn there ends if one is (as an @ in '
+          'your group reply does); the result says what happened.',
           {
             'to': {
               'type': 'string',
@@ -722,6 +722,9 @@ abstract final class BotTools {
                         '${bots.byId(who)?.name ?? who}.',
                     (final who, 'now held') => '${bots.byId(who)?.name ?? who} '
                         'will be called when this turn ends.',
+                    (final who, 'budget spent') => 'Not called now: ${bots.byId(who)?.name ?? who} '
+                        '(too many bot @ here lately; it will go through '
+                        'later).',
                     (final who, final why) => 'Not called now: '
                         '${bots.byId(who)?.name ?? who} ($why).',
                   }}';

@@ -255,8 +255,8 @@ void main() {
     expect(of(group.id, said.seq, leo.id), 'delivered');
   });
 
-  test('back and forth @A/@B: bounded by the group\'s passes, not an '
-      'endless loop', () async {
+  test('within one relay: a bot @ ping-pong is bounded by the group\'s '
+      'passes, not an endless loop', () async {
     groups.askedGap = Duration.zero;
     final group = groups.save(
       name: 'g',
@@ -379,5 +379,318 @@ void main() {
     });
     expect(plain.text, isNot(contains('turn ends')));
     expect(plain.text, isNot(contains('Not called')));
+  });
+
+  // --- Rework (verdict M1/M2/M3/L1/L5): reply @, budget, cleanup, re-arm --
+
+  test('M1/R1-a: a @ in a bot\'s group reply hands the turn to whom it '
+      'called on', () async {
+    final group = groups.save(name: 'g', members: [mia.id, leo.id, ann.id]);
+    groups.send(group.id, text: '@Mia 你说');
+    expect(groups.relay(group.id).holder, mia.id);
+    final before = toldTo(leo.id);
+    groups.turnEnded(group.id, mia.id, '<bot_say>@Leo 你来回答</bot_say>');
+    expect(groups.relay(group.id).holder, leo.id);
+    expect(toldTo(leo.id), before + 1);
+    expect(told.last.$2, contains('Mia called on you (@) in the group'));
+    // Mia's reply is the last message; it is delivered for Leo.
+    final reply = groups.messages(group.id).last;
+    expect(reply.from, mia.id);
+    expect(of(group.id, reply.seq, leo.id), 'delivered');
+  });
+
+  test('M1/R1-b: bot_next wins over a @ in the reply: the one named gets '
+      'it', () {
+    final group = groups.save(name: 'g', members: [mia.id, leo.id, ann.id]);
+    groups.send(group.id, text: '@Mia 你说');
+    final before = toldTo(leo.id);
+    groups.turnEnded(
+      group.id,
+      mia.id,
+      '<bot_say>@Leo 你来</bot_say><bot_next>Ann</bot_next>',
+      next: 'Ann',
+    );
+    expect(groups.relay(group.id).holder, ann.id);
+    expect(toldTo(leo.id), before);
+  });
+
+  test('M1/R1-c: the user speaking first (again) wins over a @ in the '
+      'reply', () {
+    final group = groups.save(name: 'g', members: [mia.id, leo.id, ann.id]);
+    groups.send(group.id, text: '@Mia 你先');
+    groups.send(group.id, text: '@Ann 用户叫你');
+    final before = toldTo(leo.id);
+    groups.turnEnded(group.id, mia.id, '<bot_say>@Leo 你来说</bot_say>');
+    expect(groups.relay(group.id).holder, ann.id);
+    expect(toldTo(leo.id), before);
+  });
+
+  test('M1/R1-d: a failed turn\'s reply @ calls on no one', () {
+    final group = groups.save(name: 'g', members: [mia.id, leo.id, ann.id]);
+    groups.send(group.id, text: '@Mia 你先');
+    final before = told.length;
+    groups.turnEnded(
+      group.id,
+      mia.id,
+      '<bot_say>@Leo 来看看</bot_say>',
+      failed: true,
+    );
+    // The failed turn goes by _instead (one free member has it, told as
+    // "so it is yours"); it is not the reply's @ that calls Leo.
+    expect(told.last.$2, isNot(contains('called on you (@) in the group')));
+    expect([
+      for (final t in told.skip(before)) t.$2,
+    ], everyElement(isNot(contains('called on you (@) in the group'))));
+  });
+
+  test('M1/R1-e: a name inside <bot_next> is not a @ in the reply', () {
+    final group = groups.save(name: 'g', members: [mia.id, leo.id, ann.id]);
+    groups.send(group.id, text: '@Mia 你先');
+    final before = toldTo(leo.id);
+    // The reply names someone not in the group in <bot_next>, with a
+    // member's @ name inside that tag: it is a handoff, not a @; the turn
+    // stays (missed: back to Mia), and Leo is no more called than before.
+    groups.turnEnded(
+      group.id,
+      mia.id,
+      '<bot_say>算了</bot_say><bot_next>@Leo</bot_next>',
+      next: '不是成员',
+    );
+    expect(toldTo(leo.id), before);
+    expect(groups.relay(group.id).holder, mia.id);
+  });
+
+  test('M1/R1-f: a @ in the reply within askedGap is awaited (not woken '
+      'at once), woken when the gap is past', () async {
+    groups.askedGap = const Duration(milliseconds: 120);
+    final group = groups.save(name: 'g', members: [mia.id, leo.id, ann.id]);
+    // Ann @Leo starts a relay to Leo (the last bot @ here).
+    groups.say(group.id, ann.id, '@Leo 一');
+    expect(groups.relay(group.id).holder, leo.id);
+    groups.turnEnded(group.id, leo.id, '');
+    expect(groups.relay(group.id).holder, isNull);
+    // Mia's turn (by the user), reply @Leo within the gap: awaited.
+    groups.send(group.id, text: '@Mia 你说');
+    now = now.add(const Duration(milliseconds: 20));
+    final before = toldTo(leo.id);
+    groups.turnEnded(group.id, mia.id, '<bot_say>@Leo 你说</bot_say>');
+    expect(groups.relay(group.id).holder, isNull);
+    expect(toldTo(leo.id), before);
+    now = now.add(const Duration(milliseconds: 120));
+    await wait(260);
+    expect(groups.relay(group.id).holder, leo.id);
+    expect(toldTo(leo.id), before + 1);
+  });
+
+  test('M2/R2-a: across relays the bot @ budget bounds how many relays '
+      'bot @s start in the window', () {
+    groups
+      ..askedGap = Duration.zero
+      ..askedBudget = 3;
+    final group = groups.save(name: 'g', members: [mia.id, leo.id, ann.id]);
+    var started = 0;
+    for (var i = 0; i < 10; i++) {
+      final before = groups.relay(group.id).holder;
+      groups.say(group.id, ann.id, i.isEven ? '@Leo 一' : '@Mia 一');
+      final holder = groups.relay(group.id).holder;
+      if (holder != null && holder != before) started++;
+      // End the turn, so the next @ would start a new relay.
+      if (holder != null) groups.turnEnded(group.id, holder, '');
+    }
+    expect(started, 3);
+    expect(groups.relay(group.id).holder, isNull);
+  });
+
+  test('M2/R2-b: past askedWindow the budget is back', () {
+    groups
+      ..askedGap = Duration.zero
+      ..askedBudget = 1
+      ..askedWindow = const Duration(minutes: 10);
+    final group = groups.save(name: 'g', members: [mia.id, leo.id, ann.id]);
+    groups.say(group.id, ann.id, '@Leo 一');
+    expect(groups.relay(group.id).holder, leo.id);
+    groups.turnEnded(group.id, leo.id, '');
+    groups.say(group.id, ann.id, '@Leo 二');
+    expect(groups.relay(group.id).holder, isNull);
+    now = now.add(const Duration(minutes: 11));
+    groups.say(group.id, ann.id, '@Leo 三');
+    expect(groups.relay(group.id).holder, leo.id);
+  });
+
+  test('M2/R2-c: the user\'s message starts a relay even with the bot @ '
+      'budget spent', () {
+    groups
+      ..askedGap = Duration.zero
+      ..askedBudget = 1;
+    final group = groups.save(name: 'g', members: [mia.id, leo.id, ann.id]);
+    groups.say(group.id, ann.id, '@Leo 一');
+    groups.turnEnded(group.id, leo.id, '');
+    groups.say(group.id, ann.id, '@Leo 二');
+    expect(groups.relay(group.id).holder, isNull);
+    groups.send(group.id, text: '@Ann 用户说话');
+    expect(groups.relay(group.id).holder, ann.id);
+  });
+
+  test('M2/R2-d: a wanted @ taken at turn end counts against the budget', () {
+    groups
+      ..askedGap = Duration.zero
+      ..askedBudget = 2;
+    final group = groups.save(name: 'g', members: [mia.id, leo.id, ann.id]);
+    // First bot @ relay uses 1 of 2; Leo holds it.
+    groups.say(group.id, mia.id, '@Leo 一');
+    expect(groups.relay(group.id).holder, leo.id);
+    // While Leo holds it, Ann @Mia is awaited (the last @ wanted).
+    groups.say(group.id, ann.id, '@Mia 二');
+    groups.turnEnded(group.id, leo.id, '');
+    // Taken at turn end: the second of the budget; Mia has it.
+    expect(groups.relay(group.id).holder, mia.id);
+    // Now the budget is spent: another bot @ does nothing.
+    groups.turnEnded(group.id, mia.id, '');
+    final before = toldTo(leo.id);
+    groups.say(group.id, ann.id, '@Leo 三');
+    expect(groups.relay(group.id).holder, isNull);
+    expect(toldTo(leo.id), before);
+  });
+
+  test('M2/R2-e: bot_send says the budget is spent (not called now), and '
+      'the turn did not go', () async {
+    groups
+      ..askedGap = Duration.zero
+      ..askedBudget = 1;
+    final group = groups.save(name: '江湖', members: [mia.id, leo.id, ann.id]);
+    groups.say(group.id, ann.id, '@Leo 一');
+    groups.turnEnded(group.id, leo.id, '');
+    final sent = await call(ann.folder, 'bot_send', {
+      'to': '江湖',
+      'text': '再 @Leo 一次',
+    });
+    expect(sent.error, isFalse);
+    expect(sent.text, contains('Not called now: Leo (too many bot @'));
+    expect(groups.relay(group.id).holder, isNull);
+  });
+
+  test('M3/R3-a: the holder removed from the group takes an awaited @ '
+      'with it', () {
+    final group = groups.save(name: 'g', members: [mia.id, leo.id, ann.id]);
+    groups.send(group.id, text: '@Mia 你先');
+    expect(groups.relay(group.id).holder, mia.id);
+    // Ann calls on Leo while Mia holds it: awaited.
+    groups.say(group.id, ann.id, '@Leo 你看');
+    final leoTells = toldTo(leo.id);
+    // Mia (the holder) is removed from the group.
+    groups.save(id: group.id, name: 'g', members: [leo.id, ann.id]);
+    expect(groups.relay(group.id).holder, isNull);
+    // Leo says something calling on Ann: that goes to Ann, not the old @.
+    groups.say(group.id, leo.id, '@Ann 你好');
+    expect(groups.relay(group.id).holder, ann.id);
+    groups.turnEnded(group.id, ann.id, '');
+    // The old @Leo must not be taken at the end of Ann's turn.
+    expect(toldTo(leo.id), leoTells);
+    expect(groups.relay(group.id).holder, isNull);
+  });
+
+  test('M3/R3-b: the holder bot deleted: the awaited @ goes with it', () {
+    final extra = bots.save(name: 'Bo', identity: '', abilities: {});
+    final group = groups.save(name: 'g', members: [mia.id, leo.id, extra.id]);
+    groups.send(group.id, text: '@Mia 你先');
+    expect(groups.relay(group.id).holder, mia.id);
+    groups.say(group.id, leo.id, '@${extra.name} 你看');
+    final boTells = toldTo(extra.id);
+    bots.delete(mia.id);
+    expect(groups.relay(group.id).holder, isNull);
+    groups.say(group.id, leo.id, '@Leo');
+    // Leo calling on itself does nothing; no old @ to Bo is taken either.
+    expect(groups.relay(group.id).holder, isNull);
+    expect(toldTo(extra.id), boTells);
+  });
+
+  test('M3/R3-c: _instead stopping with no passes left drops an awaited @', () {
+    groups.askedGap = Duration.zero;
+    final group = groups.save(
+      name: 'g',
+      members: [mia.id, leo.id, ann.id],
+      passes: 2,
+    );
+    groups.send(group.id, text: '@Mia 你先');
+    expect(groups.relay(group.id).holder, mia.id);
+    groups.say(group.id, ann.id, '@Leo 你看');
+    // Failing turns go on through _instead until no passes are left; the
+    // last one stops there, and the awaited @ is dropped with the turn.
+    for (var i = 0; i < 6 && groups.relay(group.id).holder != null; i++) {
+      final holder = groups.relay(group.id).holder!;
+      groups.turnEnded(group.id, holder, '', failed: true);
+    }
+    expect(groups.relay(group.id).holder, isNull);
+    final leoTells = toldTo(leo.id);
+    // A fresh @ to Ann goes to Ann; the old @Leo is not taken after it.
+    groups.say(group.id, leo.id, '@Ann 你好');
+    expect(groups.relay(group.id).holder, ann.id);
+    groups.turnEnded(group.id, ann.id, '');
+    expect(toldTo(leo.id), leoTells);
+  });
+
+  test('M3/R3-d: a wanted @ within the gap is superseded by a new bot @ '
+      'relay, not taken later', () async {
+    groups.askedGap = const Duration(milliseconds: 120);
+    final group = groups.save(name: 'g', members: [mia.id, leo.id, ann.id]);
+    groups.say(group.id, mia.id, '@Leo 一');
+    groups.turnEnded(group.id, leo.id, '');
+    now = now.add(const Duration(milliseconds: 20));
+    groups.say(group.id, ann.id, '@Leo 二');
+    expect(groups.relay(group.id).holder, isNull);
+    // Gap past: a new @ to Mia goes to Mia now; the old awaited Leo is
+    // dropped (and its timer cancelled).
+    now = now.add(const Duration(milliseconds: 200));
+    final before = toldTo(leo.id);
+    groups.say(group.id, ann.id, '@Mia 三');
+    expect(groups.relay(group.id).holder, mia.id);
+    expect(toldTo(leo.id), before);
+    groups.turnEnded(group.id, mia.id, '');
+    expect(groups.relay(group.id).holder, isNull);
+    expect(toldTo(leo.id), before);
+    await wait(200);
+    expect(groups.relay(group.id).holder, isNull);
+    expect(toldTo(leo.id), before);
+  });
+
+  test('L1/R4-a: a timer fired while the clock is still within the gap '
+      'waits the rest of it, then wakes', () async {
+    groups.askedGap = const Duration(milliseconds: 150);
+    final group = groups.save(name: 'g', members: [mia.id, leo.id, ann.id]);
+    groups.say(group.id, mia.id, '@Leo 一');
+    expect(groups.relay(group.id).holder, leo.id);
+    groups.turnEnded(group.id, leo.id, '');
+    // Ann @Leo 30ms into the gap: wanted + a timer for the rest (120ms).
+    now = now.add(const Duration(milliseconds: 30));
+    groups.say(group.id, ann.id, '@Leo 二');
+    expect(groups.relay(group.id).holder, isNull);
+    // Let the timer fire with the clock still frozen inside the gap.
+    await wait(200);
+    expect(groups.relay(group.id).holder, isNull);
+    final before = toldTo(leo.id);
+    // Now the clock goes past the gap: it must be woken (re-armed timer).
+    now = now.add(const Duration(milliseconds: 150));
+    await wait(200);
+    expect(groups.relay(group.id).holder, leo.id);
+    expect(toldTo(leo.id), before + 1);
+  });
+
+  test('L5: handover() never says a member is no longer in the group for '
+      '@ to a non-member (nothing is called on)', () async {
+    groups.save(name: '江湖', members: [mia.id, leo.id]);
+    // A bot outside the group cannot send there at all (error, unchanged).
+    final out = await call(ann.folder, 'bot_send', {
+      'to': '江湖',
+      'text': '@Leo 你好',
+    });
+    expect(out.error, isTrue);
+    // @ to a name not in the group: no handover sentence.
+    final sent = await call(mia.folder, 'bot_send', {
+      'to': '江湖',
+      'text': '@不存在 你好',
+    });
+    expect(sent.error, isFalse);
+    expect(sent.text, isNot(contains('no longer in the group')));
+    expect(sent.text, isNot(contains('went to')));
   });
 }
