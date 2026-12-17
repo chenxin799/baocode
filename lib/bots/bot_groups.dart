@@ -15,6 +15,7 @@ import 'package:path/path.dart' as p;
 import '../chat/chat_models.dart';
 import '../chat/chat_session.dart';
 import '../link/chat_codec.dart';
+import '../platform/event_log.dart' show appEvent;
 import '../workspace/workspace.dart';
 import 'bot.dart';
 import 'bot_deliveries.dart';
@@ -107,6 +108,79 @@ class BotGroups extends ChangeNotifier {
 
   /// Each group's times a bot @ there started a relay in [askedWindow].
   final Map<String, List<DateTime>> _askedStarts = {};
+
+  /// How many of each group's latest budget events are kept for
+  /// [askedDiagnostics]: the oldest dropped past it. Bounded, so a group
+  /// long-lived does not grow this without end.
+  static const askedEventKeep = 64;
+
+  /// Each group's latest budget events, oldest first, at most
+  /// [askedEventKeep] of them: what [askedDiagnostics] gives. Every one
+  /// is also written to the app's event log ([appEvent]: `logs/events.log`,
+  /// rolled by [EventLog] at 1 MB), one line each, so what the budget did
+  /// can be read on the machine it ran on.
+  final Map<String, List<_AskedEvent>> _askedEvents = {};
+
+  /// Records one budget event for [group], keeping at most
+  /// [askedEventKeep] in memory. Each event is put in the app's event
+  /// log too ([appEvent]); under test there is no event log and nothing
+  /// is written.
+  void _askedEvent(String group, _AskedEvent event) {
+    final events = _askedEvents[group] ??= [];
+    events.add(event);
+    if (events.length > askedEventKeep) {
+      events.removeRange(0, events.length - askedEventKeep);
+    }
+    appEvent('bots', 'budget $group | ${event.line(botTimeOf)}');
+  }
+
+  /// Writes [group]'s budget as it stands now to the app's event log: a
+  /// look at can be asked for while the app runs (an operator's call),
+  /// where [askedDiagnostics] gives the same text.
+  void askedLog(String group) => appEvent(
+    'bots',
+    'budget $group | ${askedDiagnostics(group).replaceAll('\n', ' | ')}',
+  );
+
+  /// A read-only look at [group]'s bot @ budget: the starts [askedWindow]
+  /// holds now and when each, the values in force ([askedBudget],
+  /// [askedWindow], [askedGap]), and the latest [count] (at most
+  /// [askedEventKeep]) recorded events, oldest first. No text of the
+  /// user's; nothing changed by it.
+  String askedDiagnostics(String group, {int count = 16}) {
+    final found = byId(group);
+    final name = found?.name ?? group;
+    final starts = _askedStarts[group] ?? const <DateTime>[];
+    final events = _askedEvents[group] ?? const <_AskedEvent>[];
+    final take = count < 1
+        ? 1
+        : (count > askedEventKeep ? askedEventKeep : count);
+    final latest = events.length <= take
+        ? events
+        : events.sublist(events.length - take);
+    final counts = _askedCount(group);
+    final liveStarts = [
+      for (final at in starts)
+        if (bots.now.difference(at) < askedWindow) at,
+    ];
+    return [
+      'bot @ budget of "$name" at ${botTimeOf(bots.now)}: '
+          '$counts/$askedBudget starts in ${askedWindow.inSeconds}s '
+          '(askedGap ${askedGap.inSeconds}s)',
+      'starts: '
+          '${liveStarts.isEmpty ? 'none' : liveStarts.map(botTimeOf).join(', ')}',
+      'events (${latest.length} of ${events.length}, oldest first):',
+      for (final event in latest) event.line(botTimeOf),
+    ].join('\n');
+  }
+
+  /// Whether [event] was recorded for [group]: under test.
+  @visibleForTesting
+  int askedEventCount(String group) => _askedEvents[group]?.length ?? 0;
+
+  /// How many starts [group] has in [askedWindow] now: under test.
+  @visibleForTesting
+  int askedStartsCount(String group) => _askedCount(group);
 
   Workspace get _workspace => bots.workspace;
 
@@ -1200,6 +1274,15 @@ class BotGroups extends ChangeNotifier {
     return true;
   }
 
+  /// How many starts [group] has in [askedWindow] now, the ones past it
+  /// counted out (not dropped).
+  int _askedCount(String group) {
+    final starts = _askedStarts[group];
+    if (starts == null) return 0;
+    final now = bots.now;
+    return starts.where((at) => now.difference(at) < askedWindow).length;
+  }
+
   /// [message] [member] said to [group], calling on (@) another of its
   /// members ([asked]): the group has no holder and it may still be
   /// passed, the turn goes to whom it called on ([_give]); one speaks
@@ -1213,19 +1296,70 @@ class BotGroups extends ChangeNotifier {
     String asked,
     LinkGroupMessage message,
   ) {
+    final who = 'bot @ ${_nameOf(member, group)} -> ${_nameOf(asked, group)}';
     // R1: only a member still in the group, with its bot there, is called.
     if (!group.members.contains(asked) || bots.byId(asked) == null) return;
     final room = _room(group.id);
     if (room.holder != null) {
       // Not interrupting: taken when the turn ends ([turnEnded]); with no
       // passes left the turn stops instead (nothing is forced).
-      if (room.left <= 0 || !_askedLeft(group.id)) return;
+      if (room.left <= 0 || !_askedLeft(group.id)) {
+        _askedEvent(
+          group.id,
+          _AskedEvent(
+            at: bots.now,
+            point: 'asked',
+            who: who,
+            by:
+                'held by ${_nameOf(room.holder!, group)}, '
+                '${room.left <= 0 ? 'no passes' : 'budget spent'}',
+            taken: false,
+            count: _askedCount(group.id),
+          ),
+        );
+        return;
+      }
+      _askedEvent(
+        group.id,
+        _AskedEvent(
+          at: bots.now,
+          point: 'asked',
+          who: who,
+          by: 'held by ${_nameOf(room.holder!, group)}, awaited',
+          taken: false,
+          count: _askedCount(group.id),
+        ),
+      );
       _wanted(room, asked, member, message.seq);
       return;
     }
-    if (!_askedLeft(group.id)) return;
+    if (!_askedLeft(group.id)) {
+      _askedEvent(
+        group.id,
+        _AskedEvent(
+          at: bots.now,
+          point: 'asked',
+          who: who,
+          by: 'no holder, budget spent',
+          taken: false,
+          count: _askedCount(group.id),
+        ),
+      );
+      return;
+    }
     final wait = _askedFor(group.id);
     if (wait > Duration.zero) {
+      _askedEvent(
+        group.id,
+        _AskedEvent(
+          at: bots.now,
+          point: 'asked',
+          who: who,
+          by: 'no holder, within askedGap (${wait.inMilliseconds}ms)',
+          taken: false,
+          count: _askedCount(group.id),
+        ),
+      );
       _wanted(room, asked, member, message.seq);
       // One already waiting does so by its own time, which ends sooner.
       room.asked ??= Timer(wait, () {
@@ -1234,6 +1368,17 @@ class BotGroups extends ChangeNotifier {
       });
       return;
     }
+    _askedEvent(
+      group.id,
+      _AskedEvent(
+        at: bots.now,
+        point: 'asked',
+        who: who,
+        by: 'no holder, going to _ask',
+        taken: false,
+        count: _askedCount(group.id),
+      ),
+    );
     _ask(group, asked, member, message.seq);
   }
 
@@ -1246,7 +1391,21 @@ class BotGroups extends ChangeNotifier {
     final room = _room(group.id);
     if (room.holder != null) return;
     if (!group.members.contains(asked) || bots.byId(asked) == null) return;
-    if (!_askedTaken(group.id)) return;
+    final counted = _askedTaken(group.id);
+    _askedEvent(
+      group.id,
+      _AskedEvent(
+        at: bots.now,
+        point: 'ask',
+        who:
+            '${_nameOf(member, group)} -> ${_nameOf(asked, group)} '
+            '(seq #$seq)',
+        by: counted ? 'new relay' : 'budget spent, refused',
+        taken: counted,
+        count: _askedCount(group.id),
+      ),
+    );
+    if (!counted) return;
     // A new relay: nothing awaited before it carries over.
     _dropWanted(room);
     room
@@ -1274,13 +1433,48 @@ class BotGroups extends ChangeNotifier {
     final wanted = room.wanted;
     if (wanted == null) return;
     if (!found.members.contains(wanted) || bots.byId(wanted) == null) {
+      _askedEvent(
+        group,
+        _AskedEvent(
+          at: bots.now,
+          point: 'askDue',
+          who: 'timer -> ${_nameOf(wanted, found)}',
+          by: 'awaited member gone, dropped',
+          taken: false,
+          count: _askedCount(group),
+        ),
+      );
       return _dropWanted(room);
     }
-    if (!_askedLeft(group)) return _dropWanted(room);
+    if (!_askedLeft(group)) {
+      _askedEvent(
+        group,
+        _AskedEvent(
+          at: bots.now,
+          point: 'askDue',
+          who: 'timer -> ${_nameOf(wanted, found)}',
+          by: 'budget spent, dropped',
+          taken: false,
+          count: _askedCount(group),
+        ),
+      );
+      return _dropWanted(room);
+    }
     final rest = _askedFor(group);
     if (rest > Duration.zero) {
       // The clock was still within the gap when the timer fired (a frozen
       // clock): wait the rest of it.
+      _askedEvent(
+        group,
+        _AskedEvent(
+          at: bots.now,
+          point: 'askDue',
+          who: 'timer -> ${_nameOf(wanted, found)}',
+          by: 'still within askedGap (${rest.inMilliseconds}ms), re-armed',
+          taken: false,
+          count: _askedCount(group),
+        ),
+      );
       room.asked = Timer(rest, () {
         room.asked = null;
         _askDue(group);
@@ -1288,6 +1482,19 @@ class BotGroups extends ChangeNotifier {
       return;
     }
     final (from, seq) = (room.wantedFrom!, room.wantedSeq!);
+    _askedEvent(
+      group,
+      _AskedEvent(
+        at: bots.now,
+        point: 'askDue',
+        who:
+            'timer, ${_nameOf(from, found)} -> ${_nameOf(wanted, found)} '
+            '(seq #$seq)',
+        by: 'gap past, going to _ask',
+        taken: false,
+        count: _askedCount(group),
+      ),
+    );
     _dropWanted(room);
     _ask(found, wanted, from, seq);
   }
@@ -1872,6 +2079,17 @@ class BotGroups extends ChangeNotifier {
     if (_busy(member, session) case final busy?) {
       return _instead(found, member, 'is $busy');
     }
+    _askedEvent(
+      group,
+      _AskedEvent(
+        at: bots.now,
+        point: 'wake',
+        who: '${_nameOf(member, found)} (holder, ${room.by.name})',
+        by: 'waking, told (no budget step)',
+        taken: false,
+        count: _askedCount(group),
+      ),
+    );
     final messages = _messages[group] ?? const <LinkGroupMessage>[];
     final told = room.told[member] ?? 0;
     final chat = _chatIndex[group] ?? _rewriteChat(found);
@@ -2048,6 +2266,17 @@ class BotGroups extends ChangeNotifier {
     final away = _away(member, group.id);
     if (pick.isEmpty || room.left <= 0) {
       if (room.left <= 0) {
+        _askedEvent(
+          group.id,
+          _AskedEvent(
+            at: bots.now,
+            point: 'instead',
+            who: '${_nameOf(member, group)} ($why)',
+            by: 'no passes left, turn stops',
+            taken: false,
+            count: _askedCount(group.id),
+          ),
+        );
         room
           ..holder = null
           ..stuck?.cancel()
@@ -2090,6 +2319,17 @@ class BotGroups extends ChangeNotifier {
         ..stuck = null
         ..instead =
             '$meant, but $who $why; no one else is free, so $who keeps it';
+      _askedEvent(
+        group.id,
+        _AskedEvent(
+          at: bots.now,
+          point: 'instead',
+          who: '${_nameOf(member, group)} ($why)',
+          by: 'no one free, kept; holder kept, no budget check',
+          taken: false,
+          count: _askedCount(group.id),
+        ),
+      );
       // It keeps it: the turn is waited on, not missed (it is told once
       // free, [_caughtUp]); the one who passed it is told why when it is
       // told again ([room.waitingFor]), and told of it once it is here
@@ -2127,6 +2367,17 @@ class BotGroups extends ChangeNotifier {
     // are expired already, not missed nor queued.
     if (missed) _queuedOrMissed(group, member, away);
     final to = pick[random.nextInt(pick.length)];
+    _askedEvent(
+      group.id,
+      _AskedEvent(
+        at: bots.now,
+        point: 'instead',
+        who: '${_nameOf(member, group)} ($why) -> ${_nameOf(to, group)}',
+        by: 'moved to a free member',
+        taken: false,
+        count: _askedCount(group.id),
+      ),
+    );
     // It was passed to whom it could not go to, and goes to another: the
     // one who passed it is told of it on its next turn here, once for that
     // member in the handover; and of what becomes of the handover after
@@ -2383,9 +2634,24 @@ class BotGroups extends ChangeNotifier {
         final wanted = room.wanted!;
         final from = room.wantedFrom!;
         _dropWanted(room);
-        if (found.members.contains(wanted) &&
+        final counted =
+            found.members.contains(wanted) &&
             bots.byId(wanted) != null &&
-            _askedTaken(group)) {
+            _askedTaken(group);
+        _askedEvent(
+          group,
+          _AskedEvent(
+            at: bots.now,
+            point: 'turnEnded-pending',
+            who: '${_nameOf(from, found)} -> ${_nameOf(wanted, found)}',
+            by: counted
+                ? 'turn ended, awaited @ given'
+                : 'turn ended, awaited @ refused or gone',
+            taken: counted,
+            count: _askedCount(group),
+          ),
+        );
+        if (counted) {
           room.left -= 1;
           _give(found, wanted, by: _By.asked, from: from);
         } else {
@@ -2519,6 +2785,17 @@ class BotGroups extends ChangeNotifier {
       if (answering(member) != null) return;
       final room = _rooms[group.id];
       if (room?.holder == member && room?.waiting == null) {
+        _askedEvent(
+          group.id,
+          _AskedEvent(
+            at: bots.now,
+            point: 'caughtUp',
+            who: 'free, ${_nameOf(member, group)}',
+            by: 'holder waiting, waking (budget not checked)',
+            taken: false,
+            count: _askedCount(group.id),
+          ),
+        );
         _wake(group.id, member);
       }
     }
@@ -2650,6 +2927,37 @@ class _Room {
 /// A bot @ [group]'s conversation: whom it was called on ([member]), by
 /// [from], in the message [seq]; whether it [why] may go to it now.
 typedef Ask = ({String group, String member, String from, int seq, String why});
+
+/// One recorded event of a group's bot @ budget, for
+/// [BotGroups.askedDiagnostics]: [point] is the wake-related place it
+/// happened at, [who] triggered it (a bot's message, the user, a timer or
+/// a turn ending), [by] the path or branch taken, [taken] whether the
+/// budget counted it, and [count] how many starts were in the window
+/// just after (or, for a look, at the time).
+class _AskedEvent {
+  const _AskedEvent({
+    required this.at,
+    required this.point,
+    required this.who,
+    required this.by,
+    required this.taken,
+    required this.count,
+  });
+
+  final DateTime at;
+  final String point;
+  final String who;
+  final String by;
+  final bool taken;
+  final int count;
+
+  /// One line of the event as [BotGroups.askedDiagnostics] and the event
+  /// log show it: the time ([time]), the point, who, the branch, whether
+  /// it was counted and how many starts the window held.
+  String line(String Function(DateTime) time) =>
+      '${time(at)} [$point] $who -> $by, '
+      '${taken ? 'counted' : 'not counted'}, $count in window';
+}
 
 /// Where a group's messages are in its chat, for those kept in memory:
 /// the line each starts at by its number, where its next is added, and
