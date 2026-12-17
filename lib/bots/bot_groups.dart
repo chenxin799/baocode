@@ -2606,8 +2606,34 @@ class BotGroups extends ChangeNotifier {
         if (said != _none) _start(found, said);
         handed = true;
       } else if (to != null && room.left > 0) {
-        // Its own bot_next first: a bot @ waited for it is dropped.
+        // Its own bot_next first: a bot @ waited for it is dropped, but it
+        // was a bot @ all the same: counted once against the budget
+        // ([_askedTaken]), and the turn still goes where the bot_next
+        // named ([_By.passed], one pass). Spent, it is not counted and
+        // the bot_next still wins.
+        final dropped = room.wanted;
+        final droppedFrom = room.wantedFrom;
         _dropWanted(room);
+        var counted = false;
+        if (dropped != null) {
+          counted = _askedTaken(group);
+          _askedEvent(
+            group,
+            _AskedEvent(
+              at: bots.now,
+              point: 'turnEnded-next',
+              who:
+                  '${_nameOf(droppedFrom ?? '', found)} -> '
+                  '${_nameOf(dropped, found)} (dropped); turn to '
+                  '${_nameOf(to, found)}',
+              by: counted
+                  ? 'bot_next took it, awaited @ dropped but counted'
+                  : 'bot_next took it, awaited @ dropped, budget spent',
+              taken: counted,
+              count: _askedCount(group),
+            ),
+          );
+        }
         room.left -= 1;
         _give(found, to, by: _By.passed, from: member);
         handed = true;
