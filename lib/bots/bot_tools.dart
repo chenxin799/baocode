@@ -633,7 +633,11 @@ abstract final class BotTools {
           'something on); with pictures from files, if you like. It may '
           'not go: then you are told why, and it is yours to say so, or '
           'not. Pictures for the group you are answering go with your '
-          'reply: send them here with no text.',
+          'reply: send them here with no text. Saying something in a '
+          'group with @name (another member there) hands that group\'s '
+          'conversation to them, so they read it at once if no one there '
+          'is speaking, or once this turn there ends if one is; the result '
+          'says what happened.',
           {
             'to': {
               'type': 'string',
@@ -708,7 +712,20 @@ abstract final class BotTools {
               seq: message.seq,
               recipients: recipients,
             ));
-            return 'Said in "${group.name}" (#${message.seq})$delivery';
+            // Calling on (@) another member: the result says what became
+            // of the turn it was to have.
+            final handed = bots.groups.handover(group.id, bot.id, message);
+            final called = handed == null
+                ? ''
+                : ' ${switch ((handed.member, handed.why)) {
+                    (final who, 'called now') => 'The conversation went to '
+                        '${bots.byId(who)?.name ?? who}.',
+                    (final who, 'now held') => '${bots.byId(who)?.name ?? who} '
+                        'will be called when this turn ends.',
+                    (final who, final why) => 'Not called now: '
+                        '${bots.byId(who)?.name ?? who} ($why).',
+                  }}';
+            return 'Said in "${group.name}" (#${message.seq})$delivery$called';
           },
           required: ['to'],
           summary: (input, _) => '${input['to'] ?? ''}',

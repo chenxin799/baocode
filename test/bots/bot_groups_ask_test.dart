@@ -1,0 +1,383 @@
+import 'dart:io';
+import 'dart:math';
+
+import 'package:baocode/bots/bot.dart';
+import 'package:baocode/bots/bot_folders.dart';
+import 'package:baocode/bots/bot_groups.dart';
+import 'package:baocode/bots/bots.dart';
+import 'package:baocode/kernel/agent_kernel.dart';
+import 'package:baocode/kernel/claude_code/claude_code_kernel.dart';
+import 'package:baocode/kernel/claude_code/claude_sdk_tools.dart';
+import 'package:baocode/kernel/claude_code/mock_claude_code_transport.dart';
+import 'package:baocode/workspace/preference_store.dart';
+import 'package:baocode/workspace/workspace.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+/// Stash #22 AC1: a bot that calls another member on (@) in a group hands
+/// that group's conversation to it: at once when no one is speaking
+/// there, once the turn ends when one is; with the per-group cooldown
+/// ([BotGroups.askedGap]) and the group's passes bounding a back-and-forth.
+void main() {
+  late KernelDescriptor kernel;
+  kernel = KernelDescriptor(
+    id: 'claude-code',
+    label: 'Claude Code',
+    icon: Icons.auto_awesome_rounded,
+    description: '',
+    create: (context) =>
+        ClaudeCodeKernel(kernel, context, start: MockClaudeCodeTransport.start),
+  );
+  late Workspace workspace;
+  late Bots bots;
+  late BotGroups groups;
+  late MemoryBotFolders folders;
+  late DateTime now;
+  late Bot mia, leo, ann;
+  late List<(String, String)> told;
+
+  setUp(() async {
+    final app = Directory.systemTemp.createTempSync('groups-ask-app').path;
+    addTearDown(() => Directory(app).deleteSync(recursive: true));
+    workspace = Workspace(kernels: [kernel], projects: [Project('app', app)]);
+    folders = MemoryBotFolders();
+    now = DateTime(2026, 11, 12, 14);
+    bots = Bots(
+      workspace: workspace,
+      folders: folders,
+      store: MemoryPreferenceStore(),
+      chinese: true,
+      clock: () => now,
+      computer: () async => 'Mac',
+    );
+    await bots.start();
+    mia = bots.save(name: 'Mia', identity: '', abilities: {}, chatOnly: true);
+    leo = bots.save(name: 'Leo', identity: '', abilities: {});
+    ann = bots.save(name: 'Ann', identity: '', abilities: {});
+    told = [];
+    groups = bots.groups
+      ..random = Random(1)
+      ..tell = (group, member, note) => told.add((member, note));
+  });
+
+  tearDown(() {
+    bots.dispose();
+    workspace.dispose();
+  });
+
+  Future<void> wait(int ms) => Future<void>.delayed(Duration(milliseconds: ms));
+
+  String of(String group, int seq, String member) =>
+      groups.receipt(group, seq)[member]!.state.name;
+
+  int toldTo(String member) => told.where((t) => t.$1 == member).length;
+
+  /// What a tool of the app's called from [cwd] with [arguments] gave:
+  /// its text, and whether it was an error.
+  Future<({String text, bool error})> call(
+    String cwd,
+    String tool,
+    Map<String, Object?> arguments,
+  ) async {
+    final result =
+        (await ClaudeSdkTools.handle({
+              'jsonrpc': '2.0',
+              'id': 1,
+              'method': 'tools/call',
+              'params': {'name': tool, 'arguments': arguments},
+            }, ClaudeSdkCall(cwd: cwd)))['result']
+            as Map;
+    return (
+      text: [
+        for (final part in result['content'] as List) (part as Map)['text'],
+      ].join(),
+      error: result['isError'] == true,
+    );
+  }
+
+  test('no holder: a bot says something calling on another member: the '
+      'turn goes to it at once (left == passes), it is told, and the '
+      'message is delivered for it', () async {
+    final group = groups.save(name: 'g', members: [mia.id, leo.id, ann.id]);
+    expect(groups.relay(group.id).holder, isNull);
+    final said = groups.say(group.id, mia.id, '看这里 @Leo');
+    expect(groups.relay(group.id).holder, leo.id);
+    expect(groups.relay(group.id).left, BotGroups.passes);
+    expect(toldTo(leo.id), 1);
+    expect(told.last.$2, contains('Mia called on you (@) in the group'));
+    // No one told for it did the user call on it.
+    expect(told.last.$2, isNot(contains('用户 called on you')));
+    expect(of(group.id, said.seq, leo.id), 'delivered');
+    expect(of(group.id, said.seq, ann.id), 'pending');
+    // The sender is no recipient of its own message.
+    expect(groups.receipt(group.id, said.seq).containsKey(mia.id), isFalse);
+  });
+
+  test('calling on itself, on the user, or on someone outside the group '
+      'wakes no one: pending as before, holder none', () {
+    final group = groups.save(name: 'g', members: [mia.id, leo.id]);
+    for (final text in ['@Mia 自己', '@用户 用户', '@告诉过 群外']) {
+      final said = groups.say(group.id, mia.id, text);
+      expect(groups.relay(group.id).holder, isNull, reason: text);
+      expect(told, isEmpty, reason: text);
+      expect(of(group.id, said.seq, leo.id), 'pending', reason: text);
+    }
+  });
+
+  test('holder answering this group: not interrupted; when its turn ends '
+      'the turn goes to whom the bot called on, left one less', () {
+    final group = groups.save(name: 'g', members: [mia.id, leo.id, ann.id]);
+    groups.send(group.id, text: '@Mia 你先');
+    expect(groups.relay(group.id).holder, mia.id);
+    expect(groups.answering(mia.id), group.id);
+    final said = groups.say(group.id, ann.id, 'Leo 你说 @Leo');
+    // Mia still has it, Leo was not told (Ann's @ waits).
+    expect(groups.relay(group.id).holder, mia.id);
+    expect(toldTo(leo.id), 0);
+    // Mia's turn ends with no next: the awaited @ goes to Leo.
+    final before = groups.relay(group.id).left;
+    groups.turnEnded(group.id, mia.id, '<bot_say>好</bot_say>');
+    expect(groups.relay(group.id).holder, leo.id);
+    expect(groups.relay(group.id).left, before - 1);
+    expect(toldTo(leo.id), 1);
+    expect(told.last.$2, contains('Ann called on you (@) in the group'));
+    expect(of(group.id, said.seq, leo.id), 'delivered');
+    // Mia answered: what she was shown is read.
+    expect(of(group.id, 1, mia.id), 'read');
+  });
+
+  test('holder names the next bot (bot_next): the awaited @ is dropped, '
+      'it goes to the one named', () {
+    final group = groups.save(name: 'g', members: [mia.id, leo.id, ann.id]);
+    groups.send(group.id, text: '@Mia 你先');
+    groups.say(group.id, ann.id, '@Leo 你来');
+    groups.turnEnded(group.id, mia.id, '', next: 'Ann');
+    expect(groups.relay(group.id).holder, ann.id);
+    expect(toldTo(leo.id), 0);
+    // Ann's turn ends with no next: nothing is still awaited.
+    groups.turnEnded(group.id, ann.id, '');
+    expect(groups.relay(group.id).holder, isNull);
+    expect(toldTo(leo.id), 0);
+  });
+
+  test('the user speaks while the holder is busy: the user first, the '
+      'awaited @ dropped', () {
+    final group = groups.save(name: 'g', members: [mia.id, leo.id, ann.id]);
+    groups.send(group.id, text: '@Mia 你先');
+    groups.say(group.id, ann.id, '@Leo 你来');
+    groups.send(group.id, text: '@Ann 用户叫你');
+    expect(groups.answering(mia.id), group.id);
+    groups.turnEnded(group.id, mia.id, '');
+    // As when the user spoke: it goes to whom they called on (Ann).
+    expect(groups.relay(group.id).holder, ann.id);
+    expect(toldTo(leo.id), 0);
+    expect(groups.relay(group.id).left, BotGroups.passes);
+  });
+
+  test('passes spent (left == 0): a bot @ makes no turn, what was queued '
+      'is missed', () {
+    final group = groups.save(
+      name: 'g',
+      members: [mia.id, leo.id, ann.id],
+      passes: 2,
+    );
+    final other = groups.save(name: '别处', members: [leo.id, mia.id]);
+    // Leo busy in 别处; the user calls on Mia in g (two passes).
+    groups.send(other.id, text: '@Leo 忙吗');
+    final leoTells = toldTo(leo.id);
+    groups.send(group.id, text: '@Mia 你先');
+    expect(groups.relay(group.id).left, 2);
+    // Ann writes while Leo is busy in 别处 and Mia is answering g: the
+    // message is queued for both.
+    final queued = groups.say(group.id, ann.id, '你俩看看');
+    expect(of(group.id, queued.seq, leo.id), 'queued');
+    // Mia's turn ends with next Leo: Leo is busy in 别处, so _instead
+    // goes on to Ann (the only one free), one pass spent for that.
+    groups.turnEnded(group.id, mia.id, '', next: 'Leo');
+    expect(groups.relay(group.id).holder, ann.id);
+    expect(groups.relay(group.id).left, 0);
+    // Ann holds the last pass; a bot @ here records no wanted.
+    groups.say(group.id, mia.id, '@Leo 还在吗');
+    expect(groups.relay(group.id).holder, ann.id);
+    // Ann's turn ends: nothing awaited, no passes left, the turn stops
+    // and what was queued is missed.
+    groups.turnEnded(group.id, ann.id, '');
+    expect(groups.relay(group.id).holder, isNull);
+    expect(of(group.id, queued.seq, leo.id), 'missed');
+    expect(toldTo(leo.id), leoTells);
+  });
+
+  test('called on while busy in another group: _instead hands it to one '
+      'free; with no one free it is kept, not missed', () {
+    final group = groups.save(name: 'g', members: [mia.id, leo.id, ann.id]);
+    final other = groups.save(name: '别处', members: [leo.id, mia.id]);
+    final alone = groups.save(name: '独处', members: [leo.id, ann.id]);
+    // Leo at work in 别处: called on in g, it cannot take it: Ann (free)
+    // has it, and Leo's message is queued for it (away within _lost).
+    groups.send(other.id, text: '@Leo 忙吗');
+    final leoTells = toldTo(leo.id);
+    final said = groups.say(group.id, mia.id, '@Leo 你看');
+    expect(groups.relay(group.id).holder, ann.id);
+    expect(toldTo(ann.id), 1);
+    expect(toldTo(leo.id), leoTells);
+    expect(of(group.id, said.seq, leo.id), 'queued');
+    // Now in 独处 both Leo (busy in 别处) and Ann (answering g) are busy:
+    // Ann's @Leo finds no one free, so Leo keeps it (not missed).
+    final second = groups.save(name: '第二个', members: [ann.id, mia.id]);
+    groups.send(second.id, text: '@Ann 你也忙');
+    expect(groups.answering(ann.id), group.id);
+    final said2 = groups.say(alone.id, ann.id, '@Leo 就看你了');
+    expect(groups.relay(alone.id).holder, leo.id);
+    expect(of(alone.id, said2.seq, leo.id), 'queued');
+  });
+
+  test('cooldown: a second bot @ within askedGap is not woken at once; '
+      'it is woken when the gap is past', () async {
+    groups.askedGap = const Duration(milliseconds: 120);
+    final group = groups.save(name: 'g', members: [mia.id, leo.id, ann.id]);
+    groups.say(group.id, mia.id, '@Leo 一');
+    expect(groups.relay(group.id).holder, leo.id);
+    expect(toldTo(leo.id), 1);
+    // Leo answers, no next: the group has no holder now.
+    groups.turnEnded(group.id, leo.id, '');
+    expect(groups.relay(group.id).holder, isNull);
+    // Ann calls on Leo again right away (well within the gap).
+    now = now.add(const Duration(milliseconds: 20));
+    final said = groups.say(group.id, ann.id, '@Leo 二');
+    expect(groups.relay(group.id).holder, isNull);
+    expect(toldTo(leo.id), 1);
+    expect(of(group.id, said.seq, leo.id), 'pending');
+    // Past the gap: timer gives it to Leo.
+    now = now.add(const Duration(milliseconds: 120));
+    await wait(260);
+    expect(groups.relay(group.id).holder, leo.id);
+    expect(toldTo(leo.id), 2);
+    expect(of(group.id, said.seq, leo.id), 'delivered');
+  });
+
+  test('back and forth @A/@B: bounded by the group\'s passes, not an '
+      'endless loop', () async {
+    groups.askedGap = Duration.zero;
+    final group = groups.save(
+      name: 'g',
+      members: [mia.id, leo.id, ann.id],
+      passes: 3,
+    );
+    // Ann (holding nothing) calls on Leo alternating with Mia, while each
+    // holder's turn ends with nothing named: the awaited @ goes on to the
+    // other, one pass each time, and stops when the passes are spent.
+    groups.say(group.id, ann.id, '@Leo 你先');
+    expect(groups.relay(group.id).holder, leo.id);
+    var turns = 0;
+    while (groups.relay(group.id).holder != null && turns < 100) {
+      final holder = groups.relay(group.id).holder!;
+      final other = holder == leo.id ? 'Mia' : 'Leo';
+      groups.say(group.id, ann.id, '@$other 你再说');
+      groups.turnEnded(group.id, holder, '');
+      turns++;
+    }
+    // Three passes: the first @ starts the relay (left 3, Leo); Leo's turn
+    // ends -> Mia (2); Mia's -> Leo (1); Leo's -> Mia (0); then Mia's @ is
+    // ignored and her turn ends it.
+    expect(turns, 4);
+    expect(groups.relay(group.id).holder, isNull);
+    expect(groups.relay(group.id).left, 0);
+  });
+
+  test('restarted: pending from before is not woken by start()', () async {
+    final group = groups.save(name: 'g', members: [mia.id, leo.id, ann.id]);
+    // Ann wrote calling on Leo, and the turn went to Leo: Leo's turn ends
+    // without answering (pending/delivered state persists).
+    groups.say(group.id, ann.id, '@Leo 在吗');
+    expect(groups.relay(group.id).holder, leo.id);
+    // Restart: a new BotGroups reads the files; start() must not wake
+    // anyone for what was written before.
+    final before = told.length;
+    final again = BotGroups(bots)
+      ..random = Random(1)
+      ..tell = (group, member, note) => told.add((member, note));
+    addTearDown(again.dispose);
+    again.start();
+    expect(told.length, before);
+    expect(again.relay(group.id).holder, isNull);
+    expect(of(group.id, 1, leo.id), 'delivered');
+  });
+
+  test('dispose/delete/member out: a cooldown timer does not leak', () async {
+    // A short gap, so a leaked timer would fire well within the wait.
+    const gap = Duration(milliseconds: 120);
+    var tells = 0;
+    BotGroups fresh() => BotGroups(bots)
+      ..random = Random(1)
+      ..askedGap = gap
+      ..tell = (group, member, note) => tells++;
+    Future<String> arm(BotGroups g, String name) async {
+      g.start();
+      final grp = g.save(name: name, members: [mia.id, leo.id, ann.id]);
+      // Mia @ Leo: Leo has it; Leo's turn ends; Ann @ Leo within the gap:
+      // awaited with a timer for the rest of the gap.
+      g.say(grp.id, mia.id, '@Leo 一');
+      g.turnEnded(grp.id, leo.id, '');
+      now = now.add(const Duration(milliseconds: 30));
+      g.say(grp.id, ann.id, '@Leo 二');
+      expect(g.relay(grp.id).holder, isNull);
+      return grp.id;
+    }
+
+    // 1) dispose: the timer is cancelled, the clock passing wakes no one.
+    final g = fresh();
+    final grp = await arm(g, 'g');
+    final before = tells;
+    g.dispose();
+    await wait(400);
+    expect(tells, before);
+    expect(g.relay(grp).holder, isNull);
+    // 2) delete: the same.
+    final g2 = fresh();
+    final grp2 = await arm(g2, 'h');
+    final before2 = tells;
+    g2.delete(grp2);
+    await wait(400);
+    expect(tells, before2);
+    // 3) a member moved out cancels the timer awaiting it.
+    final g3 = fresh();
+    final grp3 = await arm(g3, 'k');
+    final before3 = tells;
+    g3.save(id: grp3, name: 'k', members: [mia.id, ann.id]);
+    await wait(400);
+    expect(tells, before3);
+    // 4) a timer that is not cancelled does fire: the control.
+    final g4 = fresh();
+    final grp4 = await arm(g4, 'l');
+    final before4 = tells;
+    now = now.add(gap);
+    await wait(400);
+    expect(tells, before4 + 1);
+    expect(g4.relay(grp4).holder, leo.id);
+    g4.dispose();
+    g3.dispose();
+    g2.dispose();
+  });
+
+  test('bot_send to a group calling on a member: the result says the '
+      'turn went to them, and they are told', () async {
+    final group = groups.save(name: '江湖', members: [mia.id, leo.id, ann.id]);
+    final sent = await call(mia.folder, 'bot_send', {
+      'to': '江湖',
+      'text': '看这里 @Leo',
+    });
+    expect(sent.error, isFalse);
+    expect(sent.text, contains('Said in "江湖" (#1)'));
+    expect(sent.text, contains('The conversation went to Leo.'));
+    expect(groups.relay(group.id).holder, leo.id);
+    expect(toldTo(leo.id), 1);
+    expect(told.last.$2, contains('Mia called on you (@) in the group'));
+    // Not calling on anyone: no extra sentence.
+    final plain = await call(mia.folder, 'bot_send', {
+      'to': '江湖',
+      'text': '大家好',
+    });
+    expect(plain.text, isNot(contains('turn ends')));
+    expect(plain.text, isNot(contains('Not called')));
+  });
+}
