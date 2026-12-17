@@ -1242,6 +1242,8 @@ class BotGroups extends ChangeNotifier {
           : wanted
           ? room.holder != null
                 ? 'now held'
+                : !_askedLeft(group.id)
+                ? 'budget spent'
                 : 'within ${askedGap.inSeconds}s of the last bot @ here'
           : !_askedLeft(group.id)
           ? 'budget spent'
@@ -1289,7 +1291,8 @@ class BotGroups extends ChangeNotifier {
   /// there ([_wanted]), or it is within [askedGap] of the last bot @ here,
   /// it is kept ([_wanted]) with a timer to give it then ([_askDue]); no
   /// passes left, nothing is forced. With the bot @ budget spent
-  /// ([askedBudget]) nothing is kept at all.
+  /// ([askedBudget]) it is kept too, with a timer for when the window
+  /// frees ([_askedFrees], [_askDue]).
   void _asked(
     BotGroup group,
     String member,
@@ -1334,17 +1337,28 @@ class BotGroups extends ChangeNotifier {
       return;
     }
     if (!_askedLeft(group.id)) {
+      // No budget now: the bot @ is kept, and given when the window has
+      // moved on ([_askedFrees], [_askDue]) — not dropped.
       _askedEvent(
         group.id,
         _AskedEvent(
           at: bots.now,
           point: 'asked',
           who: who,
-          by: 'no holder, budget spent',
+          by: 'no holder, budget spent, kept for the window to free',
           taken: false,
           count: _askedCount(group.id),
         ),
       );
+      final frees = _askedFrees(group.id);
+      _wanted(room, asked, member, message.seq);
+      // A window that frees nothing is not armed: it would only spin.
+      if (frees > Duration.zero) {
+        room.asked = Timer(frees, () {
+          room.asked = null;
+          _askDue(group.id);
+        });
+      }
       return;
     }
     final wait = _askedFor(group.id);
@@ -1422,6 +1436,24 @@ class BotGroups extends ChangeNotifier {
     return past < askedGap ? askedGap - past : Duration.zero;
   }
 
+  /// How long till [group]'s bot @ budget has room again: when the oldest
+  /// start still in [askedWindow] drops past it. None when the budget is
+  /// not spent (a start may go at once). Reads [bots.now] only; the same
+  /// cut as [_askedLeft] (`>= askedWindow`).
+  Duration _askedFrees(String group) {
+    final starts = _askedStarts[group];
+    if (starts == null) return Duration.zero;
+    final now = bots.now;
+    final live = [
+      for (final at in starts)
+        if (now.difference(at) < askedWindow) at,
+    ];
+    if (live.length < askedBudget) return Duration.zero;
+    final oldest = live.reduce((a, b) => a.isBefore(b) ? a : b);
+    final frees = oldest.add(askedWindow).difference(now);
+    return frees.isNegative ? Duration.zero : frees;
+  }
+
   /// [group] no holder now: [room]'s turn awaited goes to whom it is for,
   /// if that may still be ([_ask] does the rest: [_instead] for one busy);
   /// one no longer in the group is dropped, and within the gap another
@@ -1447,13 +1479,36 @@ class BotGroups extends ChangeNotifier {
       return _dropWanted(room);
     }
     if (!_askedLeft(group)) {
+      final frees = _askedFrees(group);
+      if (frees > Duration.zero) {
+        // Still spent: its turn comes when the oldest start in the window
+        // drops past it. Every re-arm has time left to wait for it.
+        _askedEvent(
+          group,
+          _AskedEvent(
+            at: bots.now,
+            point: 'askDue',
+            who: 'timer -> ${_nameOf(wanted, found)}',
+            by:
+                'still budget spent, waiting for the window '
+                '(${frees.inMilliseconds}ms), re-armed',
+            taken: false,
+            count: _askedCount(group),
+          ),
+        );
+        room.asked = Timer(frees, () {
+          room.asked = null;
+          _askDue(group);
+        });
+        return;
+      }
       _askedEvent(
         group,
         _AskedEvent(
           at: bots.now,
           point: 'askDue',
           who: 'timer -> ${_nameOf(wanted, found)}',
-          by: 'budget spent, dropped',
+          by: 'budget spent, no time left, dropped',
           taken: false,
           count: _askedCount(group),
         ),

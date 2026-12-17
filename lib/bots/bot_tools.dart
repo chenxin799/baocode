@@ -724,7 +724,7 @@ abstract final class BotTools {
                         'will be called when this turn ends.',
                     (final who, 'budget spent') => 'Not called now: ${bots.byId(who)?.name ?? who} '
                         '(too many bot @ here lately; it will go through '
-                        'later).',
+                        'later, when the window frees).',
                     (final who, final why) => 'Not called now: '
                         '${bots.byId(who)?.name ?? who} ($why).',
                   }}';
