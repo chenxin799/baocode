@@ -970,6 +970,83 @@ void main() {
     expect(withBots.state().groups, isEmpty);
   });
 
+  test('a group: the bot @ budget knobs go through saveGroup and come back '
+      'on the LinkGroup, defaults included, out-of-range clamped', () async {
+    final workspace = Workspace();
+    addTearDown(workspace.dispose);
+    final bots = Bots(workspace: workspace, folders: MemoryBotFolders());
+    await bots.start();
+    addTearDown(bots.dispose);
+    bots.groups.tell = (_, _, _) {};
+    final mia = bots.save(name: 'Mia', identity: '', abilities: {});
+    final (_, desktop) = await peers();
+    final bridge = WorkspaceBridge(
+      workspace: workspace,
+      peer: desktop,
+      device: () => const DeviceInfo(name: 'Mac', kind: 'mac', system: 'macOS'),
+      bots: bots,
+    )..start();
+    addTearDown(bridge.dispose);
+    // None given: the defaults are on the LinkGroup.
+    final made = await bridge.handle(LinkMethods.saveGroup, {
+      'name': '江湖',
+      'members': ['assistant', mia.id],
+    });
+    final plain = LinkGroup.fromJson(
+      ((made)! as Map)['group'] as Map<String, Object?>,
+    );
+    expect(plain.askedBudget, linkGroupAskedBudget);
+    expect(plain.askedWindow, linkGroupAskedWindow);
+    expect(plain.askedGap, linkGroupAskedGap);
+    // None of the three written on the wire (they are the defaults).
+    final plainJson = (made as Map)['group'] as Map;
+    expect(plainJson, isNot(contains('askedBudget')));
+    // Given: kept and sent back.
+    final changed = LinkGroup.fromJson(
+      ((await bridge.handle(LinkMethods.saveGroup, {
+                'group': plain.id,
+                'name': plain.name,
+                'members': plain.members,
+                'askedBudget': 12,
+                'askedWindow': 300,
+                'askedGap': 5,
+              }))!
+              as Map)['group']
+          as Map<String, Object?>,
+    );
+    expect(changed.askedBudget, 12);
+    expect(changed.askedWindow, 300);
+    expect(changed.askedGap, 5);
+    final saved = bots.groups.byId(plain.id)!;
+    expect(
+      (saved.askedBudget, saved.askedWindow, saved.askedGap),
+      (12, 300, 5),
+    );
+    // 0 means no bound; a negative is taken as 0; over the top is clamped.
+    final clamped = LinkGroup.fromJson(
+      ((await bridge.handle(LinkMethods.saveGroup, {
+                'group': plain.id,
+                'name': plain.name,
+                'members': plain.members,
+                'askedBudget': -1,
+                'askedWindow': 1 << 30,
+                'askedGap': -2,
+              }))!
+              as Map)['group']
+          as Map<String, Object?>,
+    );
+    expect(clamped.askedBudget, 0);
+    expect(clamped.askedWindow, linkGroupMostAskedSeconds);
+    expect(clamped.askedGap, 0);
+    final state = bots.groups.byId(plain.id)!;
+    expect(state.askedBudget, 0);
+    // The state sent to a phone carries what the group has.
+    final listed = bridge.state().groups.single;
+    expect(listed.askedBudget, 0);
+    expect(listed.askedWindow, linkGroupMostAskedSeconds);
+    expect(listed.askedGap, 0);
+  });
+
   test('a group: pages older than what memory kept come from disk, and '
       'more ends at the first message, not at the kept tail', () async {
     final workspace = Workspace();

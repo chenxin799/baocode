@@ -6,7 +6,14 @@ import 'dart:typed_data';
 import 'dart:ui' as ui;
 
 import 'package:bao_link/bao_link.dart'
-    show linkGroupLeastPasses, linkGroupPasses;
+    show
+        linkGroupAskedBudget,
+        linkGroupAskedGap,
+        linkGroupAskedWindow,
+        linkGroupLeastPasses,
+        linkGroupMostAskedBudget,
+        linkGroupMostAskedSeconds,
+        linkGroupPasses;
 import 'package:path/path.dart' as p;
 
 import '../chat/chat_models.dart';
@@ -997,7 +1004,9 @@ abstract final class BotTools {
           'bot_list_groups',
           "Lists the user's group chats: id, name, who is in them, how many "
               'times their conversation may be passed on, how long each '
-              'waits before answering, when someone last spoke there.',
+              'waits before answering, how many bot @s there may start a '
+              'relay within the window (and that window and cooldown), when '
+              'someone last spoke there.',
           const {},
           (input, call) async {
             final groups = bots.groups;
@@ -1008,6 +1017,7 @@ abstract final class BotTools {
                     '${[for (final id in group.members) bots.byId(id)?.name ?? id].join(', ')}'
                     ' | ${group.passes == 0 ? 'passed on without bound' : 'passed on at most ${group.passes} times'}'
                     ' | ${group.gap == 0 ? 'answered at once' : 'each waits ${group.gap}s before answering'}'
+                    ' | ${groups.askedBudgetOf(group.id) == 0 ? 'bot @s start relays without bound' : 'at most ${groups.askedBudgetOf(group.id)} bot @s start relays in ${groups.askedWindowOf(group.id)}s${groups.askedWindowOf(group.id) == 0 ? '' : ' (${groups.askedGapOf(group.id)}s cooldown)'}'}'
                     ' | ${switch (groups.messages(group.id).lastOrNull) {
                       final last? => 'last spoke ${BotGroups.botTimeOf(last.at)}',
                       null => 'nothing said yet',
@@ -1023,7 +1033,9 @@ abstract final class BotTools {
           'Makes a group chat of the user and some of their contacts (no '
               'group), or changes one: its name, who joins (add), who leaves '
               '(remove), its rules, how many times its conversation may be '
-              'passed on, how long each waits before answering. '
+              'passed on, how long each waits before answering, how many '
+              'bot @s there may start a relay within the window (and that '
+              'window and cooldown). '
               'What you give changes, the rest stays. Who joins or leaves, '
               'and a new name, show in the group as done by you. You need not '
               'be in it yourself.',
@@ -1068,6 +1080,32 @@ abstract final class BotTools {
                   'before it answers: 0 for at once (a new one\'s), no upper '
                   'bound.',
             },
+            'askedBudget': {
+              'type': 'integer',
+              'description':
+                  'How many a bot\'s @ in the group may start a relay there '
+                  'within askedWindow seconds: 0 for no bound (as many as it '
+                  'likes), a negative one is taken as 0; at most '
+                  '$linkGroupMostAskedBudget. $linkGroupAskedBudget for a new '
+                  'one, if none.',
+            },
+            'askedWindow': {
+              'type': 'integer',
+              'description':
+                  'Seconds within which askedBudget bot @s are counted: 0 for '
+                  'no window (nothing is counted, as if no bound), a negative '
+                  'one is taken as 0; at most $linkGroupMostAskedSeconds (a '
+                  'day). $linkGroupAskedWindow for a new one, if none.',
+            },
+            'askedGap': {
+              'type': 'integer',
+              'description':
+                  'Seconds another bot @ in the group waits after one gave '
+                  'its conversation to whom it called on before it does so at '
+                  'once: 0 for no wait, a negative one is taken as 0; at most '
+                  '$linkGroupMostAskedSeconds. $linkGroupAskedGap for a new '
+                  'one, if none.',
+            },
           },
           (input, call) async {
             final me = freshOf(call);
@@ -1110,6 +1148,9 @@ abstract final class BotTools {
               passes: (input['passes'] as num?)?.toInt(),
               rules: input['rules'] as String?,
               gap: (input['gap'] as num?)?.toInt(),
+              askedBudget: (input['askedBudget'] as num?)?.toInt(),
+              askedWindow: (input['askedWindow'] as num?)?.toInt(),
+              askedGap: (input['askedGap'] as num?)?.toInt(),
               by: me.id,
             );
             final who = [

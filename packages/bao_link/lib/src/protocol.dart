@@ -277,9 +277,14 @@ abstract final class LinkMethods {
   /// group chat changed, or a new one (no `group`), of the bots [members]
   /// names (their ids) and the user; `passes`, how many times its
   /// conversation may be passed on ([LinkGroup.passes]), `rules` its
-  /// rules, `gap` the seconds between its bots' answers ([LinkGroup.gap])
+  /// rules, `gap` the seconds between its bots' answers ([LinkGroup.gap]),
+  /// `askedBudget`, how many bot @s in it may start a relay there within
+  /// `askedWindow` ([LinkGroup.askedBudget]; 0, no bound), `askedWindow`,
+  /// the seconds that count ([LinkGroup.askedWindow]; 0, none), `askedGap`,
+  /// the seconds another bot @ there waits after one gave the conversation
+  /// to whom it called on ([LinkGroup.askedGap]; 0, no wait)
   /// (each none, as it was): `{"group": LinkGroup}`.
-  /// `unknown` from a desktop before groups.
+  /// `unknown` from a desktop before groups (and before the last three).
   static const saveGroup = 'saveGroup';
 
   /// `{"group"}`: the group deleted, its messages with it.

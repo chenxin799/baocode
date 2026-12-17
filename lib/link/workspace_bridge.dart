@@ -436,6 +436,9 @@ class WorkspaceBridge {
       passes: group.passes,
       rules: group.rules,
       gap: group.gap,
+      askedBudget: groups.askedBudgetOf(group.id),
+      askedWindow: groups.askedWindowOf(group.id),
+      askedGap: groups.askedGapOf(group.id),
     );
   }
 
@@ -1156,6 +1159,9 @@ class WorkspaceBridge {
           passes: (params['passes'] as num?)?.toInt(),
           rules: params['rules'] as String?,
           gap: (params['gap'] as num?)?.toInt(),
+          askedBudget: (params['askedBudget'] as num?)?.toInt(),
+          askedWindow: (params['askedWindow'] as num?)?.toInt(),
+          askedGap: (params['askedGap'] as num?)?.toInt(),
         );
         return {'group': _linkGroup(_groups(), group).toJson()};
       case LinkMethods.deleteGroup:

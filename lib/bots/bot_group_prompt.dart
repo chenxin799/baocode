@@ -9,6 +9,10 @@ import 'bot.dart';
 /// on at most [passes] times after each of the user's messages (0, as
 /// many as the bots like); each bot handed it waiting [gap] seconds
 /// before it answers.
+///
+/// Its bot @ budget ([askedBudget], [askedWindow], [askedGap]): each null
+/// when not set here, and then the BotGroups defaults
+/// (6 in 10 min, 20 s) are what it uses.
 class BotGroup {
   const BotGroup({
     required this.id,
@@ -19,6 +23,9 @@ class BotGroup {
     this.passes = linkGroupPasses,
     this.rules = '',
     this.gap = 0,
+    this.askedBudget,
+    this.askedWindow,
+    this.askedGap,
   });
 
   factory BotGroup.fromJson(Map<String, Object?> json) => BotGroup(
@@ -40,6 +47,9 @@ class BotGroup {
     passes: (json['passes'] as num?)?.toInt() ?? linkGroupPasses,
     rules: json['rules'] as String? ?? '',
     gap: (json['gap'] as num?)?.toInt() ?? 0,
+    askedBudget: (json['askedBudget'] as num?)?.toInt(),
+    askedWindow: (json['askedWindow'] as num?)?.toInt(),
+    askedGap: (json['askedGap'] as num?)?.toInt(),
   );
 
   final String id;
@@ -56,6 +66,18 @@ class BotGroup {
   /// answers: 0, at once.
   final int gap;
 
+  /// How many times bot @s in the group may start a relay there within
+  /// [askedWindow]: 0, no bound; null, the default (6).
+  final int? askedBudget;
+
+  /// The seconds within which [askedBudget] counts bot @s: 0, no window
+  /// (nothing counted); null, the default (600).
+  final int? askedWindow;
+
+  /// The seconds another bot @ here waits after one gave the conversation
+  /// to whom it called on: 0, no wait; null, the default (20).
+  final int? askedGap;
+
   BotGroup copyWith({
     String? name,
     List<String>? members,
@@ -63,6 +85,9 @@ class BotGroup {
     int? passes,
     String? rules,
     int? gap,
+    int? askedBudget,
+    int? askedWindow,
+    int? askedGap,
   }) => BotGroup(
     id: id,
     name: name ?? this.name,
@@ -72,6 +97,9 @@ class BotGroup {
     passes: passes ?? this.passes,
     rules: rules ?? this.rules,
     gap: gap ?? this.gap,
+    askedBudget: askedBudget ?? this.askedBudget,
+    askedWindow: askedWindow ?? this.askedWindow,
+    askedGap: askedGap ?? this.askedGap,
   );
 
   Map<String, Object?> toJson() => {
@@ -83,6 +111,9 @@ class BotGroup {
     if (passes != linkGroupPasses) 'passes': passes,
     if (rules.isNotEmpty) 'rules': rules,
     if (gap > 0) 'gap': gap,
+    if (askedBudget != null) 'askedBudget': askedBudget,
+    if (askedWindow != null) 'askedWindow': askedWindow,
+    if (askedGap != null) 'askedGap': askedGap,
   };
 }
 
