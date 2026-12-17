@@ -1240,10 +1240,10 @@ class BotGroups extends ChangeNotifier {
           : diverted
           ? 'busy, went to another'
           : wanted
-          ? room.holder != null
-                ? 'now held'
-                : !_askedLeft(group.id)
+          ? !_askedLeft(group.id)
                 ? 'budget spent'
+                : room.holder != null
+                ? 'now held'
                 : 'within ${askedGap.inSeconds}s of the last bot @ here'
           : !_askedLeft(group.id)
           ? 'budget spent'
@@ -1291,8 +1291,8 @@ class BotGroups extends ChangeNotifier {
   /// there ([_wanted]), or it is within [askedGap] of the last bot @ here,
   /// it is kept ([_wanted]) with a timer to give it then ([_askDue]); no
   /// passes left, nothing is forced. With the bot @ budget spent
-  /// ([askedBudget]) it is kept too, with a timer for when the window
-  /// frees ([_askedFrees], [_askDue]).
+  /// ([askedBudget]) it is kept too, held or not, with a timer for when
+  /// the window frees ([_askedFrees], [_askDue]).
   void _asked(
     BotGroup group,
     String member,
@@ -1305,8 +1305,25 @@ class BotGroups extends ChangeNotifier {
     final room = _room(group.id);
     if (room.holder != null) {
       // Not interrupting: taken when the turn ends ([turnEnded]); with no
-      // passes left the turn stops instead (nothing is forced).
-      if (room.left <= 0 || !_askedLeft(group.id)) {
+      // passes left the turn stops instead (nothing is forced). With the
+      // bot @ budget spent it is kept as with no holder: the turn ending
+      // does not lose it while the budget is full ([turnEnded]), and a
+      // timer waits for the window to free ([_askDue]).
+      if (room.left <= 0) {
+        _askedEvent(
+          group.id,
+          _AskedEvent(
+            at: bots.now,
+            point: 'asked',
+            who: who,
+            by: 'held by ${_nameOf(room.holder!, group)}, no passes',
+            taken: false,
+            count: _askedCount(group.id),
+          ),
+        );
+        return;
+      }
+      if (!_askedLeft(group.id)) {
         _askedEvent(
           group.id,
           _AskedEvent(
@@ -1314,12 +1331,21 @@ class BotGroups extends ChangeNotifier {
             point: 'asked',
             who: who,
             by:
-                'held by ${_nameOf(room.holder!, group)}, '
-                '${room.left <= 0 ? 'no passes' : 'budget spent'}',
+                'held by ${_nameOf(room.holder!, group)}, budget spent, '
+                'kept for the window to free',
             taken: false,
             count: _askedCount(group.id),
           ),
         );
+        final frees = _askedFrees(group.id);
+        _wanted(room, asked, member, message.seq);
+        // A window that frees nothing is not armed: it would only spin.
+        if (frees > Duration.zero) {
+          room.asked = Timer(frees, () {
+            room.asked = null;
+            _askDue(group.id);
+          });
+        }
         return;
       }
       _askedEvent(
@@ -2711,32 +2737,58 @@ class BotGroups extends ChangeNotifier {
           room.wanted != null &&
           room.left > 0) {
         // A bot @ here while it was taken: it goes to whom it called on,
-        // against the budget as any bot @ relay ([_askedTaken]).
+        // against the budget as any bot @ relay ([_askedTaken]). With the
+        // budget spent it is not refused: it stays awaited and the window
+        // timer goes on waiting ([_askedFrees], [_askDue]), as with no
+        // holder.
         final wanted = room.wanted!;
         final from = room.wantedFrom!;
-        _dropWanted(room);
-        final counted =
-            found.members.contains(wanted) &&
-            bots.byId(wanted) != null &&
-            _askedTaken(group);
-        _askedEvent(
-          group,
-          _AskedEvent(
-            at: bots.now,
-            point: 'turnEnded-pending',
-            who: '${_nameOf(from, found)} -> ${_nameOf(wanted, found)}',
-            by: counted
-                ? 'turn ended, awaited @ given'
-                : 'turn ended, awaited @ refused or gone',
-            taken: counted,
-            count: _askedCount(group),
-          ),
-        );
-        if (counted) {
-          room.left -= 1;
-          _give(found, wanted, by: _By.asked, from: from);
+        final gone =
+            !found.members.contains(wanted) || bots.byId(wanted) == null;
+        final counted = !gone && _askedTaken(group);
+        if (gone || counted) {
+          _dropWanted(room);
+          _askedEvent(
+            group,
+            _AskedEvent(
+              at: bots.now,
+              point: 'turnEnded-pending',
+              who: '${_nameOf(from, found)} -> ${_nameOf(wanted, found)}',
+              by: counted
+                  ? 'turn ended, awaited @ given'
+                  : 'turn ended, awaited @ refused or gone',
+              taken: counted,
+              count: _askedCount(group),
+            ),
+          );
+          if (counted) {
+            room.left -= 1;
+            _give(found, wanted, by: _By.asked, from: from);
+          } else {
+            _stopQueued(found);
+          }
         } else {
-          _stopQueued(found);
+          // Budget spent: kept, and given when the window has moved on.
+          final frees = _askedFrees(group);
+          _askedEvent(
+            group,
+            _AskedEvent(
+              at: bots.now,
+              point: 'turnEnded-pending',
+              who: '${_nameOf(from, found)} -> ${_nameOf(wanted, found)}',
+              by: 'turn ended, budget spent, kept for the window to free',
+              taken: false,
+              count: _askedCount(group),
+            ),
+          );
+          // A window that frees nothing is not armed: it would only spin.
+          if (frees > Duration.zero) {
+            room.asked?.cancel();
+            room.asked = Timer(frees, () {
+              room.asked = null;
+              _askDue(group);
+            });
+          }
         }
         handed = true;
       } else if (room.holder == null && !room.again) {

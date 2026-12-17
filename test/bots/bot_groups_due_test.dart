@@ -672,13 +672,179 @@ void main() {
     final group = groups.save(name: 'g', members: [mia.id, leo.id, ann.id]);
     groups.say(group.id, mia.id, '@Leo 一');
     expect(groups.askedStartsCount(group.id), 1);
-    // Leo has it; passes left at group.passes. Ann @ Leo while held is
-    // refused (budget spent) — not awaited.
+    // Leo has it; passes left at group.passes. Ann @ Leo while held with
+    // the budget spent is kept for the window to free — not refused.
+    // Updated from the recorded "held by Leo, budget spent" ("not
+    // awaited") per Stash #24 AC3 ruling task 1 and AC1 verdict M1:
+    // bot_send's promise ("it will go through later, when the window
+    // frees") is the same on the held path, so it must be kept (_wanted
+    // + a window timer), as the no-holder path already is.
     groups.say(group.id, ann.id, '@Leo 二');
     expect(groups.relay(group.id).holder, leo.id);
     expect(groups.askedStartsCount(group.id), 1);
     final diag = groups.askedDiagnostics(group.id, count: 40);
-    expect(diag, contains('held by Leo, budget spent'));
+    expect(
+      diag,
+      contains('held by Leo, budget spent, kept for the window to free'),
+    );
+  });
+
+  // --- M1 symmetry: held + budget spent -------------------------------
+
+  test('M1: held + budget spent keeps the bot @, is not missed when the '
+      'turn ends, and is given when the window frees (symmetry with no '
+      'holder)', () async {
+    groups
+      ..askedGap = Duration.zero
+      ..askedBudget = 1
+      ..askedWindow = const Duration(milliseconds: 250);
+    final group = groups.save(name: 'g', members: [mia.id, leo.id, ann.id]);
+    groups.say(group.id, mia.id, '@Leo 一');
+    final started = now;
+    expect(groups.relay(group.id).holder, leo.id);
+    final toldBefore = toldTo(leo.id);
+    // 50ms into the window: Leo still holds it, budget spent. Kept, not
+    // counted, wanted and a window timer armed — as with no holder.
+    now = started.add(const Duration(milliseconds: 50));
+    final second = groups.say(group.id, ann.id, '@Leo 二');
+    expect(groups.relay(group.id).holder, leo.id);
+    expect(groups.askedStartsCount(group.id), 1);
+    expect(toldTo(leo.id), toldBefore);
+    expect(of(group.id, second.seq, leo.id), Delivery.queued.name);
+    expect(
+      groups.handover(group.id, ann.id, second)?.why,
+      'budget spent',
+      reason:
+          'bot_send says "later, when the window frees" — the @ is '
+          'kept, not refused',
+    );
+    var diag = groups.askedDiagnostics(group.id, count: 40);
+    expect(
+      diag,
+      contains('held by Leo, budget spent, kept for the window to free'),
+    );
+    // The turn ends while the budget is still spent: kept, not missed
+    // ([_stopQueued] is not reached; the delivery stays queued).
+    groups.turnEnded(group.id, leo.id, '');
+    expect(groups.relay(group.id).holder, isNull);
+    expect(groups.askedStartsCount(group.id), 1);
+    expect(toldTo(leo.id), toldBefore);
+    expect(of(group.id, second.seq, leo.id), Delivery.queued.name);
+    diag = groups.askedDiagnostics(group.id, count: 40);
+    expect(
+      diag,
+      contains('turn ended, budget spent, kept for the window to free'),
+    );
+    // Still nothing while the window holds.
+    await wait(100);
+    expect(groups.relay(group.id).holder, isNull);
+    expect(of(group.id, second.seq, leo.id), Delivery.queued.name);
+    // The clock moves past the window: the armed timer fires, gives it
+    // to Leo, counted once.
+    now = started.add(const Duration(milliseconds: 300));
+    await wait(300);
+    expect(groups.relay(group.id).holder, leo.id);
+    expect(toldTo(leo.id), toldBefore + 1);
+    expect(groups.askedStartsCount(group.id), 1);
+    expect(of(group.id, second.seq, leo.id), Delivery.delivered.name);
+    final after = groups.askedDiagnostics(group.id, count: 50);
+    expect(after, contains('gap past, going to _ask'));
+    expect(after, contains('new relay, counted, 1 in window'));
+  });
+
+  test('M1: the user speaking cancels the held+spent kept timer', () async {
+    groups
+      ..askedGap = Duration.zero
+      ..askedBudget = 1
+      ..askedWindow = const Duration(milliseconds: 200);
+    final group = groups.save(name: 'g', members: [mia.id, leo.id, ann.id]);
+    groups.say(group.id, mia.id, '@Leo 一');
+    final started = now;
+    now = started.add(const Duration(milliseconds: 50));
+    final second = groups.say(group.id, ann.id, '@Leo 二');
+    groups.turnEnded(group.id, leo.id, '');
+    expect(groups.relay(group.id).holder, isNull);
+    expect(of(group.id, second.seq, leo.id), Delivery.queued.name);
+    // The user speaks, calling on Ann: the kept @ is dropped with its
+    // timer, and the user's relay takes no budget.
+    groups.send(group.id, text: '@Ann 你来说');
+    expect(groups.relay(group.id).holder, ann.id);
+    expect(groups.askedStartsCount(group.id), 1);
+    final before = groups.askedEventCount(group.id);
+    now = started.add(const Duration(milliseconds: 300));
+    await wait(250);
+    expect(groups.relay(group.id).holder, ann.id);
+    expect(of(group.id, second.seq, leo.id), Delivery.queued.name);
+    expect(groups.askedEventCount(group.id), before);
+  });
+
+  test('M1: a second held+spent @ supersedes the first: one slot, one '
+      'timer, the latest only', () async {
+    groups
+      ..askedGap = Duration.zero
+      ..askedBudget = 1
+      ..askedWindow = const Duration(milliseconds: 200);
+    final group = groups.save(name: 'g', members: [mia.id, leo.id, ann.id]);
+    groups.say(group.id, mia.id, '@Leo 一');
+    final started = now;
+    now = started.add(const Duration(milliseconds: 30));
+    groups.say(group.id, ann.id, '@Leo 二');
+    groups.turnEnded(group.id, leo.id, '');
+    now = started.add(const Duration(milliseconds: 80));
+    // Leo is free now and @Mia: the kept @Leo is superseded.
+    groups.say(group.id, leo.id, '@Mia 三');
+    expect(groups.relay(group.id).holder, isNull);
+    now = started.add(const Duration(milliseconds: 300));
+    await wait(250);
+    // Only the latest (#3, Mia) got it; Leo's superseded #2 stays queued.
+    expect(groups.relay(group.id).holder, mia.id);
+    expect(of(group.id, 2, leo.id), Delivery.queued.name);
+    expect(of(group.id, 3, mia.id), Delivery.delivered.name);
+    final diag = groups.askedDiagnostics(group.id, count: 60);
+    expect(diag, contains('[askDue] timer, Leo -> Mia (seq #3)'));
+    // One timer: the earlier ones were cancelled when superseded.
+    expect(RegExp('gap past, going to _ask').allMatches(diag).length, 1);
+  });
+
+  test('M1: held with no passes left is still refused and stops the '
+      'turn — not confused with the budget spent', () async {
+    groups
+      ..askedGap = Duration.zero
+      ..askedBudget = 10
+      ..askedWindow = const Duration(milliseconds: 250);
+    final group = groups.save(
+      name: 'g',
+      members: [mia.id, leo.id, ann.id],
+      passes: 2,
+    );
+    groups.say(group.id, mia.id, '@Leo 一');
+    // Held by Leo: Ann @Mia is awaited and counted at Leo's turn end
+    // (one pass spent; Mia holds it).
+    groups.say(group.id, ann.id, '@Mia 二');
+    groups.turnEnded(group.id, leo.id, '');
+    expect(groups.relay(group.id).holder, mia.id);
+    expect(groups.relay(group.id).left, 1);
+    // Again: awaited and counted at Mia's turn end (last pass spent).
+    groups.say(group.id, ann.id, '@Leo 三');
+    groups.turnEnded(group.id, mia.id, '');
+    expect(groups.relay(group.id).holder, leo.id);
+    expect(groups.relay(group.id).left, 0);
+    // Held by Leo with no passes left: nothing is kept, no timer armed.
+    final fourth = groups.say(group.id, ann.id, '@Leo 四');
+    expect(groups.relay(group.id).holder, leo.id);
+    expect(
+      groups.askedDiagnostics(group.id, count: 60),
+      contains('held by Leo, no passes'),
+    );
+    final before = groups.askedEventCount(group.id);
+    groups.turnEnded(group.id, leo.id, '');
+    expect(groups.relay(group.id).holder, isNull);
+    // The turn stops and what was queued is missed ([_stopQueued]).
+    expect(of(group.id, fourth.seq, leo.id), Delivery.missed.name);
+    now = now.add(const Duration(milliseconds: 300));
+    await wait(300);
+    expect(groups.relay(group.id).holder, isNull);
+    expect(groups.askedEventCount(group.id), before);
   });
 
   // --- bot_send text ----------------------------------------------------
