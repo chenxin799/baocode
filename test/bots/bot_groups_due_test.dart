@@ -847,6 +847,112 @@ void main() {
     expect(groups.askedEventCount(group.id), before);
   });
 
+  // --- AC2 merged: per-group budget and window in _askedFrees -----------
+
+  test('M2: _askedFrees reads each group\'s own window and budget', () async {
+    groups
+      ..askedGap = Duration.zero
+      ..askedBudget = 1
+      ..askedWindow = const Duration(milliseconds: 250);
+    final plain = groups.save(name: 'plain', members: [mia.id, leo.id, ann.id]);
+    final slow = groups.save(
+      name: 'slow',
+      members: [mia.id, leo.id, ann.id],
+      askedBudget: 1,
+      askedWindow: 2,
+    );
+    final two = groups.save(
+      name: 'two',
+      members: [mia.id, leo.id, ann.id],
+      askedBudget: 2,
+      askedWindow: 2,
+    );
+    final started = now;
+    for (final group in [plain, slow, two]) {
+      groups.say(group.id, mia.id, '@Leo 一');
+      groups.turnEnded(group.id, leo.id, '');
+    }
+    now = started.add(const Duration(milliseconds: 50));
+    final freesPlain = groups.askedFreesFor(plain.id);
+    expect(freesPlain, greaterThan(const Duration(milliseconds: 150)));
+    expect(freesPlain, lessThanOrEqualTo(const Duration(milliseconds: 250)));
+    final freesSlow = groups.askedFreesFor(slow.id);
+    expect(freesSlow, greaterThan(const Duration(milliseconds: 1900)));
+    expect(freesSlow, lessThanOrEqualTo(const Duration(seconds: 2)));
+    // Two starts allowed: one in the window is not spent.
+    expect(groups.askedFreesFor(two.id), Duration.zero);
+    // A kept @ in each group waits its own window: the plain group's
+    // 250ms timer gives it; the slow group's 2s timer has not fired.
+    groups.say(plain.id, ann.id, '@Leo 二');
+    groups.say(slow.id, ann.id, '@Leo 二');
+    now = started.add(const Duration(milliseconds: 300));
+    await wait(300);
+    expect(groups.relay(plain.id).holder, leo.id);
+    expect(groups.relay(slow.id).holder, isNull);
+    expect(groups.askedStartsCount(slow.id), 1);
+  });
+
+  test(
+    'M2: budget 0 and window 0: _askedFrees is zero and nothing throws',
+    () async {
+      groups
+        ..askedGap = Duration.zero
+        ..askedBudget = 1
+        ..askedWindow = const Duration(milliseconds: 250);
+      final unbounded = groups.save(
+        name: 'unbounded',
+        members: [mia.id, leo.id, ann.id],
+        askedBudget: 0,
+        askedWindow: 0,
+      );
+      final bounded = groups.save(
+        name: 'bounded',
+        members: [mia.id, leo.id, ann.id],
+      );
+      final started = now;
+      // One start each while the budget still bounds them.
+      groups.say(bounded.id, mia.id, '@Leo 一');
+      groups.turnEnded(bounded.id, leo.id, '');
+      groups.say(unbounded.id, mia.id, '@Leo 一');
+      groups.turnEnded(unbounded.id, leo.id, '');
+      expect(groups.askedFreesFor(unbounded.id), Duration.zero);
+      expect(groups.askedFreesFor(bounded.id), greaterThan(Duration.zero));
+      // Make the bounded group unbounded, then move past the window: its
+      // start is now past the window, so live is empty. Without the
+      // budget==0 guard, reduce would throw StateError on the empty list.
+      groups.save(
+        id: bounded.id,
+        name: 'bounded',
+        members: [mia.id, leo.id, ann.id],
+        askedBudget: 0,
+      );
+      now = started.add(const Duration(minutes: 11));
+      expect(groups.askedFreesFor(bounded.id), Duration.zero);
+      expect(groups.askedFreesFor(unbounded.id), Duration.zero);
+      // window == 0 is zero too, and a windowless group delivers at once
+      // (its budget never fills); unbounded stays immediate as well.
+      final windowless = groups.save(
+        name: 'windowless',
+        members: [mia.id, leo.id, ann.id],
+        askedBudget: 1,
+        askedWindow: 0,
+      );
+      expect(groups.askedFreesFor(windowless.id), Duration.zero);
+      groups.say(windowless.id, mia.id, '@Leo 一');
+      expect(groups.relay(windowless.id).holder, leo.id);
+      groups.turnEnded(windowless.id, leo.id, '');
+      groups.say(windowless.id, mia.id, '@Leo 二');
+      expect(groups.relay(windowless.id).holder, leo.id);
+      expect(groups.askedStartsCount(windowless.id), 0);
+      // Leo is free again (it held windowless): the unbounded group's next
+      // @ goes to it at once too.
+      groups.turnEnded(windowless.id, leo.id, '');
+      groups.say(unbounded.id, mia.id, '@Leo 二');
+      expect(groups.relay(unbounded.id).holder, leo.id);
+      expect(groups.askedStartsCount(unbounded.id), 0);
+    },
+  );
+
   // --- bot_send text ----------------------------------------------------
 
   test('bot_send, budget spent: says not called now, and when it will go '
