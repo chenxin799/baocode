@@ -15,6 +15,27 @@ const linkGroupPasses = 8;
 /// The fewest it may be set to.
 const linkGroupLeastPasses = 2;
 
+/// How many bot @s in a group may start a relay there within
+/// [linkGroupAskedWindow], unless the group says ([LinkGroup.askedBudget]);
+/// 0, no bound.
+const linkGroupAskedBudget = 6;
+
+/// The seconds within which bot @s [LinkGroup.askedBudget] counts, unless
+/// the group says; 0, no window (nothing counted).
+const linkGroupAskedWindow = 600;
+
+/// The fewest seconds between a bot @ here giving the group's conversation
+/// to whom it called on and another doing so at once, unless the group
+/// says ([LinkGroup.askedGap]); 0, no wait.
+const linkGroupAskedGap = 20;
+
+/// The most a group's [LinkGroup.askedBudget] may be set to.
+const linkGroupMostAskedBudget = 1000;
+
+/// The most seconds a group's [LinkGroup.askedWindow] or
+/// [LinkGroup.askedGap] may be set to: a day.
+const linkGroupMostAskedSeconds = 86400;
+
 /// A group chat of the user and some of their bots ([members], by their
 /// ids). Its messages are the desktop's, sent as they come
 /// ([LinkEvents.group]).
@@ -32,6 +53,9 @@ class LinkGroup {
     this.passes = linkGroupPasses,
     this.rules = '',
     this.gap = 0,
+    this.askedBudget = linkGroupAskedBudget,
+    this.askedWindow = linkGroupAskedWindow,
+    this.askedGap = linkGroupAskedGap,
   });
 
   factory LinkGroup.fromJson(Map<String, Object?> json) => LinkGroup(
@@ -59,6 +83,9 @@ class LinkGroup {
     passes: (json['passes'] as num?)?.toInt() ?? linkGroupPasses,
     rules: json['rules'] as String? ?? '',
     gap: (json['gap'] as num?)?.toInt() ?? 0,
+    askedBudget: (json['askedBudget'] as num?)?.toInt() ?? linkGroupAskedBudget,
+    askedWindow: (json['askedWindow'] as num?)?.toInt() ?? linkGroupAskedWindow,
+    askedGap: (json['askedGap'] as num?)?.toInt() ?? linkGroupAskedGap,
   );
 
   final String id;
@@ -95,6 +122,17 @@ class LinkGroup {
   /// before it answers: 0, at once.
   final int gap;
 
+  /// How many times bot @s in it may start a relay within
+  /// [askedWindow]: 0, no bound.
+  final int askedBudget;
+
+  /// The seconds within which [askedBudget] counts bot @s: 0, no window.
+  final int askedWindow;
+
+  /// The seconds another bot @ here waits after one gave the conversation
+  /// to whom it called on: 0, no wait.
+  final int askedGap;
+
   Map<String, Object?> toJson() => {
     'id': id,
     'name': name,
@@ -108,6 +146,9 @@ class LinkGroup {
     if (passes != linkGroupPasses) 'passes': passes,
     if (rules.isNotEmpty) 'rules': rules,
     if (gap > 0) 'gap': gap,
+    if (askedBudget != linkGroupAskedBudget) 'askedBudget': askedBudget,
+    if (askedWindow != linkGroupAskedWindow) 'askedWindow': askedWindow,
+    if (askedGap != linkGroupAskedGap) 'askedGap': askedGap,
   };
 }
 

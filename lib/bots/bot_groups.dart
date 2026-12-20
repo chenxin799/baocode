@@ -7,6 +7,8 @@ import 'package:bao_link/bao_link.dart'
         LinkGroupMessage,
         linkGroupApp,
         linkGroupLeastPasses,
+        linkGroupMostAskedBudget,
+        linkGroupMostAskedSeconds,
         linkGroupPasses,
         linkGroupUser;
 import 'package:flutter/foundation.dart';
@@ -93,12 +95,15 @@ class BotGroups extends ChangeNotifier {
 
   /// How long after a bot @ here gave the group's conversation to whom
   /// it called on, another bot @ here does not do so at once: it waits
-  /// ([_wanted]) till this is past.
+  /// ([_wanted]) till this is past. The default for a group that sets
+  /// none of its own ([BotGroup.askedGap]).
   Duration askedGap = const Duration(seconds: 20);
 
   /// How many times within [askedWindow] bot @s in a group may start a
   /// relay there ([_askedTaken]); past it they do nothing until the
   /// window has moved on. The user's own messages never count against it.
+  /// The default for a group that sets none of its own
+  /// ([BotGroup.askedBudget]).
   int askedBudget = 6;
   Duration askedWindow = const Duration(minutes: 10);
 
@@ -159,20 +164,51 @@ class BotGroups extends ChangeNotifier {
         ? events
         : events.sublist(events.length - take);
     final counts = _askedCount(group);
+    final window = _askedWindowOf(group);
     final liveStarts = [
       for (final at in starts)
-        if (bots.now.difference(at) < askedWindow) at,
+        if (window > Duration.zero && bots.now.difference(at) < window) at,
     ];
     return [
       'bot @ budget of "$name" at ${botTimeOf(bots.now)}: '
-          '$counts/$askedBudget starts in ${askedWindow.inSeconds}s '
-          '(askedGap ${askedGap.inSeconds}s)',
+          '$counts/${_askedBudgetOf(group)} starts in '
+          '${window.inSeconds}s '
+          '(askedGap ${_askedGapOf(group).inSeconds}s)',
       'starts: '
           '${liveStarts.isEmpty ? 'none' : liveStarts.map(botTimeOf).join(', ')}',
       'events (${latest.length} of ${events.length}, oldest first):',
       for (final event in latest) event.line(botTimeOf),
     ].join('\n');
   }
+
+  /// [group]'s bot @ budget as it stands (0, no bound): its own if set
+  /// ([BotGroup.askedBudget]), else [BotGroups.askedBudget].
+  int _askedBudgetOf(String group) => byId(group)?.askedBudget ?? askedBudget;
+
+  /// [group]'s bot @ budget, for showing it.
+  int askedBudgetOf(String group) => _askedBudgetOf(group);
+
+  /// [group]'s bot @ window as it stands: its own if set
+  /// ([BotGroup.askedWindow], in seconds), else [BotGroups.askedWindow]
+  /// (a Duration, so a test may set it under a second).
+  Duration _askedWindowOf(String group) {
+    final own = byId(group)?.askedWindow;
+    return own == null ? askedWindow : Duration(seconds: own);
+  }
+
+  /// [group]'s bot @ window, in seconds, for showing it.
+  int askedWindowOf(String group) => _askedWindowOf(group).inSeconds;
+
+  /// [group]'s bot @ cooldown as it stands: its own if set
+  /// ([BotGroup.askedGap], in seconds), else [BotGroups.askedGap] (a
+  /// Duration, so a test may set it under a second).
+  Duration _askedGapOf(String group) {
+    final own = byId(group)?.askedGap;
+    return own == null ? askedGap : Duration(seconds: own);
+  }
+
+  /// [group]'s bot @ cooldown, in seconds, for showing it.
+  int askedGapOf(String group) => _askedGapOf(group).inSeconds;
 
   /// Whether [event] was recorded for [group]: under test.
   @visibleForTesting
@@ -181,6 +217,10 @@ class BotGroups extends ChangeNotifier {
   /// How many starts [group] has in [askedWindow] now: under test.
   @visibleForTesting
   int askedStartsCount(String group) => _askedCount(group);
+
+  /// How long till [group]'s bot @ budget has room again: under test.
+  @visibleForTesting
+  Duration askedFreesFor(String group) => _askedFrees(group);
 
   Workspace get _workspace => bots.workspace;
 
@@ -635,8 +675,12 @@ class BotGroups extends ChangeNotifier {
   /// [id]'s group changed as given, or a new one (no [id]): of the bots
   /// [members] names, those there are; its conversation passed on at most
   /// [passes] times (0, unbounded; none, as it was), each bot handed it
-  /// waiting [gap] seconds before it answers. Who joined or left, and a
-  /// new name, said in it, as done [by] (a bot's id; none, the user).
+  /// waiting [gap] seconds before it answers; its bot @ budget
+  /// [askedBudget] times within [askedWindow] seconds (0, unbounded) and
+  /// [askedGap] seconds between one bot @ giving it and another doing so
+  /// (each none, as it was; a new group's none, the BotGroups defaults).
+  /// Who joined or left, and a new name, said in it, as done [by] (a bot's
+  /// id; none, the user).
   BotGroup save({
     String? id,
     required String name,
@@ -644,6 +688,9 @@ class BotGroups extends ChangeNotifier {
     int? passes,
     String? rules,
     int? gap,
+    int? askedBudget,
+    int? askedWindow,
+    int? askedGap,
     String by = linkGroupUser,
   }) {
     if (_root == null) throw StateError('No bots here');
@@ -660,6 +707,15 @@ class BotGroups extends ChangeNotifier {
       passes = passes.clamp(linkGroupLeastPasses, 1 << 20);
     }
     if (gap != null && gap < 0) gap = 0;
+    if (askedBudget != null) {
+      askedBudget = askedBudget.clamp(0, linkGroupMostAskedBudget);
+    }
+    if (askedWindow != null) {
+      askedWindow = askedWindow.clamp(0, linkGroupMostAskedSeconds);
+    }
+    if (askedGap != null) {
+      askedGap = askedGap.clamp(0, linkGroupMostAskedSeconds);
+    }
     final BotGroup group;
     final List<String> joined;
     final List<String> left;
@@ -675,6 +731,9 @@ class BotGroups extends ChangeNotifier {
         passes: passes ?? linkGroupPasses,
         rules: rules?.trim() ?? '',
         gap: gap ?? 0,
+        askedBudget: askedBudget,
+        askedWindow: askedWindow,
+        askedGap: askedGap,
       );
       _groups.add(group);
       _messages[group.id] = [];
@@ -694,6 +753,9 @@ class BotGroups extends ChangeNotifier {
         passes: passes,
         rules: rules?.trim(),
         gap: gap,
+        askedBudget: askedBudget,
+        askedWindow: askedWindow,
+        askedGap: askedGap,
       );
       if (rules != null && rules.trim() != had.rules) rulesChanged = true;
       joined = [
@@ -1240,9 +1302,11 @@ class BotGroups extends ChangeNotifier {
           : diverted
           ? 'busy, went to another'
           : wanted
-          ? room.holder != null
+          ? !_askedLeft(group.id)
+                ? 'budget spent'
+                : room.holder != null
                 ? 'now held'
-                : 'within ${askedGap.inSeconds}s of the last bot @ here'
+                : 'within ${_askedGapOf(group.id).inSeconds}s of the last bot @ here'
           : !_askedLeft(group.id)
           ? 'budget spent'
           : room.holder != null && room.left <= 0
@@ -1251,36 +1315,58 @@ class BotGroups extends ChangeNotifier {
     );
   }
 
-  /// Whether more bot @s may still have a relay in [group] ([askedBudget]):
-  /// the starts older than [askedWindow] no longer count.
+  /// Whether more bot @s may still have a relay in [group]
+  /// ([BotGroup.askedBudget], else [BotGroups.askedBudget]): the starts
+  /// older than its window no longer count; a budget of 0 is no bound.
   bool _askedLeft(String group) {
+    final left = _askedBudgetOf(group);
+    if (left == 0) return true;
     final starts = _askedStarts[group];
     if (starts == null) return true;
+    final window = _askedWindowOf(group);
     final now = bots.now;
-    starts.removeWhere((at) => now.difference(at) >= askedWindow);
-    return starts.length < askedBudget;
+    if (window > Duration.zero) {
+      starts.removeWhere((at) => now.difference(at) >= window);
+    } else {
+      starts.clear();
+    }
+    return starts.length < left;
   }
 
-  /// A bot @ here starts a relay in [group]: counted against [askedBudget]
-  /// in [askedWindow] ([bots.now]). False when the budget is spent: the
-  /// turn is not given ([_ask] and [turnEnded] both ask before it).
+  /// A bot @ here starts a relay in [group]: counted against its budget
+  /// ([BotGroup.askedBudget], else [BotGroups.askedBudget]) in its window
+  /// ([BotGroup.askedWindow], else [BotGroups.askedWindow]) at [bots.now].
+  /// False when the budget is spent: the turn is not given ([_ask] and
+  /// [turnEnded] both ask before it). No budget (0) is always true.
   bool _askedTaken(String group) {
+    final left = _askedBudgetOf(group);
+    if (left == 0) return true;
     final starts = _askedStarts[group] ??= [];
+    final window = _askedWindowOf(group);
     final now = bots.now;
-    starts.removeWhere((at) => now.difference(at) >= askedWindow);
-    if (starts.length >= askedBudget) return false;
+    if (window > Duration.zero) {
+      starts.removeWhere((at) => now.difference(at) >= window);
+    } else {
+      starts.clear();
+      starts.add(now);
+      _askedAt[group] = now;
+      return true;
+    }
+    if (starts.length >= left) return false;
     starts.add(now);
     _askedAt[group] = now;
     return true;
   }
 
-  /// How many starts [group] has in [askedWindow] now, the ones past it
-  /// counted out (not dropped).
+  /// How many starts [group] has in its window now, the ones past it
+  /// counted out (not dropped); 0 when its window is none.
   int _askedCount(String group) {
     final starts = _askedStarts[group];
     if (starts == null) return 0;
+    final window = _askedWindowOf(group);
+    if (window <= Duration.zero) return 0;
     final now = bots.now;
-    return starts.where((at) => now.difference(at) < askedWindow).length;
+    return starts.where((at) => now.difference(at) < window).length;
   }
 
   /// [message] [member] said to [group], calling on (@) another of its
@@ -1289,7 +1375,8 @@ class BotGroups extends ChangeNotifier {
   /// there ([_wanted]), or it is within [askedGap] of the last bot @ here,
   /// it is kept ([_wanted]) with a timer to give it then ([_askDue]); no
   /// passes left, nothing is forced. With the bot @ budget spent
-  /// ([askedBudget]) nothing is kept at all.
+  /// ([askedBudget]) it is kept too, held or not, with a timer for when
+  /// the window frees ([_askedFrees], [_askDue]).
   void _asked(
     BotGroup group,
     String member,
@@ -1302,8 +1389,25 @@ class BotGroups extends ChangeNotifier {
     final room = _room(group.id);
     if (room.holder != null) {
       // Not interrupting: taken when the turn ends ([turnEnded]); with no
-      // passes left the turn stops instead (nothing is forced).
-      if (room.left <= 0 || !_askedLeft(group.id)) {
+      // passes left the turn stops instead (nothing is forced). With the
+      // bot @ budget spent it is kept as with no holder: the turn ending
+      // does not lose it while the budget is full ([turnEnded]), and a
+      // timer waits for the window to free ([_askDue]).
+      if (room.left <= 0) {
+        _askedEvent(
+          group.id,
+          _AskedEvent(
+            at: bots.now,
+            point: 'asked',
+            who: who,
+            by: 'held by ${_nameOf(room.holder!, group)}, no passes',
+            taken: false,
+            count: _askedCount(group.id),
+          ),
+        );
+        return;
+      }
+      if (!_askedLeft(group.id)) {
         _askedEvent(
           group.id,
           _AskedEvent(
@@ -1311,12 +1415,21 @@ class BotGroups extends ChangeNotifier {
             point: 'asked',
             who: who,
             by:
-                'held by ${_nameOf(room.holder!, group)}, '
-                '${room.left <= 0 ? 'no passes' : 'budget spent'}',
+                'held by ${_nameOf(room.holder!, group)}, budget spent, '
+                'kept for the window to free',
             taken: false,
             count: _askedCount(group.id),
           ),
         );
+        final frees = _askedFrees(group.id);
+        _wanted(room, asked, member, message.seq);
+        // A window that frees nothing is not armed: it would only spin.
+        if (frees > Duration.zero) {
+          room.asked = Timer(frees, () {
+            room.asked = null;
+            _askDue(group.id);
+          });
+        }
         return;
       }
       _askedEvent(
@@ -1334,17 +1447,28 @@ class BotGroups extends ChangeNotifier {
       return;
     }
     if (!_askedLeft(group.id)) {
+      // No budget now: the bot @ is kept, and given when the window has
+      // moved on ([_askedFrees], [_askDue]) — not dropped.
       _askedEvent(
         group.id,
         _AskedEvent(
           at: bots.now,
           point: 'asked',
           who: who,
-          by: 'no holder, budget spent',
+          by: 'no holder, budget spent, kept for the window to free',
           taken: false,
           count: _askedCount(group.id),
         ),
       );
+      final frees = _askedFrees(group.id);
+      _wanted(room, asked, member, message.seq);
+      // A window that frees nothing is not armed: it would only spin.
+      if (frees > Duration.zero) {
+        room.asked = Timer(frees, () {
+          room.asked = null;
+          _askDue(group.id);
+        });
+      }
       return;
     }
     final wait = _askedFor(group.id);
@@ -1418,8 +1542,32 @@ class BotGroups extends ChangeNotifier {
   Duration _askedFor(String group) {
     final at = _askedAt[group];
     if (at == null) return Duration.zero;
+    final gap = _askedGapOf(group);
+    if (gap <= Duration.zero) return Duration.zero;
     final past = bots.now.difference(at);
-    return past < askedGap ? askedGap - past : Duration.zero;
+    return past < gap ? gap - past : Duration.zero;
+  }
+
+  /// How long till [group]'s bot @ budget has room again: when the oldest
+  /// start still in its window drops past it. None when the budget is
+  /// not spent (a start may go at once), when the budget is unbounded (0)
+  /// or there is no window (0). Reads [bots.now] only; the same cut as
+  /// [_askedLeft] (`>= window`).
+  Duration _askedFrees(String group) {
+    final left = _askedBudgetOf(group);
+    final window = _askedWindowOf(group);
+    if (left <= 0 || window <= Duration.zero) return Duration.zero;
+    final starts = _askedStarts[group];
+    if (starts == null) return Duration.zero;
+    final now = bots.now;
+    final live = [
+      for (final at in starts)
+        if (now.difference(at) < window) at,
+    ];
+    if (live.length < left) return Duration.zero;
+    final oldest = live.reduce((a, b) => a.isBefore(b) ? a : b);
+    final frees = oldest.add(window).difference(now);
+    return frees.isNegative ? Duration.zero : frees;
   }
 
   /// [group] no holder now: [room]'s turn awaited goes to whom it is for,
@@ -1447,13 +1595,36 @@ class BotGroups extends ChangeNotifier {
       return _dropWanted(room);
     }
     if (!_askedLeft(group)) {
+      final frees = _askedFrees(group);
+      if (frees > Duration.zero) {
+        // Still spent: its turn comes when the oldest start in the window
+        // drops past it. Every re-arm has time left to wait for it.
+        _askedEvent(
+          group,
+          _AskedEvent(
+            at: bots.now,
+            point: 'askDue',
+            who: 'timer -> ${_nameOf(wanted, found)}',
+            by:
+                'still budget spent, waiting for the window '
+                '(${frees.inMilliseconds}ms), re-armed',
+            taken: false,
+            count: _askedCount(group),
+          ),
+        );
+        room.asked = Timer(frees, () {
+          room.asked = null;
+          _askDue(group);
+        });
+        return;
+      }
       _askedEvent(
         group,
         _AskedEvent(
           at: bots.now,
           point: 'askDue',
           who: 'timer -> ${_nameOf(wanted, found)}',
-          by: 'budget spent, dropped',
+          by: 'budget spent, no time left, dropped',
           taken: false,
           count: _askedCount(group),
         ),
@@ -2656,32 +2827,58 @@ class BotGroups extends ChangeNotifier {
           room.wanted != null &&
           room.left > 0) {
         // A bot @ here while it was taken: it goes to whom it called on,
-        // against the budget as any bot @ relay ([_askedTaken]).
+        // against the budget as any bot @ relay ([_askedTaken]). With the
+        // budget spent it is not refused: it stays awaited and the window
+        // timer goes on waiting ([_askedFrees], [_askDue]), as with no
+        // holder.
         final wanted = room.wanted!;
         final from = room.wantedFrom!;
-        _dropWanted(room);
-        final counted =
-            found.members.contains(wanted) &&
-            bots.byId(wanted) != null &&
-            _askedTaken(group);
-        _askedEvent(
-          group,
-          _AskedEvent(
-            at: bots.now,
-            point: 'turnEnded-pending',
-            who: '${_nameOf(from, found)} -> ${_nameOf(wanted, found)}',
-            by: counted
-                ? 'turn ended, awaited @ given'
-                : 'turn ended, awaited @ refused or gone',
-            taken: counted,
-            count: _askedCount(group),
-          ),
-        );
-        if (counted) {
-          room.left -= 1;
-          _give(found, wanted, by: _By.asked, from: from);
+        final gone =
+            !found.members.contains(wanted) || bots.byId(wanted) == null;
+        final counted = !gone && _askedTaken(group);
+        if (gone || counted) {
+          _dropWanted(room);
+          _askedEvent(
+            group,
+            _AskedEvent(
+              at: bots.now,
+              point: 'turnEnded-pending',
+              who: '${_nameOf(from, found)} -> ${_nameOf(wanted, found)}',
+              by: counted
+                  ? 'turn ended, awaited @ given'
+                  : 'turn ended, awaited @ refused or gone',
+              taken: counted,
+              count: _askedCount(group),
+            ),
+          );
+          if (counted) {
+            room.left -= 1;
+            _give(found, wanted, by: _By.asked, from: from);
+          } else {
+            _stopQueued(found);
+          }
         } else {
-          _stopQueued(found);
+          // Budget spent: kept, and given when the window has moved on.
+          final frees = _askedFrees(group);
+          _askedEvent(
+            group,
+            _AskedEvent(
+              at: bots.now,
+              point: 'turnEnded-pending',
+              who: '${_nameOf(from, found)} -> ${_nameOf(wanted, found)}',
+              by: 'turn ended, budget spent, kept for the window to free',
+              taken: false,
+              count: _askedCount(group),
+            ),
+          );
+          // A window that frees nothing is not armed: it would only spin.
+          if (frees > Duration.zero) {
+            room.asked?.cancel();
+            room.asked = Timer(frees, () {
+              room.asked = null;
+              _askDue(group);
+            });
+          }
         }
         handed = true;
       } else if (room.holder == null && !room.again) {
